@@ -123,10 +123,6 @@ internal class BleDeviceSession(
 
     private val codec = LukuCodec(::handleIncoming, ::handleDecodeError)
 
-    init {
-        connect()
-    }
-
     override val info: DeviceInfo
         get() = infoInternal ?: throw IllegalStateException("Device not validated yet")
 
@@ -785,5 +781,13 @@ internal class BleDeviceSession(
                 }
             }
         }
+    }
+
+    // Kotlin runs property initializers and init blocks in source order. connect()
+    // hands gattCallback (and, through its callbacks, every other member) to
+    // connectGatt, so it must run after all of them are initialized; Android 16
+    // rejects a null callback with a NullPointerException.
+    init {
+        connect()
     }
 }
