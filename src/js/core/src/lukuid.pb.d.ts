@@ -3588,6 +3588,9 @@ export namespace lukuid {
 
         /** StatusResponse model */
         model?: (string|null);
+
+        /** StatusResponse batteryPercent */
+        batteryPercent?: (number|null);
     }
 
     /** Represents a StatusResponse. */
@@ -3628,6 +3631,9 @@ export namespace lukuid {
 
         /** StatusResponse model. */
         public model: string;
+
+        /** StatusResponse batteryPercent. */
+        public batteryPercent?: (number|null);
 
         /**
          * Creates a new StatusResponse instance using the specified properties.

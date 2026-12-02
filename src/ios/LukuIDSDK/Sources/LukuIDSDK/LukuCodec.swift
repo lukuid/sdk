@@ -458,6 +458,8 @@ final class LukuCodec {
             dict["has_attestation"] = status.hasAttestation_p
             dict["has_heartbeat"] = status.hasHeartbeat_p
             dict["needs_sync"] = status.needsSync
+            // Absent battery_percent means the device detected no battery.
+            dict["battery_percent"] = status.hasBatteryPercent ? (status.batteryPercent as Any) : NSNull()
         case .certificateResponse(let cert):
             if !cert.der.isEmpty { dict["der"] = cert.der }
         case .chainResponse(let chain):

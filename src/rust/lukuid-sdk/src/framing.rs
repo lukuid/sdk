@@ -1245,9 +1245,13 @@ fn decode_status_response(bytes: &[u8]) -> Option<Value> {
             8 => insert_bool(bytes, &mut cursor, wire_type, &mut out, "needs_sync")?,
             9 => insert_string(bytes, &mut cursor, wire_type, &mut out, "product")?,
             10 => insert_string(bytes, &mut cursor, wire_type, &mut out, "model")?,
+            11 => insert_u32(bytes, &mut cursor, wire_type, &mut out, "battery_percent")?,
             _ => skip_field(bytes, &mut cursor, wire_type)?,
         }
     }
+
+    // Absent battery_percent means the device detected no battery.
+    out.entry("battery_percent".to_string()).or_insert(Value::Null);
 
     Some(Value::Object(out))
 }
@@ -3175,5 +3179,22 @@ mod device_decode_regression_tests {
         assert_eq!(decoded["telemetry_chain_version"], json!(1));
         assert_eq!(decoded["telemetry_chain_tail"], json!("abc"));
         assert_eq!(decoded["row_count"], json!(2));
+    }
+
+    #[test]
+    fn status_battery_percent_is_null_without_a_battery() {
+        // StatusResponse field 11 (optional uint32): present only when a battery is detected.
+        let mut with_battery = bytes_field(1, b"F80C8E67");
+        with_battery.extend(key(11, 0));
+        with_battery.push(0); // 0 % is a real reading, not "absent"
+        let decoded = decode_status_response(&with_battery).unwrap();
+        assert_eq!(decoded["battery_percent"], json!(0));
+
+        let mut charged = key(11, 0);
+        charged.push(87);
+        assert_eq!(decode_status_response(&charged).unwrap()["battery_percent"], json!(87));
+
+        let without = decode_status_response(&bytes_field(1, b"F80C8E67")).unwrap();
+        assert_eq!(without["battery_percent"], Value::Null);
     }
 }

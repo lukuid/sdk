@@ -312,6 +312,8 @@ message StatusResponse {
   bool needs_sync = 8;
   string product = 9;
   string model = 10;
+  // Battery charge 0-100. Absent (null) when no battery is detected.
+  optional uint32 battery_percent = 11;
 }
 
 message NetworkConfigResponse {

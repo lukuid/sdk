@@ -1914,8 +1914,11 @@ function decodeStatusResponse(payload: Uint8Array): JsonRecord {
       case 8: assignBool(payload, cursor, wireType, out, 'needs_sync'); break;
       case 9: assignString(payload, cursor, wireType, out, 'product'); break;
       case 10: assignString(payload, cursor, wireType, out, 'model'); break;
+      case 11: assignUint32(payload, cursor, wireType, out, 'battery_percent'); break;
       default: skipField(payload, cursor, wireType); break;
     }
   }
+  // Absent battery_percent means the device detected no battery.
+  if (out.battery_percent === undefined) out.battery_percent = null;
   return out;
 }

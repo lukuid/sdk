@@ -1345,9 +1345,21 @@ nonisolated struct LukuIDStatusResponse: Sendable {
 
   var model: String = String()
 
+  /// Battery charge 0-100. Absent (null) when no battery is detected.
+  var batteryPercent: UInt32 {
+    get {_batteryPercent ?? 0}
+    set {_batteryPercent = newValue}
+  }
+  /// Returns true if `batteryPercent` has been explicitly set.
+  var hasBatteryPercent: Bool {self._batteryPercent != nil}
+  /// Clears the value of `batteryPercent`. Subsequent reads from it will return its default value.
+  mutating func clearBatteryPercent() {self._batteryPercent = nil}
+
   var unknownFields = SwiftProtobuf.UnknownStorage()
 
   init() {}
+
+  fileprivate var _batteryPercent: UInt32? = nil
 }
 
 nonisolated struct LukuIDNetworkConfigResponse: Sendable {
@@ -4778,7 +4790,7 @@ nonisolated extension LukuIDDeviceInfoResponse: SwiftProtobuf.Message, SwiftProt
 
 nonisolated extension LukuIDStatusResponse: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   static let protoMessageName: String = _protobuf_package + ".StatusResponse"
-  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}id\0\u{1}name\0\u{3}public_key\0\u{3}battery_health\0\u{1}timestamp\0\u{3}has_attestation\0\u{3}has_heartbeat\0\u{3}needs_sync\0\u{1}product\0\u{1}model\0")
+  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}id\0\u{1}name\0\u{3}public_key\0\u{3}battery_health\0\u{1}timestamp\0\u{3}has_attestation\0\u{3}has_heartbeat\0\u{3}needs_sync\0\u{1}product\0\u{1}model\0\u{3}battery_percent\0")
 
   mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -4796,12 +4808,17 @@ nonisolated extension LukuIDStatusResponse: SwiftProtobuf.Message, SwiftProtobuf
       case 8: try { try decoder.decodeSingularBoolField(value: &self.needsSync) }()
       case 9: try { try decoder.decodeSingularStringField(value: &self.product) }()
       case 10: try { try decoder.decodeSingularStringField(value: &self.model) }()
+      case 11: try { try decoder.decodeSingularUInt32Field(value: &self._batteryPercent) }()
       default: break
       }
     }
   }
 
   func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    // The use of inline closures is to circumvent an issue where the compiler
+    // allocates stack space for every if/case branch local when no optimizations
+    // are enabled. https://github.com/apple/swift-protobuf/issues/1034 and
+    // https://github.com/apple/swift-protobuf/issues/1182
     if !self.id.isEmpty {
       try visitor.visitSingularStringField(value: self.id, fieldNumber: 1)
     }
@@ -4832,6 +4849,9 @@ nonisolated extension LukuIDStatusResponse: SwiftProtobuf.Message, SwiftProtobuf
     if !self.model.isEmpty {
       try visitor.visitSingularStringField(value: self.model, fieldNumber: 10)
     }
+    try { if let v = self._batteryPercent {
+      try visitor.visitSingularUInt32Field(value: v, fieldNumber: 11)
+    } }()
     try unknownFields.traverse(visitor: &visitor)
   }
 
@@ -4846,6 +4866,7 @@ nonisolated extension LukuIDStatusResponse: SwiftProtobuf.Message, SwiftProtobuf
     if lhs.needsSync != rhs.needsSync {return false}
     if lhs.product != rhs.product {return false}
     if lhs.model != rhs.model {return false}
+    if lhs._batteryPercent != rhs._batteryPercent {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }

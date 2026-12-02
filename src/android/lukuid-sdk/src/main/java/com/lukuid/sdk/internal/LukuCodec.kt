@@ -211,6 +211,8 @@ internal class LukuCodec(
                 map["needs_sync"] = status.needsSync
                 if (status.product.isNotEmpty()) map["product"] = status.product
                 if (status.model.isNotEmpty()) map["model"] = status.model
+                // Absent battery_percent means the device detected no battery.
+                map["battery_percent"] = if (status.hasBatteryPercent()) status.batteryPercent else null
             }
             LukuIDProto.CommandResponse.PayloadCase.DEVICE_INFO -> {
                 val info = response.deviceInfo

@@ -10029,6 +10029,7 @@ export const lukuid = $root.lukuid = (() => {
          * @property {boolean|null} [needsSync] StatusResponse needsSync
          * @property {string|null} [product] StatusResponse product
          * @property {string|null} [model] StatusResponse model
+         * @property {number|null} [batteryPercent] StatusResponse batteryPercent
          */
 
         /**
@@ -10127,6 +10128,23 @@ export const lukuid = $root.lukuid = (() => {
         StatusResponse.prototype.model = "";
 
         /**
+         * StatusResponse batteryPercent.
+         * @member {number|null|undefined} batteryPercent
+         * @memberof lukuid.StatusResponse
+         * @instance
+         */
+        StatusResponse.prototype.batteryPercent = null;
+
+        // OneOf field names bound to virtual getters and setters
+        let $oneOfFields;
+
+        // Virtual OneOf for proto3 optional field
+        Object.defineProperty(StatusResponse.prototype, "_batteryPercent", {
+            get: $util.oneOfGetter($oneOfFields = ["batteryPercent"]),
+            set: $util.oneOfSetter($oneOfFields)
+        });
+
+        /**
          * Creates a new StatusResponse instance using the specified properties.
          * @function create
          * @memberof lukuid.StatusResponse
@@ -10170,6 +10188,8 @@ export const lukuid = $root.lukuid = (() => {
                 writer.uint32(/* id 9, wireType 2 =*/74).string(message.product);
             if (message.model != null && Object.hasOwnProperty.call(message, "model"))
                 writer.uint32(/* id 10, wireType 2 =*/82).string(message.model);
+            if (message.batteryPercent != null && Object.hasOwnProperty.call(message, "batteryPercent"))
+                writer.uint32(/* id 11, wireType 0 =*/88).uint32(message.batteryPercent);
             return writer;
         };
 
@@ -10246,6 +10266,10 @@ export const lukuid = $root.lukuid = (() => {
                         message.model = reader.string();
                         break;
                     }
+                case 11: {
+                        message.batteryPercent = reader.uint32();
+                        break;
+                    }
                 default:
                     reader.skipType(tag & 7);
                     break;
@@ -10281,6 +10305,7 @@ export const lukuid = $root.lukuid = (() => {
         StatusResponse.verify = function verify(message) {
             if (typeof message !== "object" || message === null)
                 return "object expected";
+            let properties = {};
             if (message.id != null && message.hasOwnProperty("id"))
                 if (!$util.isString(message.id))
                     return "id: string expected";
@@ -10311,6 +10336,11 @@ export const lukuid = $root.lukuid = (() => {
             if (message.model != null && message.hasOwnProperty("model"))
                 if (!$util.isString(message.model))
                     return "model: string expected";
+            if (message.batteryPercent != null && message.hasOwnProperty("batteryPercent")) {
+                properties._batteryPercent = 1;
+                if (!$util.isInteger(message.batteryPercent))
+                    return "batteryPercent: integer expected";
+            }
             return null;
         };
 
@@ -10356,6 +10386,8 @@ export const lukuid = $root.lukuid = (() => {
                 message.product = String(object.product);
             if (object.model != null)
                 message.model = String(object.model);
+            if (object.batteryPercent != null)
+                message.batteryPercent = object.batteryPercent >>> 0;
             return message;
         };
 
@@ -10417,6 +10449,11 @@ export const lukuid = $root.lukuid = (() => {
                 object.product = message.product;
             if (message.model != null && message.hasOwnProperty("model"))
                 object.model = message.model;
+            if (message.batteryPercent != null && message.hasOwnProperty("batteryPercent")) {
+                object.batteryPercent = message.batteryPercent;
+                if (options.oneofs)
+                    object._batteryPercent = "batteryPercent";
+            }
             return object;
         };
 
