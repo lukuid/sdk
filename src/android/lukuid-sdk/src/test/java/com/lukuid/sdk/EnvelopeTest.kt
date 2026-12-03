@@ -20,34 +20,53 @@ class EnvelopeTest {
     private fun getCurrentValidEnvelopeStr(): String =
         java.io.File("../../../samples/envelopes/test/1.1.0/valid_envelope.json").readText()
 
+    /** A freshly signed ML-DSA-65 environment envelope (identity suffix included in its canonical string). */
+    private fun mlDsaEnvelope(): JSONObject {
+        val device = TestPki.key()
+        val envelope = JSONObject()
+            .put("type", "environment").put("id", "ENV-MLDSA-1").put("alg", "ML-DSA-65")
+            .put("device", JSONObject().put("vendor", "LUKUID").put("device_id", "ENV-MLDSA").put("public_key", device.publicKeyBase64))
+            .put("previous_signature", TestPki.genesis(device.publicKeyBase64))
+            .put("payload", JSONObject().put("ctr", 3).put("timestamp_utc", 1770823456L).put("uptime_us", 1000L).put("firmware", "v1.0.0").put("temp_c", 21.5))
+            .put("identity", JSONObject().put("dac_serial", "01").put("slac_serial", "02").put("last_sync_utc", 1770800000L))
+        val canonical = LukuArchive.recomputeSignedCanonicalString(envelope, envelope.getJSONObject("payload"), "ENV-MLDSA", device.publicKeyBase64, envelope.getString("previous_signature"))!!
+        return envelope.put("canonical_string", canonical).put("signature", device.sign(canonical))
+    }
+
+    private val untrusted = LukuVerifyOptions(allowUntrustedRoots = true, skipCertificateTemporalChecks = true, trustProfile = "dev")
+
     @Test
     fun testVerifyEnvelopeValid() {
-        val json = JSONObject(getCurrentValidEnvelopeStr())
-        val map = JsonUtils.fromJson(json)
-        val issues = LukuFile.verifyEnvelope(map, LukuVerifyOptions(
-            allowUntrustedRoots = false,
-            skipCertificateTemporalChecks = true,
-            trustProfile = "test"
-        ))
-        // The sample was signed before firmware binding, so its only issue is that warning.
-        assertEquals(
-            "Unexpected issues: ${issues.joinToString { it.code + ":" + it.message }}",
-            listOf("WARNING:RECORD_FIRMWARE_MISSING"),
-            issues.map { "${it.criticality}:${it.code}" }
-        )
+        val issues = LukuFile.verifyEnvelope(mlDsaEnvelope(), untrusted)
+        assertEquals("Unexpected issues: ${issues.joinToString { it.code + ":" + it.message }}", emptyList<String>(), issues.map { it.code })
+    }
+
+    @Test
+    fun testLegacyEd25519SampleEnvelopesAreRejected() {
+        for (raw in listOf(getCurrentValidEnvelopeStr(), getValidEnvelopeStr())) {
+            val issues = LukuFile.verifyEnvelope(JsonUtils.fromJson(JSONObject(raw)), LukuVerifyOptions(
+                allowUntrustedRoots = false,
+                skipCertificateTemporalChecks = true,
+                trustProfile = "test"
+            ))
+            assertTrue(issues.joinToString { it.code }, issues.any { it.code == "RECORD_ALG_UNSUPPORTED" && it.criticality == Criticality.CRITICAL })
+        }
+    }
+
+    @Test
+    fun testEnvelopeCarryingDetachedDacSignatureIsRejected() {
+        val envelope = mlDsaEnvelope()
+        envelope.getJSONObject("identity").put("dac_signature", "AAAA")
+        assertTrue(LukuFile.verifyEnvelope(envelope, untrusted).any { it.code == "RECORD_ALG_UNSUPPORTED" })
+        val topLevel = mlDsaEnvelope().put("attestation_dac_signature", "AAAA")
+        assertTrue(LukuFile.verifyEnvelope(topLevel, untrusted).any { it.code == "RECORD_ALG_UNSUPPORTED" })
     }
 
     @Test
     fun testVerifyEnvelopeInvalidSignature() {
-        val json = JSONObject(getValidEnvelopeStr())
-        json.put("signature", Base64.getEncoder().encodeToString(ByteArray(64)))
-        val map = JsonUtils.fromJson(json)
-
-        val issues = LukuFile.verifyEnvelope(map, LukuVerifyOptions(
-            allowUntrustedRoots = false,
-            skipCertificateTemporalChecks = true,
-            trustProfile = "dev"
-        ))
+        val json = mlDsaEnvelope()
+        json.put("signature", Base64.getEncoder().encodeToString(ByteArray(3309)))
+        val issues = LukuFile.verifyEnvelope(json, untrusted)
         assertTrue(issues.any { it.code == "RECORD_SIGNATURE_INVALID" })
     }
 
@@ -83,15 +102,9 @@ class EnvelopeTest {
 
     @Test
     fun testVerifyEnvelopeInvalidCanonicalString() {
-        val json = JSONObject(getValidEnvelopeStr())
+        val json = mlDsaEnvelope()
         json.put("canonical_string", "tampered:canonical:string")
-        val map = JsonUtils.fromJson(json)
-
-        val issues = LukuFile.verifyEnvelope(map, LukuVerifyOptions(
-            allowUntrustedRoots = false,
-            skipCertificateTemporalChecks = true,
-            trustProfile = "dev"
-        ))
+        val issues = LukuFile.verifyEnvelope(json, untrusted)
         assertTrue(issues.any { it.code == "RECORD_SIGNATURE_INVALID" })
     }
 

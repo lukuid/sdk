@@ -1,24 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0
-import CryptoKit
 import Foundation
 
-/// Genesis record (dotluku spec "Genesis Anchoring"): a native record whose
-/// previous_signature is the canonical base64 of exactly 32 bytes carries
-/// SHA-256 of the device's raw Ed25519 public key instead of a 64-byte
-/// predecessor signature. That value must match the record's public key, and
-/// genesis_hash when present. The key survives DAC reissue.
-func genesisRecordIssue(previousSignature: String, genesisHash: String, publicKeyBase64: String?, deviceID: String) -> VerificationIssue? {
-    guard let previous = Data(base64Encoded: previousSignature),
-          previous.count == 32,
-          previous.base64EncodedString() == previousSignature else {
-        return nil
+/// Genesis record (dotluku spec "Genesis Anchoring"): a native record is the Genesis Record iff its
+/// previous_signature equals the base64 SHA-256 of the device's raw 1952-byte ML-DSA-65 public key.
+/// Every link is the base64 of 32 bytes, so genesis is identified by this equality, never by length.
+/// genesis_hash, when present on the Genesis Record, must equal that value. The key survives DAC
+/// reissue. The first native record for a device must carry a valid ML-DSA-65 public key; any other
+/// previous_signature on it is a floating anchor.
+func genesisRecordIssue(previousSignature: String, genesisHash: String, publicKeyBase64: String?, deviceID: String, firstForDevice: Bool = true) -> VerificationIssue? {
+    guard let anchor = LukuMLDSA.genesisLink(publicKeyBase64) else {
+        return firstForDevice
+            ? VerificationIssue(code: "GENESIS_HASH_MISMATCH", message: "Genesis record for device \(deviceID) cannot be anchored: device public key missing or invalid.", criticality: .critical)
+            : nil
     }
-    guard let publicKeyBase64, let publicKey = Data(base64Encoded: publicKeyBase64), publicKey.count == 32 else {
-        return VerificationIssue(code: "GENESIS_HASH_MISMATCH", message: "Genesis record for device \(deviceID) cannot be anchored: device public key missing or invalid.", criticality: .critical)
-    }
-    if Data(SHA256.hash(data: publicKey)) != previous {
-        return VerificationIssue(code: "GENESIS_HASH_MISMATCH", message: "Genesis record for device \(deviceID) has previous_signature that does not match the SHA-256 of its public key.", criticality: .critical)
-    }
+    guard previousSignature == anchor else { return nil }
     if !genesisHash.isEmpty && genesisHash != previousSignature {
         return VerificationIssue(code: "GENESIS_HASH_MISMATCH", message: "Genesis record for device \(deviceID) has genesis_hash that does not match previous_signature.", criticality: .critical)
     }

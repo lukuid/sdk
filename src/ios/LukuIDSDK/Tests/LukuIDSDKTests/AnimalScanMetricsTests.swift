@@ -6,15 +6,8 @@ import XCTest
 
 final class AnimalScanMetricsTests: XCTestCase {
 
-    private struct TestSigner {
-        let privateKey: Curve25519.Signing.PrivateKey
-        let publicKeyBase64: String
-    }
-
-    private func createTestSigner() -> TestSigner {
-        let privateKey = Curve25519.Signing.PrivateKey()
-        let publicKeyBase64 = Data(privateKey.publicKey.rawRepresentation).base64EncodedString()
-        return TestSigner(privateKey: privateKey, publicKeyBase64: publicKeyBase64)
+    private func createTestSigner() -> TestMLDSAKey {
+        TestMLDSAKey()
     }
 
     private func buildValidScanEnvelope(
@@ -41,16 +34,15 @@ final class AnimalScanMetricsTests: XCTestCase {
 
         let formattedMetrics = metrics.map { String(format: "%.2f", $0) }.joined(separator: ",")
         let contentStr = "FDX-B:\(scanVersion):981098109810981:38.50"
-        let canonicalStr = "\(deviceID):\(signer.publicKeyBase64):scan:SCAN-REC-001:1001:1770823456:120000000:\(profile):test_challenge_nonce:AR-v1.0.0:\(contentStr):\(formattedMetrics):"
+        let canonicalStr = "\(deviceID):\(signer.publicKeyBase64):scan:SCAN-REC-001:1001:1770823456:120000000:\(profile):test_challenge_nonce:AR-v1.0.0:\(contentStr):\(formattedMetrics)::::"
 
-        let signatureData = try signer.privateKey.signature(for: Data(canonicalStr.utf8))
-        let sigB64 = Data(signatureData).base64EncodedString()
+        let sigB64 = signer.sign(canonicalStr)
 
         let envelope: [String: Any] = [
             "type": "scan",
             "id": "SCAN-REC-001",
             "version": "1.0.0",
-            "alg": "ED25519",
+            "alg": "ML-DSA-65",
             "signature": sigB64,
             "previous_signature": "",
             "canonical_string": canonicalStr,

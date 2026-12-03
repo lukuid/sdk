@@ -13,9 +13,7 @@ import java.nio.file.Path
 import java.nio.file.Files
 import java.nio.charset.StandardCharsets
 import java.security.KeyFactory
-import java.security.KeyPairGenerator
 import java.security.PrivateKey
-import java.security.Signature
 import java.security.spec.X509EncodedKeySpec
 import java.util.Base64
 import java.util.zip.CRC32
@@ -29,20 +27,15 @@ class LukuArchiveTest {
     )
 
     private fun createTestSigner(): TestSigner {
-        val keyPair = KeyPairGenerator.getInstance("Ed25519").generateKeyPair()
-        val raw = keyPair.public.encoded.copyOfRange(keyPair.public.encoded.size - 32, keyPair.public.encoded.size)
+        val key = TestPki.key()
         return TestSigner(
-            privateKey = keyPair.private,
-            publicKeyBase64 = Base64.getEncoder().encodeToString(raw)
+            privateKey = key.privateKey,
+            publicKeyBase64 = key.publicKeyBase64
         )
     }
 
-    private fun signCanonical(privateKey: PrivateKey, canonical: String): String {
-        val signature = Signature.getInstance("Ed25519")
-        signature.initSign(privateKey)
-        signature.update(canonical.toByteArray(StandardCharsets.UTF_8))
-        return Base64.getEncoder().encodeToString(signature.sign())
-    }
+    private fun signCanonical(privateKey: PrivateKey, canonical: String): String =
+        com.lukuid.sdk.internal.MlDsa.encodeBase64(com.lukuid.sdk.internal.MlDsa.sign(privateKey, canonical.toByteArray(StandardCharsets.UTF_8)))
 
     private fun testOptions(): LukuVerifyOptions = LukuVerifyOptions(
         allowUntrustedRoots = true,
@@ -56,20 +49,23 @@ class LukuArchiveTest {
         trustProfile = trustProfile
     )
 
-    /** Signs the record over the canonical string recomputed from its own fields (LUKU.md Field Order rule). */
+    /**
+     * Signs the record with ML-DSA-65 over the canonical string recomputed from its own fields (LUKU.md
+     * Field Order rule) plus the Identity Binding Suffix, and returns its Signature Digest Link.
+     */
     private fun signInPlace(signer: TestSigner, record: JSONObject, deviceId: String): String {
-        val canonical = LukuArchive.recomputeRecordCanonicalString(
+        val canonical = LukuArchive.recomputeSignedCanonicalString(
             record, record.optJSONObject("payload"), deviceId, signer.publicKeyBase64, record.optString("previous_signature")
         ) ?: error("unknown record type")
         val signature = signCanonical(signer.privateKey, canonical)
-        record.put("canonical_string", canonical).put("signature", signature)
-        return signature
+        record.put("canonical_string", canonical).put("signature", signature).put("alg", "ML-DSA-65")
+        return TestPki.link(signature)
     }
 
     private fun animalScan(id: String, deviceId: String, publicKey: String, ctr: Int, timestampUtc: Long, previousSignature: String): JSONObject {
         val payload = JSONObject().put("ctr", ctr).put("timestamp_utc", timestampUtc).put("uptime_us", 1000000)
             .put("profile", "animal").put("firmware", "v1.0.0").put("protocol", "FDX-B").put("scan_version", "1.0").put("tag_id", "999000000000001")
-        if (previousSignature == "genesis_fake") payload.put("genesis_hash", "genesis_fake")
+        if (previousSignature == TestPki.genesis(publicKey)) payload.put("genesis_hash", previousSignature)
         return JSONObject().put("type", "scan").put("vendor", "LUKUID").put("id", id).put("device_id", deviceId).put("public_key", publicKey)
             .put("previous_signature", previousSignature).put("payload", payload)
     }
@@ -138,7 +134,7 @@ class LukuArchiveTest {
         val identity = LukuDeviceIdentity(deviceId, signer.publicKeyBase64, "LUKUID")
 
         val records = mutableListOf<JSONObject>()
-        var previous = "genesis_fake"
+        var previous = TestPki.genesis(signer.publicKeyBase64)
         for ((index, timestamp) in listOf(1000L, 1005L, 1010L).withIndex()) {
             val record = animalScan("SCAN-VALID-${index + 1}", deviceId, signer.publicKeyBase64, index + 1, timestamp, previous)
             previous = signInPlace(signer, record, deviceId)
@@ -264,7 +260,7 @@ class LukuArchiveTest {
                     "payload",
                     JSONObject().put("ctr", 1).put("timestamp_utc", 1000).put("genesis_hash", "genesis_fake")
                 ),
-                JSONObject().put("type", "environment").put("vendor", "LUKUID").put("signature", signCanonical(signer.privateKey, "env-2")).put("previous_signature", signCanonical(signer.privateKey, "env-1")).put("canonical_string", "env-2").put(
+                JSONObject().put("type", "environment").put("vendor", "LUKUID").put("signature", signCanonical(signer.privateKey, "env-2")).put("previous_signature", TestPki.link(signCanonical(signer.privateKey, "env-1"))).put("canonical_string", "env-2").put(
                     "payload",
                     JSONObject().put("ctr", 2).put("timestamp_utc", 2000).put("genesis_hash", "genesis_fake")
                 )
@@ -373,7 +369,7 @@ class LukuArchiveTest {
         val attachmentBytes = "desktop-added-attachment".toByteArray(StandardCharsets.UTF_8)
         val checksum = java.security.MessageDigest.getInstance("SHA-256").digest(attachmentBytes).joinToString("") { "%02x".format(it) }
         val pk = signer.publicKeyBase64
-        val scan = animalScan("SCAN-ATTEST-1", deviceId, pk, 1, 1000, "genesis_fake")
+        val scan = animalScan("SCAN-ATTEST-1", deviceId, pk, 1, 1000, TestPki.genesis(pk))
         val scanSig = signInPlace(signer, scan, deviceId)
         val attachment = JSONObject().put("type", "attachment").put("vendor", "LUKUID").put("id", "ATT-ATTEST-1").put("parent_record_id", "SCAN-ATTEST-1").put("parent_id", "SCAN-ATTEST-1")
             .put("device_id", deviceId).put("public_key", pk).put("parent_signature", scanSig).put("timestamp_utc", 1001).put("checksum", checksum).put("mime", "text/plain").put("title", "Desktop Note")
@@ -409,7 +405,7 @@ class LukuArchiveTest {
         val signer = createTestSigner()
         val deviceId = "LUK-CUSTODY"
         val pk = signer.publicKeyBase64
-        val scan = animalScan("SCAN-CUSTODY-1", deviceId, pk, 1, 1000, "genesis_fake")
+        val scan = animalScan("SCAN-CUSTODY-1", deviceId, pk, 1, 1000, TestPki.genesis(pk))
         val scanSig = signInPlace(signer, scan, deviceId)
         val custody = JSONObject().put("type", "custody").put("vendor", "LUKUID").put("id", "CUSTODY-1").put("parent_record_id", "SCAN-CUSTODY-1").put("parent_id", "SCAN-CUSTODY-1")
             .put("device_id", deviceId).put("public_key", pk).put("parent_signature", scanSig).put("timestamp_utc", 1001)
@@ -501,67 +497,140 @@ class LukuArchiveTest {
     }
 
     @Test
-    fun mutatesRealSampleArchivesInMemory() {
-        val sampleBytes = currentSampleFile("first-passable-verification-sample.luku").readBytes()
-        val original = LukuArchive.open(sampleBytes)
-        assertTrue(original.verify(currentSampleOptions()).none { it.criticality == Criticality.CRITICAL })
+    fun mutatesValidArchivesInMemory() {
+        // The committed sample archives are legacy Ed25519 evidence (see rejectsTheLegacyEd25519SampleArchives),
+        // so the same mutations run against a freshly exported ML-DSA-65 archive.
+        val (original, _) = createValidExport("LUK-MUTATE")
+        val sampleBytes = original.saveToBytes()
+        assertTrue(original.verify(testOptions()).none { it.criticality == Criticality.CRITICAL })
 
         val invalidSignature = LukuArchive.open(sampleBytes)
         invalidSignature.blocks[0].batch[0].put("signature", "not_base64_data!!!")
-        assertTrue(hasIssue(invalidSignature.verify(currentSampleOptions()), "RECORD_SIGNATURE_INVALID", "ATTESTATION_FAILED"))
+        assertTrue(hasIssue(invalidSignature.verify(testOptions()), "RECORD_SIGNATURE_INVALID", "ATTESTATION_FAILED"))
 
         val mutatedCanonical = LukuArchive.open(sampleBytes)
         mutatedCanonical.blocks[0].batch[0].put("canonical_string", mutatedCanonical.blocks[0].batch[0].optString("canonical_string") + "X")
-        assertTrue(hasIssue(mutatedCanonical.verify(currentSampleOptions()), "RECORD_SIGNATURE_INVALID"))
+        assertTrue(hasIssue(mutatedCanonical.verify(testOptions()), "RECORD_SIGNATURE_INVALID"))
 
-        if (original.blocks[0].batch.size > 1) {
-            val brokenChain = LukuArchive.open(sampleBytes)
-            brokenChain.blocks[0].batch[1].put("previous_signature", "broken_link")
-            assertTrue(hasIssue(brokenChain.verify(currentSampleOptions()), "RECORD_CHAIN_BROKEN"))
+        val brokenChain = LukuArchive.open(sampleBytes)
+        brokenChain.blocks[0].batch[1].put("previous_signature", "broken_link")
+        assertTrue(hasIssue(brokenChain.verify(testOptions()), "RECORD_CHAIN_BROKEN"))
+
+        val regressedCounter = LukuArchive.open(sampleBytes)
+        regressedCounter.blocks[0].batch[1].getJSONObject("payload").put("ctr", 0)
+        assertTrue(hasIssue(regressedCounter.verify(testOptions()), "COUNTER_REGRESSION"))
+    }
+
+    @Test
+    fun linksAreDigestsOfTheRawPreviousSignature() {
+        val (archive, _) = createValidExport("LUK-LINK")
+        val batch = archive.blocks[0].batch
+        assertEquals(TestPki.link(batch[0].getString("signature")), batch[1].getString("previous_signature"))
+        assertEquals(44, batch[1].getString("previous_signature").length)
+
+        // The full previous signature in place of its digest is a broken link.
+        val fullSignature = LukuArchive.open(archive.saveToBytes())
+        fullSignature.blocks[0].batch[1].put("previous_signature", batch[0].getString("signature"))
+        assertTrue(hasIssue(fullSignature.verify(testOptions()), "RECORD_CHAIN_BROKEN"))
+    }
+
+    @Test
+    fun floatingAnchorOnAFirstRecordIsNotAChainBreak() {
+        val signer = createTestSigner()
+        val record = animalScan("SCAN-FLOAT-1", "LUK-FLOAT", signer.publicKeyBase64, 7, 1000, TestPki.link(signCanonical(signer.privateKey, "earlier")))
+        signInPlace(signer, record, "LUK-FLOAT")
+        val archive = LukuArchive.exportWithIdentity(listOf(record), LukuDeviceIdentity("LUK-FLOAT", signer.publicKeyBase64, "LUKUID"), emptyMap(), LukuSigner(signer.privateKey, signer.publicKeyBase64))
+        val issues = archive.verify(testOptions())
+        assertTrue(issues.none { it.criticality == Criticality.CRITICAL })
+    }
+
+    @Test
+    fun genesisIsDetectedByEqualityWithTheKeyDigest() {
+        val (archive, signer) = createValidExport("LUK-GEN")
+        val first = archive.blocks[0].batch[0]
+        assertEquals(TestPki.genesis(signer.publicKeyBase64), first.getString("previous_signature"))
+        assertEquals(first.getString("previous_signature"), first.getJSONObject("payload").getString("genesis_hash"))
+
+        val badGenesisHash = LukuArchive.open(archive.saveToBytes())
+        badGenesisHash.blocks[0].batch[0].getJSONObject("payload").put("genesis_hash", TestPki.link(first.getString("signature")))
+        assertTrue(hasIssue(badGenesisHash.verify(testOptions()), "GENESIS_HASH_MISMATCH"))
+    }
+
+    @Test
+    fun identitySuffixTamperingIsACanonicalMismatch() {
+        val signer = createTestSigner()
+        val record = animalScan("SCAN-ID-1", "LUK-ID", signer.publicKeyBase64, 1, 1000, TestPki.genesis(signer.publicKeyBase64))
+        record.put("identity", JSONObject().put("dac_serial", "00a1b2").put("slac_serial", "7f01").put("last_sync_utc", 900))
+        signInPlace(signer, record, "LUK-ID")
+        assertTrue(record.getString("canonical_string").endsWith(":00a1b2:7f01:900"))
+        val archive = LukuArchive.exportWithIdentity(listOf(record), LukuDeviceIdentity("LUK-ID", signer.publicKeyBase64, "LUKUID"), emptyMap(), LukuSigner(signer.privateKey, signer.publicKeyBase64))
+        assertTrue(archive.verify(testOptions()).none { it.criticality == Criticality.CRITICAL })
+
+        for ((field, value) in listOf("dac_serial" to "00a1b3", "slac_serial" to "7f02", "last_sync_utc" to 901)) {
+            val tampered = LukuArchive.open(archive.saveToBytes())
+            tampered.blocks[0].batch[0].getJSONObject("identity").put(field, value)
+            assertTrue(field, hasIssue(tampered.verify(testOptions()), "RECORD_CANONICAL_MISMATCH"))
         }
+        // Re-signing the string with the tampered suffix is not possible without the device key.
+        val resigned = LukuArchive.open(archive.saveToBytes())
+        val stored = resigned.blocks[0].batch[0]
+        stored.getJSONObject("identity").put("dac_serial", "00a1b3")
+        stored.put("canonical_string", stored.getString("canonical_string").replace(":00a1b2:", ":00a1b3:"))
+        assertTrue(hasIssue(resigned.verify(testOptions()), "RECORD_SIGNATURE_INVALID"))
+    }
 
-        if (original.blocks.size > 1) {
-            val floatingAnchor = LukuArchive.open(sampleBytes)
-            floatingAnchor.blocks[1].batch[0].put("previous_signature", "floating_anchor_test")
-            assertFalse(hasIssue(floatingAnchor.verify(currentSampleOptions()), "RECORD_CHAIN_BROKEN"))
-        }
+    @Test
+    fun rejectsLegacyRecordsAndDetachedSignatures() {
+        val (archive, _) = createValidExport("LUK-LEGACY")
+        val bytes = archive.saveToBytes()
 
-        if (original.blocks[0].batch.size > 1) {
-            val regressedCounter = LukuArchive.open(sampleBytes)
-            regressedCounter.blocks[0].batch[1].getJSONObject("payload").put("ctr", 0)
-            assertTrue(hasIssue(regressedCounter.verify(currentSampleOptions()), "COUNTER_REGRESSION"))
+        val legacyAlg = LukuArchive.open(bytes)
+        legacyAlg.blocks[0].batch[0].put("alg", "ED25519")
+        assertTrue(hasIssue(legacyAlg.verify(testOptions()), "RECORD_ALG_UNSUPPORTED"))
+
+        val missingAlg = LukuArchive.open(bytes)
+        missingAlg.blocks[0].batch[0].remove("alg")
+        assertTrue(hasIssue(missingAlg.verify(testOptions()), "RECORD_ALG_UNSUPPORTED"))
+
+        val detached = LukuArchive.open(bytes)
+        detached.blocks[0].batch[0].put("identity", JSONObject().put("dac_signature", "AAAA"))
+        assertTrue(hasIssue(detached.verify(testOptions()), "RECORD_ALG_UNSUPPORTED"))
+
+        val detachedHeartbeat = LukuArchive.open(bytes)
+        detachedHeartbeat.blocks[0].batch[0].put("identity", JSONObject().put("heartbeat_signature", "AAAA"))
+        assertTrue(hasIssue(detachedHeartbeat.verify(testOptions()), "RECORD_ALG_UNSUPPORTED"))
+
+        val legacyKey = LukuArchive.open(bytes)
+        legacyKey.blocks[0].batch[0].put("public_key", Base64.getEncoder().encodeToString(ByteArray(32)))
+        assertTrue(hasIssue(legacyKey.verify(testOptions()), "RECORD_ALG_UNSUPPORTED"))
+    }
+
+    @Test
+    fun manifestSignatureIsMlDsa65WithThePublishedExporterKey() {
+        val (archive, _) = createValidExport("LUK-MANIFEST")
+        assertEquals("ML-DSA-65", archive.manifest.extra["exporter_alg"])
+        assertEquals(2604, (archive.manifest.extra["exporter_public_key"] as String).length)
+        assertTrue(archive.verify(testOptions()).none { it.code.startsWith("MANIFEST_") || it.code == "RECORD_ALG_UNSUPPORTED" })
+
+        val ed25519Exporter = java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair()
+        try {
+            LukuArchive.export(emptyList(), LukuDeviceIdentity("LUK-X", archive.blocks[0].device.publicKey, "LUKUID"), emptyMap(),
+                LukuSigner(ed25519Exporter.private, Base64.getEncoder().encodeToString(ed25519Exporter.public.encoded.takeLast(32).toByteArray())))
+            fail("An Ed25519 exporter key must be refused")
+        } catch (_: IllegalArgumentException) {
         }
     }
 
     @Test
-    fun verifiesTheShippedSampleDirectory() {
-        val passable = LukuArchive.open(currentSampleFile("first-passable-verification-sample.luku"))
-        assertTrue(passable.verify(currentSampleOptions()).none { it.criticality == Criticality.CRITICAL })
-
-        val mismatch = LukuArchive.open(currentSampleFile("signature-mismatch.luku"))
-        val mismatchIssues = mismatch.verify(
-            currentSampleOptions(allowUntrustedRoots = false)
-        )
-        assertTrue(hasIssue(mismatchIssues, "ATTESTATION_FAILED", "RECORD_SIGNATURE_INVALID", "ATTESTATION_CHAIN_MISSING"))
-
-        val invalidChain = LukuArchive.open(currentSampleFile("invalid-chain.luku"))
-        assertTrue(hasIssue(invalidChain.verify(currentSampleOptions()), "RECORD_CHAIN_BROKEN", "BLOCK_HASH_INVALID", "ATTESTATION_FAILED"))
-
-        // A test-PKI sample passes its own profile and is rejected by dev and prod.
-        val testIssues = passable.verify(currentSampleOptions(allowUntrustedRoots = false, trustProfile = "test"))
-        assertFalse(testIssues.any { it.code == "ATTESTATION_FAILED" && it.message.contains("trust profile") })
-
-        val devIssues = passable.verify(currentSampleOptions(allowUntrustedRoots = false, trustProfile = "dev"))
-        assertTrue(devIssues.any { it.code == "ATTESTATION_FAILED" && it.message.contains("trust profile") })
-
-        val prodIssues = passable.verify(
-            LukuVerifyOptions(
-                allowUntrustedRoots = false,
-                skipCertificateTemporalChecks = true,
-                trustProfile = "prod"
-            )
-        )
-        assertTrue(prodIssues.any { it.code == "ATTESTATION_FAILED" && it.message.contains("trust profile") })
+    fun rejectsTheLegacyEd25519SampleArchives() {
+        for (name in listOf("first-passable-verification-sample.luku", "signature-mismatch.luku", "invalid-chain.luku")) {
+            val archive = LukuArchive.open(currentSampleFile(name))
+            for (allowUntrustedRoots in listOf(true, false)) {
+                val issues = archive.verify(currentSampleOptions(allowUntrustedRoots = allowUntrustedRoots))
+                assertTrue("$name: ${issues.map { it.code }}", hasIssue(issues, "RECORD_ALG_UNSUPPORTED"))
+                assertTrue(name, issues.any { it.criticality == Criticality.CRITICAL })
+            }
+        }
     }
 
     private fun crc32(bytes: ByteArray): Long {

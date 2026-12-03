@@ -2,16 +2,16 @@
 package com.lukuid.sdk.internal
 
 import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
 import java.security.PublicKey
 import java.security.Signature
 import java.util.Base64
 import org.bouncycastle.jce.provider.BouncyCastleProvider
 import java.security.Security
-import java.security.KeyFactory
 import java.security.cert.CertificateFactory
 import java.security.cert.X509Certificate
-import java.security.spec.X509EncodedKeySpec
 import java.io.ByteArrayInputStream
+import org.bouncycastle.asn1.x509.Certificate
 import org.bouncycastle.asn1.x509.SubjectPublicKeyInfo
 import java.util.concurrent.ConcurrentHashMap
 
@@ -26,16 +26,6 @@ internal data class DeviceAttestationInput(
     val created: Long? = null,
     val attestationAlg: String? = null,
     val attestationPayloadVersion: Int? = null,
-    val trustProfile: String? = "prod"
-)
-
-internal data class HeartbeatAttestationInput(
-    val id: String,
-    val heartbeatSig: String,
-    val lastSyncUtc: Long,
-    val ctr: Long? = null,
-    val recordId: String? = null,
-    val certificateChain: String? = null,
     val trustProfile: String? = "prod"
 )
 
@@ -206,17 +196,70 @@ private val TRUSTED_ROOT_CERTS_PEM = listOf(
     """
 )
 
-internal fun verifyDeviceAttestation(input: DeviceAttestationInput, revocationManager: RevocationManager? = null): VerificationResult {
+private fun ensureBouncyCastle() {
     if (Security.getProvider(BouncyCastleProvider.PROVIDER_NAME) == null) {
         Security.insertProviderAt(BouncyCastleProvider(), 1)
     }
+}
+
+/** The hard-pinned LukuID offline ML-DSA-65 root(s). */
+internal val PINNED_ROOT_CERTIFICATES: List<X509Certificate> by lazy {
+    ensureBouncyCastle()
+    val cf = CertificateFactory.getInstance("X.509", BouncyCastleProvider.PROVIDER_NAME)
+    TRUSTED_ROOT_CERTS_PEM.map { pem ->
+        cf.generateCertificate(ByteArrayInputStream(pem.trimIndent().trim().toByteArray())) as X509Certificate
+    }
+}
+
+/**
+ * Verifies a device `info` attestation: the ML-DSA-65 device signature over "{device_id}:{public_key}"
+ * (or the record binding payload), a valid ML-DSA-65 DAC chain to the pinned root, and a DAC leaf
+ * whose public key is the device key. There is no fallback to any other key or algorithm.
+ */
+internal fun verifyDeviceAttestation(
+    input: DeviceAttestationInput,
+    revocationManager: RevocationManager? = null,
+    trustedRoots: List<X509Certificate> = PINNED_ROOT_CERTIFICATES
+): VerificationResult {
+    ensureBouncyCastle()
 
     if (input.attestationSig.isEmpty()) {
         return VerificationResult(false, "attestationSig missing")
     }
 
-    val signatureBytes = decodeBase64(input.attestationSig)
+    val signatureBytes = MlDsa.decodeBase64Strict(input.attestationSig)
         ?: return VerificationResult(false, "attestationSig is not valid base64")
+
+    val algorithm = input.attestationAlg
+    if (!algorithm.isNullOrEmpty() && !algorithm.equals(MlDsa.ALG, ignoreCase = true)) {
+        return VerificationResult(false, "Unsupported attestation algorithm $algorithm; only ML-DSA-65 is accepted")
+    }
+    if (signatureBytes.size != MlDsa.SIGNATURE_BYTES) {
+        return VerificationResult(false, "attestationSig is not a 3309-byte ML-DSA-65 signature")
+    }
+    val devicePublicKey = MlDsa.decodePublicKey(input.key)
+        ?: return VerificationResult(false, "Device public key is not a 1952-byte ML-DSA-65 key")
+
+    if (input.certificateChain.isNullOrEmpty()) {
+        return VerificationResult(false, "DAC certificate chain missing")
+    }
+
+    val chainResult = validateCertificateChain(
+        input.certificateChain,
+        null,
+        input.trustProfile ?: "prod",
+        revocationManager,
+        CertificateValidityAnchor.DAC_NOT_BEFORE_PLUS_GRACE,
+        trustedRoots
+    )
+    if (!chainResult.ok) {
+        return VerificationResult(false, chainResult.reason)
+    }
+    val leaf = chainResult.certificates.first()
+    if (!publicKeyMatchesCertificateLeaf(leaf, input.key)) {
+        return VerificationResult(false, "DAC leaf public key does not match the device public key")
+    }
+    vendorMismatch(leaf, input.vendor)?.let { return it }
 
     val hasModernAttestationBinding = input.ctr != null && !input.vendor.isNullOrEmpty() && !input.recordId.isNullOrBlank()
     val payloads = if (hasModernAttestationBinding) {
@@ -227,121 +270,102 @@ internal fun verifyDeviceAttestation(input: DeviceAttestationInput, revocationMa
             "${input.id}:${input.key}"
         ).toList()
     }
-    var leafPublicKey: PublicKey? = null
-
-    if (!input.certificateChain.isNullOrEmpty()) {
-        val chainResult = validateCertificateChain(
-            input.certificateChain,
-            null,
-            input.trustProfile ?: "prod",
-            revocationManager,
-            CertificateValidityAnchor.DAC_NOT_BEFORE_PLUS_GRACE
-        )
-        if (!chainResult.ok) {
-            return VerificationResult(false, chainResult.reason)
-        }
-        val firstCert = chainResult.certificates.firstOrNull()
-        leafPublicKey = firstCert?.publicKey
-        
-        if (input.vendor != null && firstCert != null) {
-            val subjectName = firstCert.subjectX500Principal.name
-            var vendorFound = false
-            for (rdn in subjectName.split(",")) {
-                if (rdn.trim().startsWith("O=")) {
-                    if (rdn.trim().substring(2) == input.vendor) {
-                        vendorFound = true
-                    }
-                    break
-                }
-            }
-            if (!vendorFound) {
-                return VerificationResult(false, "Certificate does not contain expected vendor ${input.vendor}")
-            }
-        }
-    }
-
-    if (leafPublicKey != null) {
-        for (payloadString in payloads) {
-            val payloadBytes = payloadString.toByteArray(StandardCharsets.UTF_8)
-            if (verifySignatureRobust(signatureBytes, payloadBytes, leafPublicKey)) {
-                return VerificationResult(true, null)
-            }
-        }
-    }
-    
-    // Legacy fallback
-    for (rootPem in TRUSTED_ROOT_CERTS_PEM) {
-        try {
-            val cf = CertificateFactory.getInstance("X.509", BouncyCastleProvider.PROVIDER_NAME)
-            val root = cf.generateCertificate(ByteArrayInputStream(rootPem.toByteArray())) as X509Certificate
-            for (payloadString in payloads) {
-                val payloadBytes = payloadString.toByteArray(StandardCharsets.UTF_8)
-                if (verifySignatureRobust(signatureBytes, payloadBytes, root.publicKey)) {
-                    return VerificationResult(true, null)
-                }
-            }
-        } catch (e: Exception) { continue }
-    }
-    
-    return VerificationResult(false, "Attestation verification failed")
-}
-
-internal fun verifyHeartbeatAttestation(input: HeartbeatAttestationInput, revocationManager: RevocationManager? = null): VerificationResult {
-    if (Security.getProvider(BouncyCastleProvider.PROVIDER_NAME) == null) {
-        Security.insertProviderAt(BouncyCastleProvider(), 1)
-    }
-
-    if (input.heartbeatSig.isEmpty()) {
-        return VerificationResult(false, "heartbeatSig missing")
-    }
-
-    val signatureBytes = decodeBase64(input.heartbeatSig)
-        ?: return VerificationResult(false, "heartbeatSig is not valid base64")
-
-    val hasModernHeartbeatBinding = input.ctr != null && !input.recordId.isNullOrBlank()
-    val payloads = if (hasModernHeartbeatBinding) {
-        listOf(buildRecordHeartbeatPayload(input.id, input.lastSyncUtc, input.ctr, input.recordId))
-    } else {
-        linkedSetOf(
-            buildRecordHeartbeatPayload(input.id, input.lastSyncUtc, input.ctr, input.recordId),
-            "heartbeat:${input.id}:${input.lastSyncUtc}"
-        ).toList()
-    }
-    var leafPublicKey: PublicKey? = null
-    var authorityPublicKey: PublicKey? = null
-
-    if (!input.certificateChain.isNullOrEmpty()) {
-        val chainResult = validateCertificateChain(
-            input.certificateChain,
-            null,
-            input.trustProfile ?: "prod",
-            revocationManager
-        )
-        if (!chainResult.ok) {
-            return VerificationResult(false, chainResult.reason)
-        }
-        leafPublicKey = chainResult.certificates.firstOrNull()?.publicKey
-        authorityPublicKey = chainResult.certificates.getOrNull(1)?.publicKey
-    }
-
-    if (leafPublicKey != null) {
-        for (payloadString in payloads) {
-            val payloadBytes = payloadString.toByteArray(StandardCharsets.UTF_8)
-            if (verifySignatureRobust(signatureBytes, payloadBytes, leafPublicKey)) {
-                return VerificationResult(true, null)
-            }
-        }
-    }
-
-    if (authorityPublicKey != null && !hasModernHeartbeatBinding) {
-        val payloadBytes = "heartbeat:${input.id}:${input.lastSyncUtc}".toByteArray(StandardCharsets.UTF_8)
-        if (verifySignatureRobust(signatureBytes, payloadBytes, authorityPublicKey)) {
+    for (payloadString in payloads) {
+        if (MlDsa.verify(devicePublicKey, payloadString.toByteArray(StandardCharsets.UTF_8), signatureBytes)) {
             return VerificationResult(true, null)
         }
     }
-
-    return VerificationResult(false, "Heartbeat verification failed: no leaf public key")
+    return VerificationResult(false, "Attestation verification failed")
 }
+
+/**
+ * dotluku "Identity Binding Suffix", DAC side: the record's signature covers identity.dac_serial,
+ * so the verifier requires a valid ML-DSA-65 DAC chain (evaluated at the DAC anchor), a DAC leaf
+ * whose public key equals the record public_key, and a DAC serial equal to the bound serial.
+ */
+internal fun verifyDacBinding(
+    publicKeyBase64: String,
+    dacSerial: String?,
+    certificateChain: String,
+    vendor: String?,
+    trustProfile: String,
+    revocationManager: RevocationManager? = null,
+    trustedRoots: List<X509Certificate> = PINNED_ROOT_CERTIFICATES
+): VerificationResult {
+    if (MlDsa.decodePublicKey(publicKeyBase64) == null) {
+        return VerificationResult(false, "record public_key is not a 1952-byte ML-DSA-65 key")
+    }
+    if (dacSerial.isNullOrEmpty()) {
+        return VerificationResult(false, "record does not bind a DAC serial (identity.dac_serial)")
+    }
+    val chainResult = validateCertificateChain(
+        certificateChain, null, trustProfile, revocationManager,
+        CertificateValidityAnchor.DAC_NOT_BEFORE_PLUS_GRACE, trustedRoots
+    )
+    if (!chainResult.ok) return VerificationResult(false, chainResult.reason)
+    val leaf = chainResult.certificates.first()
+    if (!publicKeyMatchesCertificateLeaf(leaf, publicKeyBase64)) {
+        return VerificationResult(false, "DAC leaf public key does not match the record public_key")
+    }
+    if (certificateSerialHex(leaf) != dacSerial) {
+        return VerificationResult(false, "DAC serial does not match the bound identity.dac_serial")
+    }
+    vendorMismatch(leaf, vendor)?.let { return it }
+    return VerificationResult(true, null)
+}
+
+/**
+ * dotluku "Identity Binding Suffix", heartbeat side: a valid ML-DSA-65 SLAC chain, a SLAC leaf
+ * whose public key equals the record public_key, and a SLAC serial equal to identity.slac_serial.
+ * [created] is the record time used for the chain validity window (null skips it).
+ */
+internal fun verifySlacBinding(
+    publicKeyBase64: String,
+    slacSerial: String?,
+    certificateChain: String,
+    created: Long?,
+    trustProfile: String,
+    revocationManager: RevocationManager? = null,
+    trustedRoots: List<X509Certificate> = PINNED_ROOT_CERTIFICATES
+): VerificationResult {
+    if (MlDsa.decodePublicKey(publicKeyBase64) == null) {
+        return VerificationResult(false, "record public_key is not a 1952-byte ML-DSA-65 key")
+    }
+    if (slacSerial.isNullOrEmpty()) {
+        return VerificationResult(false, "record does not bind a SLAC serial (identity.slac_serial)")
+    }
+    val chainResult = validateCertificateChain(
+        certificateChain, created, trustProfile, revocationManager,
+        CertificateValidityAnchor.CREATED, trustedRoots
+    )
+    if (!chainResult.ok) return VerificationResult(false, chainResult.reason)
+    val leaf = chainResult.certificates.first()
+    if (!publicKeyMatchesCertificateLeaf(leaf, publicKeyBase64)) {
+        return VerificationResult(false, "SLAC leaf public key does not match the record public_key")
+    }
+    if (certificateSerialHex(leaf) != slacSerial) {
+        return VerificationResult(false, "SLAC serial does not match the bound identity.slac_serial")
+    }
+    return VerificationResult(true, null)
+}
+
+private fun vendorMismatch(leaf: X509Certificate, vendor: String?): VerificationResult? {
+    if (vendor == null) return null
+    for (rdn in leaf.subjectX500Principal.name.split(",")) {
+        if (rdn.trim().startsWith("O=")) {
+            return if (rdn.trim().substring(2) == vendor) null
+            else VerificationResult(false, "Certificate does not contain expected vendor $vendor")
+        }
+    }
+    return VerificationResult(false, "Certificate does not contain expected vendor $vendor")
+}
+
+/**
+ * Lowercase hex of the DER serialNumber INTEGER content octets, including any leading 00
+ * (the minimal two's-complement encoding that DER mandates).
+ */
+internal fun certificateSerialHex(certificate: X509Certificate): String =
+    certificate.serialNumber.toByteArray().joinToString("") { "%02x".format(it) }
 
 private val certValidationCache = ConcurrentHashMap<String, CertificateChainValidationResult>()
 
@@ -350,9 +374,11 @@ internal fun validateCertificateChain(
     created: Long?,
     trustProfile: String,
     revocationManager: RevocationManager? = null,
-    validityAnchor: CertificateValidityAnchor = CertificateValidityAnchor.CREATED
+    validityAnchor: CertificateValidityAnchor = CertificateValidityAnchor.CREATED,
+    trustedRoots: List<X509Certificate> = PINNED_ROOT_CERTIFICATES
 ): CertificateChainValidationResult {
-    val cacheKey = if (revocationManager == null) {
+    // Only results against the pinned roots are cached.
+    val cacheKey = if (revocationManager == null && trustedRoots === PINNED_ROOT_CERTIFICATES) {
         "$certificateChain|$created|$trustProfile|$validityAnchor"
     } else {
         null
@@ -370,7 +396,8 @@ internal fun validateCertificateChain(
         created,
         trustProfile,
         revocationManager,
-        validityAnchor
+        validityAnchor,
+        trustedRoots
     )
 
     if (cacheKey != null) {
@@ -380,16 +407,25 @@ internal fun validateCertificateChain(
     return result
 }
 
+/** True when the certificate's key and signature are both ML-DSA-65 with absent parameters. */
+private fun isMlDsa65Certificate(certificate: X509Certificate): Boolean = try {
+    val parsed = Certificate.getInstance(certificate.encoded)
+    MlDsa.isMlDsa65Algorithm(parsed.signatureAlgorithm) &&
+        MlDsa.isMlDsa65Algorithm(parsed.tbsCertificate.signature) &&
+        MlDsa.rawPublicKey(parsed.subjectPublicKeyInfo) != null
+} catch (_: Exception) {
+    false
+}
+
 internal fun validateCertificateChainInner(
     certificateChain: String,
     created: Long?,
     trustProfile: String,
     revocationManager: RevocationManager? = null,
-    validityAnchor: CertificateValidityAnchor = CertificateValidityAnchor.CREATED
+    validityAnchor: CertificateValidityAnchor = CertificateValidityAnchor.CREATED,
+    trustedRoots: List<X509Certificate> = PINNED_ROOT_CERTIFICATES
 ): CertificateChainValidationResult {
-    if (Security.getProvider(BouncyCastleProvider.PROVIDER_NAME) == null) {
-        Security.insertProviderAt(BouncyCastleProvider(), 1)
-    }
+    ensureBouncyCastle()
 
     return try {
         val cf = CertificateFactory.getInstance("X.509", BouncyCastleProvider.PROVIDER_NAME)
@@ -406,6 +442,13 @@ internal fun validateCertificateChainInner(
                 if (revocationManager.isRevoked(cert)) {
                     return CertificateChainValidationResult(false, "Certificate is revoked: ${sha256Hex(extractRawPublicKey(cert.publicKey))}")
                 }
+            }
+        }
+
+        // dotluku "Signature Algorithm Profile": every certificate carries an ML-DSA-65 key and signature.
+        for ((index, cert) in certs.withIndex()) {
+            if (!isMlDsa65Certificate(cert)) {
+                return CertificateChainValidationResult(false, "Certificate at level $index is not ML-DSA-65 (key and signature must use OID ${MlDsa.OID})")
             }
         }
 
@@ -429,21 +472,10 @@ internal fun validateCertificateChainInner(
 
         for (i in certs.indices) {
             val current = certs[i]
-            var verified = false
-
-            if (i + 1 < certs.size) {
-                val next = certs[i + 1]
-                verified = verifyCertificateSignature(current, next.publicKey)
+            val verified = if (i + 1 < certs.size) {
+                verifyCertificateSignature(current, certs[i + 1].publicKey)
             } else {
-                for (rootPem in TRUSTED_ROOT_CERTS_PEM) {
-                    verified = try {
-                        val root = cf.generateCertificate(ByteArrayInputStream(rootPem.trimIndent().trim().toByteArray())) as X509Certificate
-                        verifyCertificateSignature(current, root.publicKey)
-                    } catch (_: Exception) {
-                        false
-                    }
-                    if (verified) break
-                }
+                trustedRoots.any { root -> verifyCertificateSignature(current, root.publicKey) }
             }
 
             if (!verified) {
@@ -473,45 +505,38 @@ internal fun validateCertificateChainInner(
     }
 }
 
-internal fun publicKeyMatchesEd25519CertificateLeaf(certificate: X509Certificate, publicKeyBase64: String): Boolean {
-    val expected = decodeBase64(publicKeyBase64) ?: return false
-    val actual = extractRawPublicKey(certificate.publicKey)
-    return actual.size == 32 && actual.contentEquals(expected)
+/** True when the certificate's ML-DSA-65 public key equals the raw key in [publicKeyBase64]. */
+internal fun publicKeyMatchesCertificateLeaf(certificate: X509Certificate, publicKeyBase64: String): Boolean {
+    val expected = MlDsa.decodePublicKey(publicKeyBase64) ?: return false
+    val actual = try {
+        MlDsa.rawPublicKey(Certificate.getInstance(certificate.encoded).subjectPublicKeyInfo)
+    } catch (_: Exception) {
+        null
+    } ?: return false
+    return MessageDigest.isEqual(actual, expected)
 }
 
 internal fun verifyPayloadSignatureWithPublicKey(publicKey: PublicKey, signatureBase64: String, payload: String): VerificationResult {
-    val signatureBytes = decodeBase64(signatureBase64)
+    val signatureBytes = MlDsa.decodeBase64Strict(signatureBase64)
         ?: return VerificationResult(false, "signature is not valid base64")
 
-    return if (verifySignatureRobust(signatureBytes, payload.toByteArray(StandardCharsets.UTF_8), publicKey)) {
+    return if (MlDsa.verify(publicKey, payload.toByteArray(StandardCharsets.UTF_8), signatureBytes)) {
         VerificationResult(true, null)
     } else {
         VerificationResult(false, "Signature verification failed against certificate public key")
     }
 }
 
+/** ML-DSA-65 only: the certificate's signatureAlgorithm must be the ML-DSA-65 OID with absent parameters. */
 private fun verifyCertificateSignature(certificate: X509Certificate, issuerPublicKey: PublicKey): Boolean {
-    return try {
-        val alg = when {
-            certificate.sigAlgName.contains("ECDSA", ignoreCase = true) -> "SHA256withECDSA"
-            certificate.sigAlgName == "1.2.840.10045.4.3.2" -> "SHA256withECDSA"
-            certificate.sigAlgName == "2.16.840.1.101.3.4.3.18" -> "ML-DSA"
-            certificate.sigAlgName == "1.3.101.112" -> "Ed25519"
-            else -> certificate.sigAlgName
-        }
-        val sig = Signature.getInstance(alg, BouncyCastleProvider.PROVIDER_NAME)
-        sig.initVerify(issuerPublicKey)
-        sig.update(certificate.tbsCertificate)
-        sig.verify(certificate.signature)
-    } catch (_: Exception) {
-        false
-    }
+    if (certificate.sigAlgOID != MlDsa.OID || certificate.sigAlgParams != null) return false
+    return MlDsa.verify(issuerPublicKey, certificate.tbsCertificate, certificate.signature)
 }
 
+private const val LUKUROOT_EXTERNAL_IDENTITY_OID = "1.3.6.1.4.1.65432.1.4"
+
 internal fun verifyExternalIdentity(input: ExternalIdentityInput, revocationManager: RevocationManager? = null): VerificationResult {
-    if (Security.getProvider(BouncyCastleProvider.PROVIDER_NAME) == null) {
-        Security.insertProviderAt(BouncyCastleProvider(), 1)
-    }
+    ensureBouncyCastle()
 
     val signatureBytes = decodeBase64(input.signature)
         ?: return VerificationResult(false, "signature is not valid base64")
@@ -544,28 +569,42 @@ internal fun verifyExternalIdentity(input: ExternalIdentityInput, revocationMana
         return VerificationResult(false, "Root fingerprint mismatch: expected ${input.rootFingerprint}, got $actualRootFingerprint")
     }
 
-    var isTrusted = input.trustedFingerprints.map { it.lowercase() }.contains(actualRootFingerprint)
-    if (!isTrusted) {
-        for (rootPem in TRUSTED_ROOT_CERTS_PEM) {
-            try {
-                val root = cf.generateCertificate(ByteArrayInputStream(rootPem.toByteArray())) as X509Certificate
-                if (sha256Hex(root.encoded) == actualRootFingerprint) {
-                    // Check for OID 1.3.6.1.4.1.65432.1.4
-                    if (certs[0].criticalExtensionOIDs?.contains("1.3.6.1.4.1.65432.1.4") == true ||
-                        certs[0].nonCriticalExtensionOIDs?.contains("1.3.6.1.4.1.65432.1.4") == true) {
-                        isTrusted = true
-                        break
-                    }
-                }
-            } catch (e: Exception) { continue }
+    val payloadBytes = input.expectedPayload.toByteArray(StandardCharsets.UTF_8)
+    val explicitlyTrusted = input.trustedFingerprints.map { it.lowercase() }.contains(actualRootFingerprint)
+    val lukuRoot = PINNED_ROOT_CERTIFICATES.any { sha256Hex(it.encoded) == actualRootFingerprint }
+    if (lukuRoot) {
+        // Lukuroot exception: only for a leaf carrying the LukuID external-identity OID (unless the
+        // auditor listed the root), and the whole chain under the LukuID root is ML-DSA-65
+        // (dotluku "Signature Algorithm Profile").
+        val leaf = certs[0]
+        if (!explicitlyTrusted &&
+            leaf.criticalExtensionOIDs?.contains(LUKUROOT_EXTERNAL_IDENTITY_OID) != true &&
+            leaf.nonCriticalExtensionOIDs?.contains(LUKUROOT_EXTERNAL_IDENTITY_OID) != true) {
+            return VerificationResult(false, "Root fingerprint $actualRootFingerprint is not in the trusted list")
+        }
+        for ((index, cert) in certs.withIndex()) {
+            if (!isMlDsa65Certificate(cert)) {
+                return VerificationResult(false, "External identity certificate at level $index is not ML-DSA-65")
+            }
+            val issuerKey = if (index + 1 < certs.size) certs[index + 1].publicKey else cert.publicKey
+            if (!verifyCertificateSignature(cert, issuerKey)) {
+                return VerificationResult(false, "External identity chain signature verification failed at level $index")
+            }
+        }
+        return if (MlDsa.verify(leaf.publicKey, payloadBytes, signatureBytes)) {
+            VerificationResult(true, null)
+        } else {
+            VerificationResult(false, "External identity signature verification failed")
         }
     }
 
-    if (!isTrusted) return VerificationResult(false, "Root fingerprint $actualRootFingerprint is not in the trusted list")
+    if (!explicitlyTrusted) {
+        return VerificationResult(false, "Root fingerprint $actualRootFingerprint is not in the trusted list")
+    }
 
+    // Third-party roots are out of the LukuID signature profile and keep their issuers' algorithms.
     return try {
-        val payloadBytes = input.expectedPayload.toByteArray(StandardCharsets.UTF_8)
-        if (verifySignatureRobust(signatureBytes, payloadBytes, certs[0].publicKey)) {
+        if (verifyThirdPartySignature(signatureBytes, payloadBytes, certs[0].publicKey)) {
             VerificationResult(true, null)
         } else {
             VerificationResult(false, "External identity signature verification failed")
@@ -593,75 +632,32 @@ private fun sha256Hex(input: ByteArray): String {
     return digest.joinToString("") { "%02x".format(it) }
 }
 
-private fun verifySignatureRobust(signatureBytes: ByteArray, payloadBytes: ByteArray, publicKey: PublicKey): Boolean {
-    if (Security.getProvider(BouncyCastleProvider.PROVIDER_NAME) == null) {
-        Security.insertProviderAt(BouncyCastleProvider(), 1)
+/**
+ * Third-party external identities only: the algorithm is taken from the certificate key
+ * (never guessed from signature length). LukuID evidence never uses this path.
+ */
+private fun verifyThirdPartySignature(signatureBytes: ByteArray, payloadBytes: ByteArray, publicKey: PublicKey): Boolean {
+    MlDsa.rawPublicKey(publicKey)?.let { return MlDsa.verify(it, payloadBytes, signatureBytes) }
+    val algorithm = when (publicKey.algorithm.uppercase()) {
+        "ED25519", "EDDSA" -> "Ed25519"
+        "EC", "ECDSA" -> "SHA256withECDSA"
+        else -> return false
     }
-
-    // 1. Try ML-DSA-65 if signature length is 3309
-    if (signatureBytes.size == 3309) {
+    val candidates = if (algorithm == "SHA256withECDSA" && signatureBytes.size == 64) {
+        listOfNotNull(rawSignatureToDer(signatureBytes))
+    } else {
+        listOf(signatureBytes)
+    }
+    return candidates.any { candidate ->
         try {
-            val sig = Signature.getInstance("ML-DSA", BouncyCastleProvider.PROVIDER_NAME)
+            val sig = Signature.getInstance(algorithm, BouncyCastleProvider.PROVIDER_NAME)
             sig.initVerify(publicKey)
             sig.update(payloadBytes)
-            if (sig.verify(signatureBytes)) return true
-        } catch (e: Exception) { /* Try next */ }
-    }
-
-    // 2. Try Ed25519 if key size suggests Ed25519 (size 32 for raw public key)
-    val rawKey = try { extractRawPublicKey(publicKey) } catch (e: Exception) { publicKey.encoded }
-    if (rawKey.size == 32) {
-        try {
-            val sig = Signature.getInstance("Ed25519", BouncyCastleProvider.PROVIDER_NAME)
-            sig.initVerify(publicKey)
-            sig.update(payloadBytes)
-            if (sig.verify(signatureBytes)) return true
-        } catch (e: Exception) { /* Try next */ }
-    }
-
-    // 3. Try ECDSA P-256 (SHA256withECDSA)
-    try {
-        val sig = Signature.getInstance("SHA256withECDSA", BouncyCastleProvider.PROVIDER_NAME)
-        sig.initVerify(publicKey)
-        sig.update(payloadBytes)
-        if (sig.verify(signatureBytes)) return true
-    } catch (e: Exception) { /* Try next */ }
-
-    if (signatureBytes.size == 64) {
-        try {
-            val derSignature = rawSignatureToDer(signatureBytes)
-            if (derSignature != null) {
-                val sig = Signature.getInstance("SHA256withECDSA", BouncyCastleProvider.PROVIDER_NAME)
-                sig.initVerify(publicKey)
-                sig.update(payloadBytes)
-                if (sig.verify(derSignature)) return true
-            }
-        } catch (e: Exception) { /* Try next */ }
-    }
-
-    // 4. Try all algorithms as fallback in case rawKey size detection was off
-    for (alg in listOf("Ed25519", "ML-DSA", "SHA256withECDSA")) {
-        try {
-            val sig = Signature.getInstance(alg, BouncyCastleProvider.PROVIDER_NAME)
-            sig.initVerify(publicKey)
-            sig.update(payloadBytes)
-            if (sig.verify(signatureBytes)) return true
-        } catch (e: Exception) { /* Try next */ }
-
-        if (alg == "SHA256withECDSA" && signatureBytes.size == 64) {
-            try {
-                val derSignature = rawSignatureToDer(signatureBytes)
-                if (derSignature != null) {
-                    val sig = Signature.getInstance(alg, BouncyCastleProvider.PROVIDER_NAME)
-                    sig.initVerify(publicKey)
-                    sig.update(payloadBytes)
-                    if (sig.verify(derSignature)) return true
-                }
-            } catch (e: Exception) { /* Try next */ }
+            sig.verify(candidate)
+        } catch (_: Exception) {
+            false
         }
     }
-
-    return false
 }
 
 private fun rawSignatureToDer(raw: ByteArray): ByteArray? {

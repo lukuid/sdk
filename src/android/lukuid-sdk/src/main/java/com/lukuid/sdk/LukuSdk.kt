@@ -450,92 +450,10 @@ class LukuSdk(
         fun selfTest(): List<SelfTestResult> {
             val results = mutableListOf<SelfTestResult>()
 
-            // 1. Ed25519 (Sign and Verify)
-            try {
-                val keyPairGen = java.security.KeyPairGenerator.getInstance("Ed25519")
-                val keyPair = keyPairGen.generateKeyPair()
-                val msg = "abc".toByteArray(Charsets.UTF_8)
-                
-                var signPassed = false
-                var sig: ByteArray? = null
-                try {
-                    val signature = java.security.Signature.getInstance("Ed25519")
-                    signature.initSign(keyPair.private)
-                    signature.update(msg)
-                    sig = signature.sign()
-                    signPassed = true
-                } catch (e: Exception) {
-                }
-                results.add(SelfTestResult("Ed25519", "SIGN", signPassed, "LUKUID-KAT-ED25519-SIGN-01"))
+            // LukuID signs and verifies with ML-DSA-65 only (dotluku "Signature Algorithm Profile");
+            // Ed25519 and P-256 are no longer part of the trust model and have no self-test.
 
-                var verifyPassed = false
-                var rejectPassed = false
-                if (sig != null) {
-                    try {
-                        val verifier = java.security.Signature.getInstance("Ed25519")
-                        verifier.initVerify(keyPair.public)
-                        verifier.update(msg)
-                        verifyPassed = verifier.verify(sig)
-
-                        val rejectVerifier = java.security.Signature.getInstance("Ed25519")
-                        rejectVerifier.initVerify(keyPair.public)
-                        rejectVerifier.update("abd".toByteArray(Charsets.UTF_8))
-                        rejectPassed = !rejectVerifier.verify(sig)
-                    } catch (e: Exception) {
-                    }
-                }
-                results.add(SelfTestResult("Ed25519", "VERIFY", verifyPassed, "LUKUID-KAT-ED25519-VERIFY-01"))
-                results.add(SelfTestResult("Ed25519", "REJECT", rejectPassed, "LUKUID-KAT-ED25519-REJECT-01"))
-            } catch (e: Exception) {
-                results.add(SelfTestResult("Ed25519", "SIGN", false, "LUKUID-KAT-ED25519-SIGN-01"))
-                results.add(SelfTestResult("Ed25519", "VERIFY", false, "LUKUID-KAT-ED25519-VERIFY-01"))
-                results.add(SelfTestResult("Ed25519", "REJECT", false, "LUKUID-KAT-ED25519-REJECT-01"))
-            }
-
-            // 2. P-256 (Sign, Verify, Reject)
-            try {
-                val keyPairGen = java.security.KeyPairGenerator.getInstance("EC")
-                keyPairGen.initialize(java.security.spec.ECGenParameterSpec("secp256r1"))
-                val keyPair = keyPairGen.generateKeyPair()
-                val msg = "abc".toByteArray(Charsets.UTF_8)
-
-                var signPassed = false
-                var sig: ByteArray? = null
-                try {
-                    val signature = java.security.Signature.getInstance("SHA256withECDSA")
-                    signature.initSign(keyPair.private)
-                    signature.update(msg)
-                    sig = signature.sign()
-                    signPassed = true
-                } catch (_: Exception) {
-                }
-                results.add(SelfTestResult("P256", "SIGN", signPassed, "NIST-KAT-P256-SIGN-01"))
-
-                var verifyPassed = false
-                var rejectPassed = false
-                if (sig != null) {
-                    try {
-                        val verifier = java.security.Signature.getInstance("SHA256withECDSA")
-                        verifier.initVerify(keyPair.public)
-                        verifier.update(msg)
-                        verifyPassed = verifier.verify(sig)
-
-                        val rejectVerifier = java.security.Signature.getInstance("SHA256withECDSA")
-                        rejectVerifier.initVerify(keyPair.public)
-                        rejectVerifier.update("abd".toByteArray(Charsets.UTF_8))
-                        rejectPassed = !rejectVerifier.verify(sig)
-                    } catch (_: Exception) {
-                    }
-                }
-                results.add(SelfTestResult("P256", "VERIFY", verifyPassed, "NIST-KAT-P256-VERIFY-01"))
-                results.add(SelfTestResult("P256", "REJECT", rejectPassed, "NIST-KAT-P256-REJECT-01"))
-            } catch (_: Exception) {
-                results.add(SelfTestResult("P256", "SIGN", false, "NIST-KAT-P256-SIGN-01"))
-                results.add(SelfTestResult("P256", "VERIFY", false, "NIST-KAT-P256-VERIFY-01"))
-                results.add(SelfTestResult("P256", "REJECT", false, "NIST-KAT-P256-REJECT-01"))
-            }
-
-            // 3. SHA-256 (FIPS 180-4 "abc")
+            // 1. SHA-256 (FIPS 180-4 "abc")
             try {
                 val md = java.security.MessageDigest.getInstance("SHA-256")
                 val hash = md.digest("abc".toByteArray())
@@ -546,23 +464,18 @@ class LukuSdk(
                 results.add(SelfTestResult("SHA-256", "HASH", false, "NIST-KAT-SHA256-01"))
             }
 
-            // 4. ML-DSA-65 (Sign, Verify, Reject)
+            // 2. ML-DSA-65 (Sign, Verify, Reject): pure mode, empty context
             try {
                 // Use Bouncy Castle for ML-DSA
-                val kpg = java.security.KeyPairGenerator.getInstance("ML-DSA", "BC")
-                kpg.initialize(org.bouncycastle.jcajce.spec.MLDSAParameterSpec.ml_dsa_65)
-                val pair = kpg.generateKeyPair()
+                val pair = com.lukuid.sdk.internal.MlDsa.generateKeyPair()
                 val msg = "abc".toByteArray(Charsets.UTF_8)
                 val badMsg = "abd".toByteArray(Charsets.UTF_8)
 
                 var signPassed = false
                 var sig: ByteArray? = null
                 try {
-                    val signer = java.security.Signature.getInstance("ML-DSA", "BC")
-                    signer.initSign(pair.private)
-                    signer.update(msg)
-                    sig = signer.sign()
-                    signPassed = true
+                    sig = com.lukuid.sdk.internal.MlDsa.sign(pair.private, msg)
+                    signPassed = sig.size == com.lukuid.sdk.internal.MlDsa.SIGNATURE_BYTES
                 } catch (e: Exception) {
                 }
                 results.add(SelfTestResult("ML-DSA-65", "SIGN", signPassed, "NIST-KAT-MLDSA-SIGN-01"))
@@ -571,15 +484,8 @@ class LukuSdk(
                 var rejectPassed = false
                 if (sig != null) {
                     try {
-                        val verifier = java.security.Signature.getInstance("ML-DSA", "BC")
-                        verifier.initVerify(pair.public)
-                        verifier.update(msg)
-                        verifyPassed = verifier.verify(sig)
-
-                        val rejectVerifier = java.security.Signature.getInstance("ML-DSA", "BC")
-                        rejectVerifier.initVerify(pair.public)
-                        rejectVerifier.update(badMsg)
-                        rejectPassed = !rejectVerifier.verify(sig)
+                        verifyPassed = com.lukuid.sdk.internal.MlDsa.verify(pair.public, msg, sig)
+                        rejectPassed = !com.lukuid.sdk.internal.MlDsa.verify(pair.public, badMsg, sig)
                     } catch (e: Exception) {
                     }
                 }

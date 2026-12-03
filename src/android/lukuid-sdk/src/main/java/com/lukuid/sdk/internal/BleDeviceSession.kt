@@ -450,7 +450,7 @@ internal class BleDeviceSession(
         )
 
         val attestationSig = infoFieldAsBase64(normalized["signature"])
-        val attestationAlg = normalized["attestationAlg"]?.toString() ?: "ed25519"
+        val attestationAlg = normalized["attestationAlg"]?.toString() ?: "ML-DSA-65"
         val attestationPayloadVersion = 1
         val certificateChain = assembleInfoCertificateChain(normalized)
 

@@ -11,7 +11,8 @@ import java.nio.file.Path
 
 /**
  * Every device-signed record binds the firmware that signed it (dotluku "Firmware Binding").
- * The samples are real exports from the test-PKI Environment card and Animal Reader.
+ * The committed test-PKI samples are legacy Ed25519 exports and are now rejected
+ * (RECORD_ALG_UNSUPPORTED), so the binding rules run against freshly signed ML-DSA-65 records.
  */
 class FirmwareBindingTest {
     private val samples = listOf("firmware-bound-environment.luku", "firmware-bound-reader.luku")
@@ -35,12 +36,46 @@ class FirmwareBindingTest {
         throw java.io.FileNotFoundException("Missing sample archive $name")
     }
 
-    private fun open(name: String): LukuArchive = LukuArchive.open(sampleFile(name).readBytes())
+    private val options = LukuVerifyOptions(allowUntrustedRoots = true, skipCertificateTemporalChecks = true, trustProfile = "dev")
+    private val attachmentBytes = "firmware-binding".toByteArray()
+    private val checksum = java.security.MessageDigest.getInstance("SHA-256").digest(attachmentBytes).joinToString("") { "%02x".format(it) }
+
+    private fun sign(key: TestPki.Key, record: JSONObject): String {
+        val canonical = LukuArchive.recomputeSignedCanonicalString(record, record.optJSONObject("payload"), "FW-TEST", key.publicKeyBase64, record.optString("previous_signature"))!!
+        val signature = key.sign(canonical)
+        record.put("canonical_string", canonical).put("signature", signature).put("alg", "ML-DSA-65")
+        return signature
+    }
+
+    /** scan, attachment, custody, environment, location: all firmware-bound and ML-DSA-65 signed. */
+    private fun build(withFirmware: Boolean = true): ByteArray {
+        val key = TestPki.key()
+        val pk = key.publicKeyBase64
+        fun base(type: String) = JSONObject().put("type", type).put("vendor", "LUKUID").put("device_id", "FW-TEST").put("public_key", pk)
+        val scanPayload = JSONObject().put("ctr", 1).put("timestamp_utc", 1000).put("uptime_us", 5).put("profile", "animal").put("protocol", "FDX-B").put("scan_version", "1.0").put("tag_id", "999")
+        if (withFirmware) scanPayload.put("firmware", "v1.0.0")
+        val scan = base("scan").put("id", "SCAN-1").put("previous_signature", TestPki.genesis(pk)).put("payload", scanPayload)
+        val scanLink = TestPki.link(sign(key, scan))
+        val attachment = base("attachment").put("id", "ATT-1").put("parent_id", "SCAN-1").put("parent_signature", scanLink).put("timestamp_utc", 1001)
+            .put("checksum", checksum).put("mime", "text/plain").put("title", "Note")
+        val custody = base("custody").put("id", "CUS-1").put("parent_id", "SCAN-1").put("parent_signature", scanLink).put("timestamp_utc", 1002)
+            .put("payload", JSONObject().put("event", "handoff").put("status", "received").put("context_ref", "ref-1"))
+        val envPayload = JSONObject().put("ctr", 2).put("timestamp_utc", 1003).put("uptime_us", 6).put("temp_c", 20.0)
+        if (withFirmware) envPayload.put("firmware", "v1.0.0")
+        val environment = base("environment").put("id", "ENV-1").put("previous_signature", scanLink).put("payload", envPayload)
+        val location = base("location").put("parent_id", "SCAN-1").put("parent_signature", scanLink).put("timestamp_utc", 1004).put("lat", 60.1699).put("lng", 24.9384)
+        for (record in listOf(attachment, custody, location)) if (withFirmware) record.put("firmware", "v1.0.0")
+        for (record in listOf(attachment, custody, environment, location)) sign(key, record)
+        val block = LukuArchive.buildBlockFromRecords(0, 1005, null, LukuDeviceIdentity("FW-TEST", pk, "LUKUID"), listOf(scan, attachment, custody, environment, location), null)
+        return LukuArchive.exportBlocksWithManifest(listOf(block), mapOf(checksum to attachmentBytes), "firmware binding", linkedMapOf(), TestPki.key().signer()).saveToBytes()
+    }
+
+    private val bound by lazy { build() }
+
+    private fun open(): LukuArchive = LukuArchive.open(bound)
 
     private fun criticalCodes(archive: LukuArchive): List<String> =
-        archive.verify(LukuVerifyOptions(allowUntrustedRoots = false, skipCertificateTemporalChecks = true, trustProfile = "test"))
-            .filter { it.criticality == Criticality.CRITICAL }
-            .map { it.code }
+        archive.verify(options).filter { it.criticality == Criticality.CRITICAL }.map { it.code }
 
     private fun holder(record: JSONObject): JSONObject =
         if (slot.getValue(record.getString("type")).second) record.getJSONObject("payload") else record
@@ -52,75 +87,76 @@ class FirmwareBindingTest {
         record.put("canonical_string", parts.joinToString(":"))
     }
 
-    private fun tampered(name: String, index: Int, edit: (JSONObject) -> Unit): List<String> {
-        val archive = open(name)
+    private fun tampered(index: Int, edit: (JSONObject) -> Unit): List<String> {
+        val archive = open()
         edit(archive.blocks[0].batch[index])
         return criticalCodes(archive)
     }
 
     @Test
+    fun legacySampleArchivesAreRejected() {
+        for (name in samples) {
+            val issues = LukuArchive.open(sampleFile(name).readBytes())
+                .verify(LukuVerifyOptions(allowUntrustedRoots = false, skipCertificateTemporalChecks = true, trustProfile = "test"))
+            assertTrue(name, issues.any { it.code == "RECORD_ALG_UNSUPPORTED" && it.criticality == Criticality.CRITICAL })
+        }
+    }
+
+    @Test
     fun firmwareBoundSamplesVerify() {
-        for (name in samples) assertEquals(name, emptyList<String>(), criticalCodes(open(name)))
+        assertEquals(emptyList<String>(), criticalCodes(open()))
     }
 
     @Test
     fun everyRecordSignsItsFirmwareInThePrefix() {
         val seen = mutableListOf<String>()
-        for (name in samples) {
-            for (record in open(name).blocks[0].batch) {
-                val type = record.getString("type")
-                assertEquals("$name $type", "v1.0.0", holder(record).getString("firmware"))
-                assertEquals("$name $type", "v1.0.0", record.getString("canonical_string").split(":")[slot.getValue(type).first])
-                seen.add(type)
-            }
+        for (record in open().blocks[0].batch) {
+            val type = record.getString("type")
+            assertEquals(type, "v1.0.0", holder(record).getString("firmware"))
+            assertEquals(type, "v1.0.0", record.getString("canonical_string").split(":")[slot.getValue(type).first])
+            seen.add(type)
         }
-        assertEquals(listOf("attachment", "attachment", "custody", "custody", "environment", "location", "location", "scan"), seen.sorted())
+        assertEquals(listOf("attachment", "custody", "environment", "location", "scan"), seen.sorted())
     }
 
     @Test
     fun aChangedOrRemovedFirmwareFieldIsACanonicalMismatch() {
-        for (name in samples) {
-            for (index in 0 until 4) {
-                var codes = tampered(name, index) { holder(it).put("firmware", "v9.9.9") }
-                assertTrue("$name[$index] $codes", "RECORD_CANONICAL_MISMATCH" in codes)
-                assertFalse("$name[$index] $codes", "RECORD_SIGNATURE_INVALID" in codes)
-                codes = tampered(name, index) { holder(it).remove("firmware") }
-                assertTrue("$name[$index] removed $codes", "RECORD_CANONICAL_MISMATCH" in codes)
-            }
+        for (index in 0 until 5) {
+            var codes = tampered(index) { holder(it).put("firmware", "v9.9.9") }
+            assertTrue("[$index] $codes", "RECORD_CANONICAL_MISMATCH" in codes)
+            assertFalse("[$index] $codes", "RECORD_SIGNATURE_INVALID" in codes)
+            codes = tampered(index) { holder(it).remove("firmware") }
+            assertTrue("[$index] removed $codes", "RECORD_CANONICAL_MISMATCH" in codes)
         }
     }
 
     @Test
     fun aFirmwareChangedInTheSignedStringFailsTheSignature() {
-        for (name in samples) {
-            for (index in 0 until 4) {
-                val codes = tampered(name, index) { holder(it).put("firmware", "v9.9.9"); setSlot(it, "v9.9.9") }
-                assertTrue("$name[$index] $codes", "RECORD_SIGNATURE_INVALID" in codes)
-                assertFalse("$name[$index] $codes", "RECORD_CANONICAL_MISMATCH" in codes)
-            }
+        for (index in 0 until 5) {
+            val codes = tampered(index) { holder(it).put("firmware", "v9.9.9"); setSlot(it, "v9.9.9") }
+            assertTrue("[$index] $codes", "RECORD_SIGNATURE_INVALID" in codes)
+            assertFalse("[$index] $codes", "RECORD_CANONICAL_MISMATCH" in codes)
         }
     }
 
     @Test
     fun aFirmwareBoundRecordCannotPassAsOneFromBeforeTheRule() {
-        for (name in samples) {
-            for (index in 0 until 4) {
-                if (open(name).blocks[0].batch[index].getString("type") == "scan") continue // scan has always had the slot
-                val codes = tampered(name, index) { holder(it).remove("firmware"); setSlot(it, null) }
-                assertTrue("$name[$index] $codes", "RECORD_SIGNATURE_INVALID" in codes)
-                assertFalse("$name[$index] $codes", "RECORD_CANONICAL_MISMATCH" in codes)
-            }
+        for (index in 0 until 5) {
+            if (open().blocks[0].batch[index].getString("type") == "scan") continue // scan has always had the slot
+            val codes = tampered(index) { holder(it).remove("firmware"); setSlot(it, null) }
+            assertTrue("[$index] $codes", "RECORD_SIGNATURE_INVALID" in codes)
+            assertFalse("[$index] $codes", "RECORD_CANONICAL_MISMATCH" in codes)
         }
     }
 
     @Test
     fun recordsFromBeforeFirmwareBindingVerifyWithAWarning() {
-        val options = LukuVerifyOptions(allowUntrustedRoots = false, skipCertificateTemporalChecks = true, trustProfile = "test")
-        val issues = open("first-passable-verification-sample.luku").verify(options)
-        assertTrue(issues.none { it.criticality == Criticality.CRITICAL })
+        val issues = LukuArchive.open(build(withFirmware = false)).verify(options)
+        // scan has always carried the slot (empty here); the others keep the layout without it.
+        assertTrue(issues.joinToString { it.code }, issues.none { it.criticality == Criticality.CRITICAL })
         val warned = issues.filter { it.code == "RECORD_FIRMWARE_MISSING" }
         assertTrue(warned.isNotEmpty())
         assertTrue(warned.all { it.criticality == Criticality.WARNING })
-        for (name in samples) assertTrue(name, open(name).verify(options).none { it.code == "RECORD_FIRMWARE_MISSING" })
+        assertTrue(open().verify(options).none { it.code == "RECORD_FIRMWARE_MISSING" })
     }
 }

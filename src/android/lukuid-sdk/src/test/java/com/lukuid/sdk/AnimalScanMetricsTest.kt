@@ -7,18 +7,14 @@ import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import java.security.KeyPairGenerator
 import java.security.Signature
 import java.util.Base64
 
 class AnimalScanMetricsTest {
 
-    private fun generateEd25519KeyPair(): Pair<java.security.PrivateKey, String> {
-        val kpg = KeyPairGenerator.getInstance("Ed25519")
-        val kp = kpg.generateKeyPair()
-        val pubBytes = kp.public.encoded.takeLast(32).toByteArray()
-        val pubB64 = Base64.getEncoder().encodeToString(pubBytes)
-        return Pair(kp.private, pubB64)
+    private fun generateMlDsaKeyPair(): Pair<java.security.PrivateKey, String> {
+        val key = TestPki.key()
+        return Pair(key.privateKey, key.publicKeyBase64)
     }
 
     private fun buildValidScanEnvelope(
@@ -26,7 +22,7 @@ class AnimalScanMetricsTest {
         scanVersion: String = "1.0.0",
         profile: String = "animal"
     ): Pair<JSONObject, java.security.PrivateKey> {
-        val (privKey, pubB64) = generateEd25519KeyPair()
+        val (privKey, pubB64) = generateMlDsaKeyPair()
         val deviceId = "LUKUID-ANIMAL-READER-001"
 
         val payload = JSONObject()
@@ -44,9 +40,9 @@ class AnimalScanMetricsTest {
 
         val formattedMetrics = metrics.joinToString(",") { String.format(java.util.Locale.US, "%.2f", it) }
         val contentStr = "FDX-B:$scanVersion:981098109810981:38.50"
-        val canonicalStr = "$deviceId:$pubB64:scan:SCAN-REC-001:1001:1770823456:120000000:$profile:test_challenge_nonce:AR-v1.0.0:$contentStr:$formattedMetrics:"
+        val canonicalStr = "$deviceId:$pubB64:scan:SCAN-REC-001:1001:1770823456:120000000:$profile:test_challenge_nonce:AR-v1.0.0:$contentStr:$formattedMetrics::::"
 
-        val sigEngine = Signature.getInstance("Ed25519")
+        val sigEngine = Signature.getInstance("ML-DSA-65", org.bouncycastle.jce.provider.BouncyCastleProvider())
         sigEngine.initSign(privKey)
         sigEngine.update(canonicalStr.toByteArray(Charsets.UTF_8))
         val sigB64 = Base64.getEncoder().encodeToString(sigEngine.sign())
@@ -55,7 +51,7 @@ class AnimalScanMetricsTest {
         envelope.put("type", "scan")
         envelope.put("id", "SCAN-REC-001")
         envelope.put("version", "1.0.0")
-        envelope.put("alg", "ED25519")
+        envelope.put("alg", "ML-DSA-65")
         envelope.put("signature", sigB64)
         envelope.put("previous_signature", "")
         envelope.put("canonical_string", canonicalStr)

@@ -563,7 +563,7 @@ final class BleSession: NSObject, CBPeripheralDelegate, LukuDevice {
         )
 
         let attestationSig = infoFieldBase64(map["signature"])
-        let attestationAlg = map["attestationAlg"] as? String ?? "ed25519"
+        let attestationAlg = map["attestationAlg"] as? String ?? "ML-DSA-65"
         let attestationPayloadVersion = 1
 
         let attestation = attestationSig.map {

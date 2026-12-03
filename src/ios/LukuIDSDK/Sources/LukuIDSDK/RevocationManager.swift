@@ -136,11 +136,11 @@ public class RevocationManager {
               let pem = chain.range(of: "-----BEGIN CERTIFICATE-----[\\s\\S]*?-----END CERTIFICATE-----", options: .regularExpression),
               let leafBytes = Data(base64Encoded: chain[pem].replacingOccurrences(of: "-----BEGIN CERTIFICATE-----", with: "").replacingOccurrences(of: "-----END CERTIFICATE-----", with: "").components(separatedBy: .whitespacesAndNewlines).joined()),
               let leaf = SecCertificateCreateWithData(nil, leafBytes as CFData),
-              let key = SecCertificateCopyKey(leaf) else {
+              let key = mldsa65CertificatePublicKey(leaf) else {
             throw NSError(domain: "LukuID.CRL", code: 2, userInfo: [NSLocalizedDescriptionKey: "CRL signing chain rejected"])
         }
-        var error: Unmanaged<CFError>?
-        guard SecKeyVerifySignature(key, .ecdsaSignatureMessageX962SHA256, payload as CFData, signature as CFData, &error) else {
+        // The CRL authority signs the payload bytes with a raw 3309-byte ML-DSA-65 signature.
+        guard LukuMLDSA.verify(publicKey: key, message: payload, signature: signature) else {
             throw NSError(domain: "LukuID.CRL", code: 3, userInfo: [NSLocalizedDescriptionKey: "CRL signature rejected"])
         }
         queue.sync { revokedFingerprints = Set(fingerprints); snapshot = envelope; generatedAt = generated }

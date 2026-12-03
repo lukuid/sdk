@@ -63,62 +63,10 @@ public final class LukuIDClient: NSObject, CBCentralManagerDelegate {
     public static func selfTest() -> [SelfTestResult] {
         var results: [SelfTestResult] = []
 
-        // 1. Ed25519 (Sign, Verify, Reject)
-        if #available(iOS 13.0, macOS 10.15, *) {
-            let privateKey = Curve25519.Signing.PrivateKey()
-            let publicKey = privateKey.publicKey
-            let msg = "abc".data(using: .utf8)!
-            let badMsg = "abd".data(using: .utf8)!
-            var sig: Data?
-            var signPassed = false
-            do {
-                sig = try privateKey.signature(for: msg)
-                signPassed = true
-            } catch {}
-            results.append(SelfTestResult(alg: "Ed25519", operation: "SIGN", passed: signPassed, id: "LUKUID-KAT-ED25519-SIGN-01"))
-            
-            var verifyPassed = false
-            var rejectPassed = false
-            if let signature = sig {
-                verifyPassed = publicKey.isValidSignature(signature, for: msg)
-                rejectPassed = !publicKey.isValidSignature(signature, for: badMsg)
-            }
-            results.append(SelfTestResult(alg: "Ed25519", operation: "VERIFY", passed: verifyPassed, id: "LUKUID-KAT-ED25519-VERIFY-01"))
-            results.append(SelfTestResult(alg: "Ed25519", operation: "REJECT", passed: rejectPassed, id: "LUKUID-KAT-ED25519-REJECT-01"))
-        } else {
-            results.append(SelfTestResult(alg: "Ed25519", operation: "SIGN", passed: false, id: "LUKUID-KAT-ED25519-SIGN-01"))
-            results.append(SelfTestResult(alg: "Ed25519", operation: "VERIFY", passed: false, id: "LUKUID-KAT-ED25519-VERIFY-01"))
-            results.append(SelfTestResult(alg: "Ed25519", operation: "REJECT", passed: false, id: "LUKUID-KAT-ED25519-REJECT-01"))
-        }
+        // LukuID signs and verifies with ML-DSA-65 only (dotluku "Signature Algorithm Profile");
+        // Ed25519 and P-256 are no longer part of the trust model and have no self-test.
 
-        // 2. P-256 (Sign, Verify, Reject)
-        if #available(iOS 13.0, macOS 10.15, *) {
-            do {
-                let privateKey = P256.Signing.PrivateKey()
-                let publicKey = privateKey.publicKey
-                let msg = "abc".data(using: .utf8)!
-                let badMsg = "abd".data(using: .utf8)!
-                
-                let sig = try privateKey.signature(for: msg)
-                results.append(SelfTestResult(alg: "P256", operation: "SIGN", passed: true, id: "NIST-KAT-P256-SIGN-01"))
-                
-                let verifyPassed = publicKey.isValidSignature(sig, for: msg)
-                let rejectPassed = !publicKey.isValidSignature(sig, for: badMsg)
-                
-                results.append(SelfTestResult(alg: "P256", operation: "VERIFY", passed: verifyPassed, id: "NIST-KAT-P256-VERIFY-01"))
-                results.append(SelfTestResult(alg: "P256", operation: "REJECT", passed: rejectPassed, id: "NIST-KAT-P256-REJECT-01"))
-            } catch {
-                results.append(SelfTestResult(alg: "P256", operation: "SIGN", passed: false, id: "NIST-KAT-P256-SIGN-01"))
-                results.append(SelfTestResult(alg: "P256", operation: "VERIFY", passed: false, id: "NIST-KAT-P256-VERIFY-01"))
-                results.append(SelfTestResult(alg: "P256", operation: "REJECT", passed: false, id: "NIST-KAT-P256-REJECT-01"))
-            }
-        } else {
-            results.append(SelfTestResult(alg: "P256", operation: "SIGN", passed: false, id: "NIST-KAT-P256-SIGN-01"))
-            results.append(SelfTestResult(alg: "P256", operation: "VERIFY", passed: false, id: "NIST-KAT-P256-VERIFY-01"))
-            results.append(SelfTestResult(alg: "P256", operation: "REJECT", passed: false, id: "NIST-KAT-P256-REJECT-01"))
-        }
-
-        // 3. SHA-256 (FIPS 180-4 "abc")
+        // 1. SHA-256 (FIPS 180-4 "abc")
         let inputData = "abc".data(using: .utf8)!
         var hash = [UInt8](repeating: 0, count: Int(CC_SHA256_DIGEST_LENGTH))
         inputData.withUnsafeBytes {
@@ -128,7 +76,7 @@ public final class LukuIDClient: NSObject, CBCentralManagerDelegate {
         let passed = hex == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         results.append(SelfTestResult(alg: "SHA-256", operation: "HASH", passed: passed, id: "NIST-KAT-SHA256-01"))
 
-        // 4. ML-DSA-65 (Sign, Verify, Reject)
+        // 2. ML-DSA-65 (Sign, Verify, Reject): pure mode, empty context
         var pk = [UInt8](repeating: 0, count: mldsa65PublicKeyBytes)
         var sk = [UInt8](repeating: 0, count: mldsa65SecretKeyBytes)
         var seed = [UInt8](repeating: 0, count: mldsaSeedBytes)

@@ -8,7 +8,6 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
-import java.security.KeyPairGenerator
 import java.security.Signature
 import java.util.Base64
 
@@ -51,17 +50,17 @@ class LukuIDEnvironmentVocTest {
 
     @Test
     fun testVerifyEnvelopeAcceptsNewVocCanonicalAndRejectsOldFormat() {
-        val keyPair = KeyPairGenerator.getInstance("Ed25519").generateKeyPair()
-        val publicKeyRaw = keyPair.public.encoded.copyOfRange(keyPair.public.encoded.size - 32, keyPair.public.encoded.size)
-        val publicKeyBase64 = Base64.getEncoder().encodeToString(publicKeyRaw)
+        val device = TestPki.key()
+        val publicKeyBase64 = device.publicKeyBase64
         // Content fields alphabetical per LUKU.md: accel_g_x, accel_g_y, accel_g_z, battery_percent,
         // gps_* (absent), humidity_pct, lux, mobile_* (absent), pressure_hpa, tamper, temp_c,
         // vbus_present, voc_index, voc_raw.
-        val canonical = "GC-TEST-1:$publicKeyBase64:environment:ENV-VOC-1:4502:1770823456:3600000000:v1.0.0:0.01:0.02:1.00:85:::::::::45.20:350.50:::::::::::::1013.20:false:22.40:false:110:30000:genesis_fake"
-        val signature = signCanonical(keyPair.private.encoded, canonical)
+        val canonical = "GC-TEST-1:$publicKeyBase64:environment:ENV-VOC-1:4502:1770823456:3600000000:v1.0.0:0.01:0.02:1.00:85:::::::::45.20:350.50:::::::::::::1013.20:false:22.40:false:110:30000:genesis_fake:::"
+        val signature = device.sign(canonical)
 
         val envelope = mapOf(
             "type" to "environment",
+            "alg" to "ML-DSA-65",
             "id" to "ENV-VOC-1",
             "device_id" to "GC-TEST-1",
             "public_key" to publicKeyBase64,
@@ -122,9 +121,9 @@ class LukuIDEnvironmentVocTest {
     }
 
     private fun signCanonical(privateKeyEncoded: ByteArray, canonical: String): String {
-        val keyFactory = java.security.KeyFactory.getInstance("Ed25519")
+        val keyFactory = java.security.KeyFactory.getInstance("ML-DSA-65", org.bouncycastle.jce.provider.BouncyCastleProvider())
         val privateKey = keyFactory.generatePrivate(java.security.spec.PKCS8EncodedKeySpec(privateKeyEncoded))
-        val signer = Signature.getInstance("Ed25519")
+        val signer = Signature.getInstance("ML-DSA-65", org.bouncycastle.jce.provider.BouncyCastleProvider())
         signer.initSign(privateKey)
         signer.update(canonical.toByteArray())
         return Base64.getEncoder().encodeToString(signer.sign())

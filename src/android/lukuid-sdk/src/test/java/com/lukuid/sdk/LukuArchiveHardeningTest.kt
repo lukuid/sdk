@@ -7,10 +7,7 @@ import org.junit.Assert.fail
 import org.junit.Test
 import java.io.ByteArrayOutputStream
 import java.nio.charset.StandardCharsets
-import java.security.KeyPairGenerator
 import java.security.PrivateKey
-import java.security.Signature
-import java.util.Base64
 import java.util.zip.CRC32
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
@@ -22,20 +19,15 @@ class LukuArchiveHardeningTest {
     )
 
     private fun createTestSigner(): TestSigner {
-        val keyPair = KeyPairGenerator.getInstance("Ed25519").generateKeyPair()
-        val raw = keyPair.public.encoded.copyOfRange(keyPair.public.encoded.size - 32, keyPair.public.encoded.size)
+        val key = TestPki.key()
         return TestSigner(
-            privateKey = keyPair.private,
-            publicKeyBase64 = Base64.getEncoder().encodeToString(raw)
+            privateKey = key.privateKey,
+            publicKeyBase64 = key.publicKeyBase64
         )
     }
 
-    private fun signCanonical(privateKey: PrivateKey, canonical: String): String {
-        val signature = Signature.getInstance("Ed25519")
-        signature.initSign(privateKey)
-        signature.update(canonical.toByteArray(StandardCharsets.UTF_8))
-        return Base64.getEncoder().encodeToString(signature.sign())
-    }
+    private fun signCanonical(privateKey: PrivateKey, canonical: String): String =
+        com.lukuid.sdk.internal.MlDsa.encodeBase64(com.lukuid.sdk.internal.MlDsa.sign(privateKey, canonical.toByteArray(StandardCharsets.UTF_8)))
 
     private fun buildArchiveBytes(manifest: JSONObject, extraEntries: List<Pair<String, ByteArray>> = emptyList()): ByteArray {
         val out = ByteArrayOutputStream()

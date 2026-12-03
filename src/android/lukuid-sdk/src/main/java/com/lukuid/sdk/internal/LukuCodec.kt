@@ -522,6 +522,7 @@ internal class LukuCodec(
         map["signature"] = record.signature
         map["previous_signature"] = record.previousSignature
         map["canonical_string"] = record.canonicalString
+        map["alg"] = record.alg
         if (record.hasPayload()) {
             val p = record.payload
             map["payload"] = mutableMapOf<String, Any?>().apply {
@@ -564,6 +565,7 @@ internal class LukuCodec(
         map["signature"] = record.signature
         map["previous_signature"] = record.previousSignature
         map["canonical_string"] = record.canonicalString
+        map["alg"] = record.alg
         if (record.hasPayload()) {
             val p = record.payload
             val payload = mutableMapOf<String, Any?>(
@@ -607,8 +609,6 @@ internal class LukuCodec(
             "dac_serial" to identity.dacSerial,
             "slac_serial" to identity.slacSerial,
             "last_sync_utc" to identity.lastSyncUtc,
-            "dac_signature" to identity.dacSignature.toByteArray(),
-            "heartbeat_signature" to identity.heartbeatSignature.toByteArray(),
             "attestation_dac_der" to identity.dacDer.toByteArray(),
             "slac_der" to identity.slacDer.toByteArray()
         )

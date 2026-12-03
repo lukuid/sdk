@@ -4,16 +4,16 @@ import XCTest
 @testable import LukuIDSDK
 
 final class CaptureTests: XCTestCase {
-    private let key = Curve25519.Signing.PrivateKey()
+    private let key = TestMLDSAKey()
     private let token = "app-capture-0123456789AB"
-    private var publicKey: String { key.publicKey.rawRepresentation.base64EncodedString() }
+    private var publicKey: String { key.publicKeyBase64 }
 
     private func canonical(_ nonce: String) -> String {
-        "AR-TEST-1:\(publicKey):scan:LUKUID-1-2464-999000000000002:2464:1793769018:12000000:animal:\(nonce):v1.0.0:FDX-B:1.0:999000000000002:::prev"
+        "AR-TEST-1:\(publicKey):scan:LUKUID-1-2464-999000000000002:2464:1793769018:12000000:animal:\(nonce):v1.0.0:FDX-B:1.0:999000000000002:::prev:::"
     }
 
     private func reply(_ nonce: String, signed: String? = nil) throws -> [String: Any] {
-        let signature = try key.signature(for: Data((signed ?? canonical(nonce)).utf8))
+        let signature = Data(base64Encoded: key.sign(signed ?? canonical(nonce)))!
         let record: [String: Any] = [
             "id": "LUKUID-1-2464-999000000000002",
             "signature": signature,
@@ -39,6 +39,18 @@ final class CaptureTests: XCTestCase {
         }
         XCTAssertThrowsError(try Capture.verifyReply(["full_record": [String: Any]()], publicKey: publicKey, token: nil)) {
             XCTAssertEqual(($0 as? CaptureError)?.code, "CAPTURE_INVALID_REPLY")
+        }
+    }
+
+    func testRejectsALegacyEd25519Record() throws {
+        let legacy = Curve25519.Signing.PrivateKey()
+        let legacyKey = legacy.publicKey.rawRepresentation.base64EncodedString()
+        let record: [String: Any] = [
+            "id": "X", "signature": try legacy.signature(for: Data(canonical(token).utf8)),
+            "canonical_string": canonical(token), "payload": ["nonce": token]
+        ]
+        XCTAssertThrowsError(try Capture.verifyReply(["full_record": ["scan_record": record]], publicKey: legacyKey, token: token)) {
+            XCTAssertEqual(($0 as? CaptureError)?.code, "RECORD_SIGNATURE_INVALID")
         }
     }
 

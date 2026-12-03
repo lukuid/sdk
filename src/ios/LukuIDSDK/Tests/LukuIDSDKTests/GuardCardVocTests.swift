@@ -39,14 +39,15 @@ final class LukuIDEnvironmentVocTests: XCTestCase {
     }
 
     func testVerifyEnvelopeAcceptsNewVocCanonicalAndRejectsOldFormat() throws {
-        let privateKey = Curve25519.Signing.PrivateKey()
-        let publicKeyBase64 = privateKey.publicKey.rawRepresentation.base64EncodedString()
+        let device = TestMLDSAKey()
+        let publicKeyBase64 = device.publicKeyBase64
         // Content fields alphabetical per LUKU.md (gps_* and mobile_* slots empty).
-        let canonical = "GC-TEST-1:\(publicKeyBase64):environment:ENV-VOC-1:4502:1770823456:3600000000:v1.0.0:0.01:0.02:1.00:85:::::::::45.20:350.50:::::::::::::1013.20:false:22.40:false:110:30000:genesis_fake"
-        let signature = try privateKey.signature(for: Data(canonical.utf8)).base64EncodedString()
+        let canonical = "GC-TEST-1:\(publicKeyBase64):environment:ENV-VOC-1:4502:1770823456:3600000000:v1.0.0:0.01:0.02:1.00:85:::::::::45.20:350.50:::::::::::::1013.20:false:22.40:false:110:30000:genesis_fake:::"
+        let signature = device.sign(canonical)
 
         let envelope: [String: Any] = [
             "type": "environment",
+            "alg": "ML-DSA-65",
             "id": "ENV-VOC-1",
             "device_id": "GC-TEST-1",
             "public_key": publicKeyBase64,

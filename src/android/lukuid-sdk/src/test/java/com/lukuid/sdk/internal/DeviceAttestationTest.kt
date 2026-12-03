@@ -49,7 +49,21 @@ class DeviceAttestationTest {
 
     @Test
     fun `fails when signature length is wrong`() {
-        // "AAAA" is 3 bytes decoded
+        // "AAAA" is 3 bytes decoded: not a 3309-byte ML-DSA-65 signature
+        val input = DeviceAttestationInput(
+            id = "u1",
+            key = "pk1",
+            attestationSig = "AAAA",
+            attestationAlg = "ML-DSA-65",
+            attestationPayloadVersion = 1
+        )
+        val result = verifyDeviceAttestation(input)
+        assertFalse(result.ok)
+        assertEquals("attestationSig is not a 3309-byte ML-DSA-65 signature", result.reason)
+    }
+
+    @Test
+    fun `rejects a legacy Ed25519 attestation algorithm`() {
         val input = DeviceAttestationInput(
             id = "u1",
             key = "pk1",
@@ -59,7 +73,7 @@ class DeviceAttestationTest {
         )
         val result = verifyDeviceAttestation(input)
         assertFalse(result.ok)
-        assertEquals("Attestation verification failed", result.reason)
+        assertTrue(result.reason!!.contains("only ML-DSA-65"))
     }
 
     @Test
@@ -68,29 +82,44 @@ class DeviceAttestationTest {
         io.mockk.every { rm.hasVerifiedSnapshot() } returns true
         io.mockk.every { rm.isRevoked(any()) } returns true
 
+        val device = com.lukuid.sdk.TestPki.key()
+        val chain = com.lukuid.sdk.TestPki.Chain(device, java.math.BigInteger.valueOf(77))
         val input = DeviceAttestationInput(
             id = "u1",
-            key = "pk1",
-            attestationSig = Base64.getEncoder().encodeToString(ByteArray(64)),
-            certificateChain = """
-                -----BEGIN CERTIFICATE-----
-                MIHhMIGUoAMCAQICFDBuxrgcYpuheOUtSj+5MNeNceKdMAUGAytlcDARMQ8wDQYD
-                VQQDDAZMdWt1SUQwHhcNMjYwNTAzMTc0NDMzWhcNMjYwNTA1MTc0NDMzWjARMQ8w
-                DQYDVQQDDAZMdWt1SUQwKjAFBgMrZXADIQBTnje3eWj/vySKRmsOI1+nLqOC1fZj
-                ZjhwLYult7i7MjAFBgMrZXADQQD+1kT5vGzbjsJYupiT31op66BsZHq0vQwsPaOp
-                PxbF+fhDYmefcFH2KgEXgDTLu2k559JclEq3GN/a9oXUxUkN
-                -----END CERTIFICATE-----
-            """.trimIndent(),
-            trustProfile = "prod"
+            key = device.publicKeyBase64,
+            attestationSig = device.sign("u1:${device.publicKeyBase64}"),
+            certificateChain = chain.pemChain,
+            trustProfile = "dev"
         )
-        
-        val result = verifyDeviceAttestation(input, rm)
+
+        val result = verifyDeviceAttestation(input, rm, chain.roots)
         assertFalse(result.ok)
         println("REASON: ${result.reason}"); assertTrue(result.reason?.contains("revoked") == true)
     }
 
     @Test
     fun `uses DAC start anchor instead of record time for temporal validity`() {
+        // An ML-DSA-65 DAC that has since expired still attests at its notBefore + 60 minute anchor.
+        val now = System.currentTimeMillis()
+        val device = com.lukuid.sdk.TestPki.key()
+        val chain = com.lukuid.sdk.TestPki.Chain(device, java.math.BigInteger.valueOf(42), leafNotBefore = java.util.Date(now - 20L * 86_400_000L), leafNotAfter = java.util.Date(now - 10L * 86_400_000L))
+        val result = verifyDeviceAttestation(
+            DeviceAttestationInput(
+                id = "u1",
+                key = device.publicKeyBase64,
+                attestationSig = device.sign("u1:${device.publicKeyBase64}"),
+                certificateChain = chain.pemChain,
+                created = 4102444800L,
+                trustProfile = "dev"
+            ),
+            null,
+            chain.roots
+        )
+        assertTrue("unexpected attestation failure: ${result.reason}", result.ok)
+    }
+
+    @Test
+    fun `rejects the legacy Ed25519 sample DAC attestation`() {
         val envelope = getValidEnvelope()
         val identity = envelope.getJSONObject("identity")
         val device = envelope.getJSONObject("device")
@@ -115,6 +144,6 @@ class DeviceAttestationTest {
             )
         )
 
-        assertTrue("unexpected attestation failure: ${result.reason}", result.ok)
+        assertFalse("legacy Ed25519 evidence must not attest", result.ok)
     }
 }

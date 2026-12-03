@@ -10,16 +10,13 @@ protocol MLDSAVerifier {
 
 class MLDSANativeVerifier: MLDSAVerifier {
     func verify(signature: Data, message: Data, publicKey: Data) -> Bool {
-        // ML-DSA-65 signatures are 3309 bytes.
-        // ML-DSA-65 public keys are 1952 bytes.
-        guard signature.count == mldsa65Bytes, publicKey.count >= mldsa65PublicKeyBytes else {
+        // ML-DSA-65 signatures are exactly 3309 bytes and raw public keys exactly 1952 bytes;
+        // anything else (including an SPKI wrapper) is rejected, never trimmed.
+        guard signature.count == mldsa65Bytes, publicKey.count == mldsa65PublicKeyBytes else {
             return false
         }
-        
-        // If the public key is in SPKI format, we might need to skip the header.
-        // Standard ML-DSA-65 raw public key is 1952 bytes.
-        let pubKeyRaw = publicKey.suffix(mldsa65PublicKeyBytes)
-        
+        let pubKeyRaw = publicKey
+
         let result = mldsa65Verify(
             signature: [UInt8](signature),
             message: [UInt8](message),
@@ -33,11 +30,10 @@ class MLDSANativeVerifier: MLDSAVerifier {
 @available(iOS 26.0, macOS 26.0, *)
 class CryptoKitMLDSAVerifier: MLDSAVerifier {
     func verify(signature: Data, message: Data, publicKey: Data) -> Bool {
-        guard signature.count == mldsa65Bytes, publicKey.count >= mldsa65PublicKeyBytes else {
+        guard signature.count == mldsa65Bytes, publicKey.count == mldsa65PublicKeyBytes else {
             return false
         }
-        
-        let pubKeyRaw = publicKey.suffix(mldsa65PublicKeyBytes)
+        let pubKeyRaw = publicKey
         
         do {
             let mldsaPublicKey = try MLDSA65.PublicKey(rawRepresentation: pubKeyRaw)

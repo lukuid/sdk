@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import Foundation
 import CryptoKit
-import CryptoKit
 import Security
 
 struct DeviceAttestationInputs {
@@ -40,16 +39,6 @@ struct DeviceAttestationInputs {
         self.attestationPayloadVersion = attestationPayloadVersion
         self.trustProfile = trustProfile
     }
-}
-
-struct HeartbeatAttestationInputs {
-    let id: String
-    let heartbeatSig: String
-    let lastSyncUtc: Int64
-    let ctr: UInt64?
-    let recordID: String?
-    let certificateChain: String?
-    let trustProfile: String
 }
 
 func buildRecordAttestationPayload(id: String, key: String, ctr: UInt64? = nil, vendor: String? = nil, recordID: String? = nil) -> String {
@@ -213,15 +202,59 @@ private let TRUSTED_ROOT_CERTS_PEM = [
     """
 ]
 
-func verifyDeviceAttestation(_ inputs: DeviceAttestationInputs, revocationManager: RevocationManager? = nil) -> Result<Void, DeviceTrustError> {
+/// The hard-pinned LukuID offline ML-DSA-65 root(s).
+let pinnedRootCertificates: [SecCertificate] = TRUSTED_ROOT_CERTS_PEM.flatMap { parsePEMChain($0) }
+
+private func trustFailure(_ id: String, _ reason: String) -> Result<Void, DeviceTrustError> {
+    .failure(DeviceTrustError(id: id, reason: reason, attemptedKeyIds: []))
+}
+
+/// Verifies a device `info` attestation: the ML-DSA-65 device signature over "{device_id}:{public_key}"
+/// (or the record binding payload), a valid ML-DSA-65 DAC chain to the pinned root, and a DAC leaf whose
+/// public key is the device key. There is no fallback to any other key or algorithm.
+func verifyDeviceAttestation(
+    _ inputs: DeviceAttestationInputs,
+    revocationManager: RevocationManager? = nil,
+    trustedRoots: [SecCertificate] = pinnedRootCertificates
+) -> Result<Void, DeviceTrustError> {
     if inputs.attestationSig.isEmpty {
-        return .failure(DeviceTrustError(id: inputs.id, reason: "attestationSig missing", attemptedKeyIds: []))
+        return trustFailure(inputs.id, "attestationSig missing")
+    }
+    guard let signatureData = LukuMLDSA.decodeBase64Strict(inputs.attestationSig) else {
+        return trustFailure(inputs.id, "attestationSig is not valid base64")
+    }
+    if let algorithm = inputs.attestationAlg, !algorithm.isEmpty,
+       algorithm.caseInsensitiveCompare(LukuMLDSA.alg) != .orderedSame {
+        return trustFailure(inputs.id, "Unsupported attestation algorithm \(algorithm); only ML-DSA-65 is accepted")
+    }
+    guard signatureData.count == LukuMLDSA.signatureBytes else {
+        return trustFailure(inputs.id, "attestationSig is not a 3309-byte ML-DSA-65 signature")
+    }
+    guard let devicePublicKey = LukuMLDSA.decodePublicKey(inputs.key) else {
+        return trustFailure(inputs.id, "Device public key is not a 1952-byte ML-DSA-65 key")
+    }
+    guard let chainPEM = inputs.certificateChain, !chainPEM.isEmpty else {
+        return trustFailure(inputs.id, "DAC certificate chain missing")
     }
 
-    guard let signatureData = Data(base64Encoded: inputs.attestationSig) else {
-        return .failure(DeviceTrustError(id: inputs.id, reason: "attestationSig is not valid base64", attemptedKeyIds: []))
+    let chainResult = validateCertificateChain(
+        chainPEM,
+        created: nil,
+        trustProfile: inputs.trustProfile,
+        revocationManager: revocationManager,
+        validityAnchor: .dacNotBeforePlusGrace,
+        trustedRoots: trustedRoots
+    )
+    guard chainResult.ok, let leaf = chainResult.certificates.first else {
+        return trustFailure(inputs.id, chainResult.reason ?? "Invalid certificate chain")
     }
-    
+    guard publicKeyMatchesCertificateLeaf(leaf, publicKeyBase64: inputs.key) else {
+        return trustFailure(inputs.id, "DAC leaf public key does not match the device public key")
+    }
+    if let vendor = inputs.vendor, !certificateSubjectValues(leaf).contains(vendor) {
+        return trustFailure(inputs.id, "Certificate does not contain expected vendor \(vendor)")
+    }
+
     let hasModernAttestationBinding = inputs.ctr != nil && !(inputs.vendor ?? "").isEmpty && !(inputs.recordID ?? "").isEmpty
     let payloadStrings: [String] = hasModernAttestationBinding
         ? [buildRecordAttestationPayload(id: inputs.id, key: inputs.key, ctr: inputs.ctr, vendor: inputs.vendor, recordID: inputs.recordID)]
@@ -229,107 +262,107 @@ func verifyDeviceAttestation(_ inputs: DeviceAttestationInputs, revocationManage
             buildRecordAttestationPayload(id: inputs.id, key: inputs.key, ctr: inputs.ctr, vendor: inputs.vendor, recordID: inputs.recordID),
             "\(inputs.id):\(inputs.key)"
         ]))
-
-    var leafPublicKeyData: Data? = nil
-    
-    if let chainPEM = inputs.certificateChain {
-        let chainResult = validateCertificateChain(
-            chainPEM,
-            created: nil,
-            trustProfile: inputs.trustProfile,
-            revocationManager: revocationManager,
-            validityAnchor: .dacNotBeforePlusGrace
-        )
-        guard chainResult.ok else {
-            return .failure(DeviceTrustError(id: inputs.id, reason: chainResult.reason ?? "Invalid certificate chain", attemptedKeyIds: []))
-        }
-        leafPublicKeyData = chainResult.certificates.first.flatMap { extractRawPublicKey(from: $0) }
-        
-        if let vendor = inputs.vendor, let firstCert = chainResult.certificates.first {
-            let subjectValues = certificateSubjectValues(firstCert)
-            // O values are included in subjectValues, but let's do a strict check if we can or just check it contains vendor
-            if !subjectValues.contains(vendor) {
-                return .failure(DeviceTrustError(id: inputs.id, reason: "Certificate does not contain expected vendor \(vendor)", attemptedKeyIds: []))
-            }
+    for payloadString in payloadStrings {
+        if LukuMLDSA.verify(publicKey: devicePublicKey, message: Data(payloadString.utf8), signature: signatureData) {
+            return .success(())
         }
     }
-
-    if let leafPub = leafPublicKeyData {
-        for payloadString in payloadStrings {
-            guard let payload = payloadString.data(using: .utf8) else { continue }
-            if verifySignatureRobust(signature: signatureData, tbs: payload, publicKey: leafPub) {
-                return .success(())
-            }
-        }
-    } else {
-        // Fallback to legacy behavior
-        for rootPEM in TRUSTED_ROOT_CERTS_PEM {
-            let rootCerts = parsePEMChain(rootPEM)
-            if let root = rootCerts.first, let rootPub = extractRawPublicKey(from: root) {
-                for payloadString in payloadStrings {
-                    guard let payload = payloadString.data(using: .utf8) else { continue }
-                    if verifySignatureRobust(signature: signatureData, tbs: payload, publicKey: rootPub) {
-                        return .success(())
-                    }
-                }
-            }
-        }
-    }
-
-    return .failure(DeviceTrustError(id: inputs.id, reason: "Attestation verification failed", attemptedKeyIds: []))
+    return trustFailure(inputs.id, "Attestation verification failed")
 }
 
-func verifyHeartbeatAttestation(_ inputs: HeartbeatAttestationInputs, revocationManager: RevocationManager? = nil) -> Result<Void, DeviceTrustError> {
-    if inputs.heartbeatSig.isEmpty {
-        return .failure(DeviceTrustError(id: inputs.id, reason: "heartbeatSig missing", attemptedKeyIds: []))
+/// dotluku "Identity Binding Suffix", DAC side: a valid ML-DSA-65 DAC chain (evaluated at the DAC
+/// anchor), a DAC leaf whose public key equals the record public_key, and a DAC serial equal to the
+/// bound identity.dac_serial. Replaces the removed detached dac_signature.
+func verifyDACBinding(
+    publicKeyBase64: String,
+    dacSerial: String?,
+    certificateChain: String,
+    vendor: String?,
+    trustProfile: String,
+    revocationManager: RevocationManager? = nil,
+    trustedRoots: [SecCertificate] = pinnedRootCertificates
+) -> Result<Void, DeviceTrustError> {
+    let id = ""
+    guard LukuMLDSA.decodePublicKey(publicKeyBase64) != nil else {
+        return trustFailure(id, "record public_key is not a 1952-byte ML-DSA-65 key")
     }
-
-    guard let signatureData = Data(base64Encoded: inputs.heartbeatSig) else {
-        return .failure(DeviceTrustError(id: inputs.id, reason: "heartbeatSig is not valid base64", attemptedKeyIds: []))
+    guard let dacSerial, !dacSerial.isEmpty else {
+        return trustFailure(id, "record does not bind a DAC serial (identity.dac_serial)")
     }
-
-    let hasModernHeartbeatBinding = inputs.ctr != nil && !(inputs.recordID ?? "").isEmpty
-    let payloadStrings: [String] = hasModernHeartbeatBinding
-        ? [buildRecordHeartbeatPayload(id: inputs.id, lastSyncUtc: inputs.lastSyncUtc, ctr: inputs.ctr, recordID: inputs.recordID)]
-        : Array(Set([
-            buildRecordHeartbeatPayload(id: inputs.id, lastSyncUtc: inputs.lastSyncUtc, ctr: inputs.ctr, recordID: inputs.recordID),
-            "heartbeat:\(inputs.id):\(inputs.lastSyncUtc)"
-        ]))
-
-    var leafPublicKeyData: Data? = nil
-    var authorityPublicKeyData: Data? = nil
-
-    if let chainPEM = inputs.certificateChain {
-        let chainResult = validateCertificateChain(
-            chainPEM,
-            created: nil,
-            trustProfile: inputs.trustProfile,
-            revocationManager: revocationManager
-        )
-        guard chainResult.ok else {
-            return .failure(DeviceTrustError(id: inputs.id, reason: chainResult.reason ?? "Invalid certificate chain", attemptedKeyIds: []))
-        }
-        leafPublicKeyData = chainResult.certificates.first.flatMap { extractRawPublicKey(from: $0) }
-        authorityPublicKeyData = chainResult.certificates.dropFirst().first.flatMap { extractRawPublicKey(from: $0) }
+    let chainResult = validateCertificateChain(
+        certificateChain, created: nil, trustProfile: trustProfile, revocationManager: revocationManager,
+        validityAnchor: .dacNotBeforePlusGrace, trustedRoots: trustedRoots
+    )
+    guard chainResult.ok, let leaf = chainResult.certificates.first else {
+        return trustFailure(id, chainResult.reason ?? "Invalid certificate chain")
     }
-
-    if let leafPub = leafPublicKeyData {
-        for payloadString in payloadStrings {
-            guard let payload = payloadString.data(using: .utf8) else { continue }
-            if verifySignatureRobust(signature: signatureData, tbs: payload, publicKey: leafPub) {
-                return .success(())
-            }
-        }
+    guard publicKeyMatchesCertificateLeaf(leaf, publicKeyBase64: publicKeyBase64) else {
+        return trustFailure(id, "DAC leaf public key does not match the record public_key")
     }
-
-    if !hasModernHeartbeatBinding,
-       let authorityPub = authorityPublicKeyData,
-       let payload = "heartbeat:\(inputs.id):\(inputs.lastSyncUtc)".data(using: .utf8),
-       verifySignatureRobust(signature: signatureData, tbs: payload, publicKey: authorityPub) {
-        return .success(())
+    guard certificateSerialHex(leaf) == dacSerial else {
+        return trustFailure(id, "DAC serial does not match the bound identity.dac_serial")
     }
+    if let vendor, !certificateSubjectValues(leaf).contains(vendor) {
+        return trustFailure(id, "Certificate does not contain expected vendor \(vendor)")
+    }
+    return .success(())
+}
 
-    return .failure(DeviceTrustError(id: inputs.id, reason: "Heartbeat verification failed", attemptedKeyIds: []))
+/// dotluku "Identity Binding Suffix", heartbeat side: a valid ML-DSA-65 SLAC chain, a SLAC leaf whose
+/// public key equals the record public_key, and a SLAC serial equal to identity.slac_serial.
+/// [created] is the record time for the chain validity window (nil skips it).
+func verifySLACBinding(
+    publicKeyBase64: String,
+    slacSerial: String?,
+    certificateChain: String,
+    created: Int64?,
+    trustProfile: String,
+    revocationManager: RevocationManager? = nil,
+    trustedRoots: [SecCertificate] = pinnedRootCertificates
+) -> Result<Void, DeviceTrustError> {
+    let id = ""
+    guard LukuMLDSA.decodePublicKey(publicKeyBase64) != nil else {
+        return trustFailure(id, "record public_key is not a 1952-byte ML-DSA-65 key")
+    }
+    guard let slacSerial, !slacSerial.isEmpty else {
+        return trustFailure(id, "record does not bind a SLAC serial (identity.slac_serial)")
+    }
+    let chainResult = validateCertificateChain(
+        certificateChain, created: created, trustProfile: trustProfile, revocationManager: revocationManager,
+        validityAnchor: .created, trustedRoots: trustedRoots
+    )
+    guard chainResult.ok, let leaf = chainResult.certificates.first else {
+        return trustFailure(id, chainResult.reason ?? "Invalid certificate chain")
+    }
+    guard publicKeyMatchesCertificateLeaf(leaf, publicKeyBase64: publicKeyBase64) else {
+        return trustFailure(id, "SLAC leaf public key does not match the record public_key")
+    }
+    guard certificateSerialHex(leaf) == slacSerial else {
+        return trustFailure(id, "SLAC serial does not match the bound identity.slac_serial")
+    }
+    return .success(())
+}
+
+/// Lowercase hex of the DER serialNumber INTEGER content octets, including any leading 00.
+func certificateSerialHex(_ certificate: SecCertificate) -> String? {
+    guard let data = SecCertificateCopyData(certificate) as Data?,
+          let algorithms = try? ASN1Parser.extractCertificateAlgorithms(data) else { return nil }
+    return algorithms.serialNumber.map { String(format: "%02x", $0) }.joined()
+}
+
+/// The raw 1952-byte key of an ML-DSA-65 certificate whose key and signature are both ML-DSA-65
+/// with absent parameters (RFC 9881), else nil.
+func mldsa65CertificatePublicKey(_ certificate: SecCertificate) -> Data? {
+    guard let data = SecCertificateCopyData(certificate) as Data?,
+          let algorithms = try? ASN1Parser.extractCertificateAlgorithms(data),
+          algorithms.signatureAlgorithm == LukuMLDSA.algorithmIdentifierDER,
+          algorithms.tbsSignatureAlgorithm == LukuMLDSA.algorithmIdentifierDER,
+          algorithms.publicKeyAlgorithm == LukuMLDSA.algorithmIdentifierDER,
+          algorithms.publicKeyUnusedBits == 0,
+          algorithms.publicKey.count == LukuMLDSA.publicKeyBytes else {
+        return nil
+    }
+    return algorithms.publicKey
 }
 
 private var certValidationCache: [String: CertificateChainValidationResult] = [:]
@@ -340,10 +373,14 @@ func validateCertificateChain(
     created: Int64?,
     trustProfile: String,
     revocationManager: RevocationManager? = nil,
-    validityAnchor: CertificateValidityAnchor = .created
+    validityAnchor: CertificateValidityAnchor = .created,
+    trustedRoots: [SecCertificate] = pinnedRootCertificates
 ) -> CertificateChainValidationResult {
+    // Only results against the pinned roots are cached.
+    let usesPinnedRoots = trustedRoots.count == pinnedRootCertificates.count
+        && zip(trustedRoots, pinnedRootCertificates).allSatisfy { CFEqual($0, $1) }
     let cacheKey: String?
-    if revocationManager == nil {
+    if revocationManager == nil && usesPinnedRoots {
         cacheKey = "\(chainPEM)|\(created ?? -1)|\(trustProfile)|\(validityAnchor)"
         certValidationCacheLock.lock()
         if let cached = certValidationCache[cacheKey!] {
@@ -360,7 +397,8 @@ func validateCertificateChain(
         created: created,
         trustProfile: trustProfile,
         revocationManager: revocationManager,
-        validityAnchor: validityAnchor
+        validityAnchor: validityAnchor,
+        trustedRoots: trustedRoots
     )
 
     if let key = cacheKey {
@@ -377,11 +415,17 @@ func validateCertificateChainInner(
     created: Int64?,
     trustProfile: String,
     revocationManager: RevocationManager? = nil,
-    validityAnchor: CertificateValidityAnchor = .created
+    validityAnchor: CertificateValidityAnchor = .created,
+    trustedRoots: [SecCertificate] = pinnedRootCertificates
 ) -> CertificateChainValidationResult {
     let certs = parsePEMChain(chainPEM)
     guard !certs.isEmpty else {
         return CertificateChainValidationResult(ok: false, reason: "Invalid certificate chain", certificates: [])
+    }
+
+    // dotluku "Signature Algorithm Profile": every certificate carries an ML-DSA-65 key and signature.
+    for (index, cert) in certs.enumerated() where mldsa65CertificatePublicKey(cert) == nil {
+        return CertificateChainValidationResult(ok: false, reason: "Certificate at level \(index) is not ML-DSA-65 (key and signature must use OID \(LukuMLDSA.oid))", certificates: [])
     }
 
     let requiredOU: String
@@ -409,32 +453,15 @@ func validateCertificateChainInner(
 
     for i in 0..<certs.count {
         let current = certs[i]
-        guard let certData = SecCertificateCopyData(current) as Data? else {
-            return CertificateChainValidationResult(ok: false, reason: "Failed to read certificate data at level \(i)", certificates: [])
-        }
-
-        let fields: (tbs: Data, algorithm: Data, signature: Data)
-        do {
-            fields = try ASN1Parser.extractCertificateFields(certData)
-        } catch {
-            return CertificateChainValidationResult(ok: false, reason: "Failed to parse certificate fields at level \(i): \(error)", certificates: [])
-        }
-
         var verified = false
         if i + 1 < certs.count {
-            let next = certs[i + 1]
-            if let nextPub = extractRawPublicKey(from: next) {
-                verified = verifySignatureRobust(signature: fields.signature, tbs: fields.tbs, publicKey: nextPub)
+            if let issuerKey = mldsa65CertificatePublicKey(certs[i + 1]) {
+                verified = verifyCertificateSignature(current, issuerPublicKey: issuerKey)
             }
         } else {
-            for rootPEM in TRUSTED_ROOT_CERTS_PEM {
-                let rootCerts = parsePEMChain(rootPEM)
-                if let root = rootCerts.first, let rootPub = extractRawPublicKey(from: root) {
-                    if verifySignatureRobust(signature: fields.signature, tbs: fields.tbs, publicKey: rootPub) {
-                        verified = true
-                        break
-                    }
-                }
+            verified = trustedRoots.contains { root in
+                guard let rootKey = mldsa65CertificatePublicKey(root) else { return false }
+                return verifyCertificateSignature(current, issuerPublicKey: rootKey)
             }
         }
 
@@ -479,12 +506,24 @@ func validateCertificateChainInner(
     return CertificateChainValidationResult(ok: true, reason: nil, certificates: certs)
 }
 
-func publicKeyMatchesEd25519CertificateLeaf(_ certificate: SecCertificate, publicKeyBase64: String) -> Bool {
-    guard let expected = Data(base64Encoded: publicKeyBase64),
-          let actual = extractRawPublicKey(from: certificate) else {
+/// ML-DSA-65 only: the certificate's TBS is verified with the issuer's raw ML-DSA-65 key.
+private func verifyCertificateSignature(_ certificate: SecCertificate, issuerPublicKey: Data) -> Bool {
+    guard let certData = SecCertificateCopyData(certificate) as Data?,
+          let algorithms = try? ASN1Parser.extractCertificateAlgorithms(certData),
+          algorithms.signatureAlgorithm == LukuMLDSA.algorithmIdentifierDER,
+          let fields = try? ASN1Parser.extractCertificateFields(certData) else {
         return false
     }
-    return actual.count == 32 && actual == expected
+    return LukuMLDSA.verify(publicKey: issuerPublicKey, message: Data(fields.tbs), signature: Data(fields.signature))
+}
+
+/// True when the certificate's ML-DSA-65 public key equals the raw key in [publicKeyBase64].
+func publicKeyMatchesCertificateLeaf(_ certificate: SecCertificate, publicKeyBase64: String) -> Bool {
+    guard let expected = LukuMLDSA.decodePublicKey(publicKeyBase64),
+          let actual = mldsa65CertificatePublicKey(certificate) else {
+        return false
+    }
+    return actual == expected
 }
 
 func verifyPayloadSignatureWithCertificate(
@@ -492,31 +531,30 @@ func verifyPayloadSignatureWithCertificate(
     signatureBase64: String,
     payload: String
 ) -> Result<Void, DeviceTrustError> {
-    guard let signature = Data(base64Encoded: signatureBase64),
-          let publicKey = extractRawPublicKey(from: certificate) else {
-        return .failure(DeviceTrustError(id: "", reason: "signature is not valid base64", attemptedKeyIds: []))
+    guard let signature = LukuMLDSA.decodeBase64Strict(signatureBase64),
+          let publicKey = mldsa65CertificatePublicKey(certificate) else {
+        return trustFailure("", "signature is not valid base64")
     }
-
-    if verifySignatureRobust(signature: signature, tbs: Data(payload.utf8), publicKey: publicKey) {
+    if LukuMLDSA.verify(publicKey: publicKey, message: Data(payload.utf8), signature: signature) {
         return .success(())
     }
-    return .failure(DeviceTrustError(id: "", reason: "Signature verification failed against certificate public key", attemptedKeyIds: []))
+    return trustFailure("", "Signature verification failed against certificate public key")
 }
 
 func verifyExternalIdentity(_ inputs: ExternalIdentityInputs, revocationManager: RevocationManager? = nil) -> Result<Void, DeviceTrustError> {
     guard let signature = Data(base64Encoded: inputs.signature) else {
-        return .failure(DeviceTrustError(id: inputs.endorserID, reason: "signature is not valid base64", attemptedKeyIds: []))
+        return trustFailure(inputs.endorserID, "signature is not valid base64")
     }
 
     if inputs.certChainDer.isEmpty {
-        return .failure(DeviceTrustError(id: inputs.endorserID, reason: "Certificate chain is empty", attemptedKeyIds: []))
+        return trustFailure(inputs.endorserID, "Certificate chain is empty")
     }
 
     var certs: [SecCertificate] = []
     for derBase64 in inputs.certChainDer {
         guard let der = Data(base64Encoded: derBase64),
               let cert = SecCertificateCreateWithData(nil, der as CFData) else {
-            return .failure(DeviceTrustError(id: inputs.endorserID, reason: "Failed to parse X509 certificate in chain", attemptedKeyIds: []))
+            return trustFailure(inputs.endorserID, "Failed to parse X509 certificate in chain")
         }
         certs.append(cert)
     }
@@ -524,105 +562,85 @@ func verifyExternalIdentity(_ inputs: ExternalIdentityInputs, revocationManager:
     // Revocation Check: Check every certificate in the chain
     if let rm = revocationManager {
         if !rm.hasVerifiedSnapshot() {
-            return .failure(DeviceTrustError(id: inputs.endorserID, reason: "No verified CRL available", attemptedKeyIds: []))
+            return trustFailure(inputs.endorserID, "No verified CRL available")
         }
         for cert in certs {
             if rm.isRevoked(certificate: cert) {
                 let fp = extractRawPublicKey(from: cert).map { sha256Hex($0) } ?? "unknown"
-                return .failure(DeviceTrustError(id: inputs.endorserID, reason: "External identity certificate is revoked: \(fp)", attemptedKeyIds: []))
+                return trustFailure(inputs.endorserID, "External identity certificate is revoked: \(fp)")
             }
         }
     }
 
     guard let rootData = SecCertificateCopyData(certs.last!) as Data? else {
-        return .failure(DeviceTrustError(id: inputs.endorserID, reason: "Failed to read root certificate", attemptedKeyIds: []))
+        return trustFailure(inputs.endorserID, "Failed to read root certificate")
     }
     let actualRootFingerprint = sha256Hex(rootData).lowercased()
     if actualRootFingerprint != inputs.rootFingerprint.lowercased() {
-        return .failure(DeviceTrustError(
-            id: inputs.endorserID,
-            reason: "Root fingerprint mismatch: expected \(inputs.rootFingerprint), got \(actualRootFingerprint)",
-            attemptedKeyIds: []
-        ))
+        return trustFailure(inputs.endorserID, "Root fingerprint mismatch: expected \(inputs.rootFingerprint), got \(actualRootFingerprint)")
     }
 
-    var isTrusted = inputs.trustedFingerprints.contains { $0.lowercased() == actualRootFingerprint }
-    if !isTrusted {
-        for rootPEM in TRUSTED_ROOT_CERTS_PEM {
-            let rootCerts = parsePEMChain(rootPEM)
-            if let root = rootCerts.first, let rootData = SecCertificateCopyData(root) as Data? {
-                if sha256Hex(rootData) == actualRootFingerprint {
-                    // Always trust LukuID root for external identity IF OID .4 is present
-                    if certificateHasOID(certs[0], oid: "1.3.6.1.4.1.65432.1.4") {
-                        isTrusted = true
-                        break
-                    }
-                }
+    let payload = Data(inputs.expectedPayload.utf8)
+    let explicitlyTrusted = inputs.trustedFingerprints.contains { $0.lowercased() == actualRootFingerprint }
+    let lukuRoot = pinnedRootCertificates.contains { root in
+        (SecCertificateCopyData(root) as Data?).map { sha256Hex($0) == actualRootFingerprint } ?? false
+    }
+    if lukuRoot {
+        // Lukuroot exception: only for a leaf carrying the LukuID external-identity OID (unless the
+        // auditor listed the root), and the whole chain under the LukuID root is ML-DSA-65.
+        guard explicitlyTrusted || certificateHasOID(certs[0], oid: "1.3.6.1.4.1.65432.1.4") else {
+            return trustFailure(inputs.endorserID, "Root fingerprint \(actualRootFingerprint) is not in the trusted list")
+        }
+        for (index, cert) in certs.enumerated() {
+            let issuer = index + 1 < certs.count ? certs[index + 1] : cert
+            guard mldsa65CertificatePublicKey(cert) != nil, let issuerKey = mldsa65CertificatePublicKey(issuer),
+                  verifyCertificateSignature(cert, issuerPublicKey: issuerKey) else {
+                return trustFailure(inputs.endorserID, "External identity certificate at level \(index) is not a valid ML-DSA-65 certificate")
             }
         }
-    }
-
-    guard isTrusted else {
-        return .failure(DeviceTrustError(
-            id: inputs.endorserID,
-            reason: "Root fingerprint \(actualRootFingerprint) is not in the trusted list",
-            attemptedKeyIds: []
-        ))
-    }
-
-    guard let leafPub = extractRawPublicKey(from: certs[0]) else {
-        return .failure(DeviceTrustError(id: inputs.endorserID, reason: "Failed to extract leaf public key", attemptedKeyIds: []))
-    }
-
-    if verifySignatureRobust(signature: signature, tbs: Data(inputs.expectedPayload.utf8), publicKey: leafPub) {
+        guard let leafKey = mldsa65CertificatePublicKey(certs[0]),
+              LukuMLDSA.verify(publicKey: leafKey, message: payload, signature: signature) else {
+            return trustFailure(inputs.endorserID, "External identity signature verification failed")
+        }
         return .success(())
     }
-    return .failure(DeviceTrustError(id: inputs.endorserID, reason: "External identity signature verification failed", attemptedKeyIds: []))
+
+    guard explicitlyTrusted else {
+        return trustFailure(inputs.endorserID, "Root fingerprint \(actualRootFingerprint) is not in the trusted list")
+    }
+
+    // Third-party roots are out of the LukuID signature profile and keep their issuers' algorithms.
+    if verifyThirdPartySignature(signature: signature, payload: payload, certificate: certs[0]) {
+        return .success(())
+    }
+    return trustFailure(inputs.endorserID, "External identity signature verification failed")
 }
 
-// MARK: - Robust Signature Verification
+// MARK: - Third-party external identity signatures
 
-private let mldsaVerifier: MLDSAVerifier = {
-#if canImport(CryptoKit) && compiler(>=6.2)
-    if #available(iOS 26.0, macOS 26.0, *) {
-        return CryptoKitMLDSAVerifier()
+/// Third-party external identities only: the algorithm comes from the certificate key, never from
+/// the signature length. LukuID evidence never uses this path.
+private func verifyThirdPartySignature(signature: Data, payload: Data, certificate: SecCertificate) -> Bool {
+    if let mldsaKey = mldsa65CertificatePublicKey(certificate) {
+        return LukuMLDSA.verify(publicKey: mldsaKey, message: payload, signature: signature)
     }
-#endif
-    return MLDSANativeVerifier()
-}()
-
-private func verifySignatureRobust(signature: Data, tbs: Data, publicKey: Data) -> Bool {
-    // 1. Try ML-DSA-65
-    if signature.count == 3309 {
-        if mldsaVerifier.verify(signature: signature, message: tbs, publicKey: publicKey) {
-            return true
-        }
+    guard let certData = SecCertificateCopyData(certificate) as Data?,
+          let algorithms = try? ASN1Parser.extractCertificateAlgorithms(certData) else { return false }
+    let ed25519OID = Data([0x06, 0x03, 0x2b, 0x65, 0x70])
+    let ecPublicKeyOID = Data([0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01])
+    if algorithms.publicKeyAlgorithm.range(of: ed25519OID) != nil {
+        guard let key = try? Curve25519.Signing.PublicKey(rawRepresentation: algorithms.publicKey) else { return false }
+        return key.isValidSignature(signature, for: payload)
     }
-
-    // 2. Try Ed25519
-    if publicKey.count == 32 {
-        do {
-            let key = try Curve25519.Signing.PublicKey(rawRepresentation: publicKey)
-            if key.isValidSignature(signature, for: tbs) { return true }
-        } catch {}
-    }
-
-    // 3. Try ECDSA P-256
-    if let secKey = importPublicKey(publicKey) {
+    if algorithms.publicKeyAlgorithm.range(of: ecPublicKeyOID) != nil, let secKey = importPublicKey(algorithms.publicKey) {
         var error: Unmanaged<CFError>?
         let alg: SecKeyAlgorithm = .ecdsaSignatureMessageX962SHA256
-        if SecKeyVerifySignature(secKey, alg, tbs as CFData, signature as CFData, &error) {
+        if SecKeyVerifySignature(secKey, alg, payload as CFData, signature as CFData, &error) { return true }
+        if signature.count == 64, let derSig = derSignature(from: signature),
+           SecKeyVerifySignature(secKey, alg, payload as CFData, derSig as CFData, &error) {
             return true
         }
-        if signature.count == 64 {
-            if let derSig = derSignature(from: signature) {
-                if SecKeyVerifySignature(secKey, alg, tbs as CFData, derSig as CFData, &error) {
-                    return true
-                }
-            }
-        }
     }
-
     return false
 }
 

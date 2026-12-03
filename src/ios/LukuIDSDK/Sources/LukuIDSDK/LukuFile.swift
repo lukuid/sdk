@@ -291,13 +291,24 @@ public struct LukuExportOptions: Sendable {
     }
 }
 
+/// The exporter key that signs `manifest.sig`: a raw ML-DSA-65 secret key (mldsa-native encoding,
+/// 4032 bytes) and the standard base64 of its raw 1952-byte public key (dotluku "manifest.sig").
 public struct LukuSigner {
-    public let privateKey: Curve25519.Signing.PrivateKey
+    public let secretKey: Data
     public let publicKeyBase64: String
 
-    public init(privateKey: Curve25519.Signing.PrivateKey, publicKeyBase64: String? = nil) {
-        self.privateKey = privateKey
-        self.publicKeyBase64 = publicKeyBase64 ?? Data(privateKey.publicKey.rawRepresentation).base64EncodedString()
+    public init(secretKey: Data, publicKeyBase64: String) throws {
+        guard secretKey.count == mldsa65SecretKeyBytes, LukuMLDSA.decodePublicKey(publicKeyBase64) != nil else {
+            throw NSError(domain: "lukuid", code: -96, userInfo: [NSLocalizedDescriptionKey: "exporter key must be an ML-DSA-65 key pair (4032-byte secret key, base64 raw 1952-byte public key)"])
+        }
+        self.secretKey = secretKey
+        self.publicKeyBase64 = publicKeyBase64
+    }
+
+    /// A fresh ML-DSA-65 exporter key.
+    public static func generate() throws -> LukuSigner {
+        let pair = try LukuMLDSA.generateKeyPair()
+        return try LukuSigner(secretKey: pair.secretKey, publicKeyBase64: pair.publicKey.base64EncodedString())
     }
 }
 
@@ -426,10 +437,13 @@ public final class LukuArchive {
         issues.append(contentsOf: ArchiveSeals.verify(raw: sealsRaw, manifest: Data(manifestRaw.utf8)))
 
         let exporterPublicKey = manifest.extra["exporter_public_key"] as? String
+        let exporterAlg = manifest.extra["exporter_alg"] as? String
         if manifestSig.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             issues.append(issue("MANIFEST_SIGNATURE_MISSING", "The manifest.sig file is empty or missing.", .critical))
         } else if exporterPublicKey == nil || exporterPublicKey?.isEmpty == true {
             issues.append(issue("EXPORTER_KEY_MISSING", "Archive does not publish an exporter_public_key; manifest/block signatures cannot be checked offline.", .warning))
+        } else if (manifest.extra["exporter_alg"] != nil && exporterAlg != LukuMLDSA.alg) || LukuMLDSA.decodePublicKey(exporterPublicKey) == nil {
+            issues.append(issue("RECORD_ALG_UNSUPPORTED", "The manifest exporter key is not ML-DSA-65 (exporter_alg \(exporterAlg ?? "absent")); legacy exporter signatures are not accepted.", .critical))
         } else if !verifyDetachedSignature(publicKeyBase64: exporterPublicKey ?? "", payload: Data(manifestRaw.utf8), signatureBase64: manifestSig) {
             issues.append(issue("MANIFEST_SIGNATURE_INVALID", "The manifest signature does not verify against the exporter key.", .critical))
         }
@@ -485,7 +499,11 @@ public final class LukuArchive {
         let continuityTypes = Set(["environment"])
 
         for block in blocks {
-            var lastSignatures: [String: String] = [:]
+            // Device -> Signature Digest Link of its last native record.
+            var lastSignatures: [String: String?] = [:]
+            if block.attestationDacSignature != nil || block.heartbeatSignature != nil {
+                issues.append(issue("RECORD_ALG_UNSUPPORTED", "Block \(block.blockID) carries the removed detached attestation_dac_signature/heartbeat_signature fields.", .critical))
+            }
             let blockDACChain = [
                 pemFromDerString(block.attestationDacDer),
                 pemFromDerString(block.attestationManufacturerDer),
@@ -509,12 +527,13 @@ public final class LukuArchive {
                 let timestamp = uint64(payload?["timestamp_utc"]) ?? uint64(record["timestamp_utc"])
                 let counter = uint64(payload?["ctr"])
                 let genesisHash = payload?["genesis_hash"] as? String ?? ""
+                let identity = record["identity"] as? [String: Any]
 
                 if let firmwareIssue = firmwareMissingIssue(record, recordType: recordType, location: " on device \(deviceID)") {
                     issues.append(firmwareIssue)
                 }
                 if !canonicalString.isEmpty {
-                    if let recomputed = recomputeRecordCanonicalString(record, deviceID: deviceID, publicKey: publicKey) {
+                    if let recomputed = recomputeSignedCanonicalString(record, deviceID: deviceID, publicKey: publicKey) {
                         if recomputed != canonicalString {
                             issues.append(issue("RECORD_CANONICAL_MISMATCH", "Record type \(recordType) on device \(deviceID) has a canonical_string that does not match its independently recomputed alphabetical field order.", .critical))
                         }
@@ -527,21 +546,24 @@ public final class LukuArchive {
                     issues.append(issue("DEVICE_VENDOR_MISSING", "Device vendor is missing for device \(deviceID).", .critical))
                 }
 
+                var firstForDevice = false
                 if !isNonChainAdvancing && !seenDevices.contains(deviceID) {
                     seenDevices.insert(deviceID)
+                    firstForDevice = true
                     if counter == 0, !genesisHash.isEmpty, previousSignature != genesisHash {
                         issues.append(issue("GENESIS_HASH_MISMATCH", "Genesis record (ctr=0) for device \(deviceID) has previous_signature that does not match genesis_hash.", .critical))
                     }
                 }
 
                 if !isNonChainAdvancing {
-                    if let genesisIssue = genesisRecordIssue(previousSignature: previousSignature, genesisHash: genesisHash, publicKeyBase64: publicKey, deviceID: deviceID) {
+                    if let genesisIssue = genesisRecordIssue(previousSignature: previousSignature, genesisHash: genesisHash, publicKeyBase64: publicKey, deviceID: deviceID, firstForDevice: firstForDevice) {
                         issues.append(genesisIssue)
                     }
                 }
 
                 if !isNonChainAdvancing {
-                    if let lastSignature = lastSignatures[deviceID], previousSignature != lastSignature {
+                    // Signature Digest Link: previous_signature is base64 SHA-256 of the previous record's raw signature.
+                    if let expectedLink = lastSignatures[deviceID], expectedLink == nil || previousSignature != expectedLink! {
                         issues.append(issue("RECORD_CHAIN_BROKEN", "Record chain broken for device \(deviceID) at record type \(recordType).", .critical))
                     }
                     if let lastCounter = lastCounters[deviceID], let counter, counter <= lastCounter {
@@ -566,8 +588,18 @@ public final class LukuArchive {
                     }
                 }
 
+                // dotluku "Signature Algorithm Profile": ML-DSA-65 only. Legacy Ed25519/ECDSA records and
+                // records carrying the removed detached DAC/heartbeat signatures are rejected, not verified.
+                var algUnsupported = false
+                if !skipsDeviceSignature, let algIssue = recordAlgorithmIssue(record, identity: identity, publicKey: publicKey, recordType: recordType, location: " on device \(deviceID)") {
+                    issues.append(algIssue)
+                    algUnsupported = true
+                }
+                if let legacyIssue = legacyDetachedSignatureIssue(identity, recordType: recordType, location: " on device \(deviceID)") {
+                    issues.append(legacyIssue)
+                }
+
                 if !options.allowUntrustedRoots {
-                    let identity = record["identity"] as? [String: Any]
                     var attestationChain = blockDACChain
                     if let identity,
                        let dacDer = identity["dac_der"] as? String,
@@ -579,67 +611,44 @@ public final class LukuArchive {
                         ].compactMap { $0 }.joined()
                     }
 
-                    let attestationSignature = (identity?["dac_signature"] as? String)
-                        ?? ""
+                    // Identity Binding Suffix: the record signature covers identity.dac_serial, so the DAC
+                    // chain, leaf key and leaf serial are checked against it (no detached dac_signature).
+                    let dacSerial = identity?["dac_serial"] as? String ?? ""
+                    let requiresDeviceAttestation = !isAuxRecord && !isVerificationRecord
                     if attestationChain.isEmpty {
                         issues.append(issue("ATTESTATION_CHAIN_MISSING", "Missing DAC attestation chain for device \(deviceID).", .warning))
-                        if !isAuxRecord && !isVerificationRecord && attestationSignature.isEmpty {
-                            issues.append(issue("ATTESTATION_FAILED", "Device \(deviceID) failed DAC attestation: attestationSig missing", .critical))
+                        if requiresDeviceAttestation && dacSerial.isEmpty {
+                            issues.append(issue("ATTESTATION_FAILED", "Device \(deviceID) failed DAC attestation: record does not bind a DAC serial (identity.dac_serial)", .critical))
                         }
-                    } else if (!isAuxRecord && !isVerificationRecord) || !attestationSignature.isEmpty {
-                        let attestationRecordId = (record["id"] as? String)
-                        let inputs = DeviceAttestationInputs(
-                            id: deviceID,
-                            key: publicKey,
-                            attestationSig: attestationSignature,
-                            ctr: counter,
-                            vendor: vendor,
-                            recordID: attestationRecordId,
-                            certificateChain: attestationChain,
-                            created: nil,
-                            attestationAlg: nil,
-                            attestationPayloadVersion: nil,
-                            trustProfile: options.trustProfile
-                        )
-                        if case .failure(let error) = verifyDeviceAttestation(inputs, revocationManager: options.revocationManager) {
+                    } else if requiresDeviceAttestation || !dacSerial.isEmpty {
+                        if case .failure(let error) = verifyDACBinding(publicKeyBase64: publicKey, dacSerial: dacSerial, certificateChain: attestationChain, vendor: vendor, trustProfile: options.trustProfile, revocationManager: options.revocationManager) {
                             issues.append(issue("ATTESTATION_FAILED", "Device \(deviceID) failed DAC attestation: \(error.reason)", .critical))
                         }
                     }
 
-                    // Heartbeat (SLAC) Verification
-                    if !options.allowUntrustedRoots {
-                        let heartbeatChain = [
-                            pemFromDerString(identity?["slac_der"] as? String ?? block.heartbeatSlacDer),
-                            pemFromDerString(identity?["heartbeat_der"] as? String ?? block.heartbeatDer),
-                            pemFromDerString(identity?["heartbeat_intermediate_der"] as? String ?? block.heartbeatIntermediateDer)
-                        ].compactMap { $0 }.joined()
+                    // Heartbeat (SLAC) Verification: the record signature covers identity.slac_serial and
+                    // identity.last_sync_utc (no detached heartbeat_signature).
+                    let heartbeatChain = [
+                        pemFromDerString((identity?["slac_der"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? block.heartbeatSlacDer),
+                        pemFromDerString((identity?["heartbeat_der"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? block.heartbeatDer),
+                        pemFromDerString((identity?["heartbeat_intermediate_der"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? block.heartbeatIntermediateDer)
+                    ].compactMap { $0 }.joined()
+                    let slacSerial = identity?["slac_serial"] as? String ?? ""
+                    let lastSyncUtc = (identity?["last_sync_utc"] as? NSNumber)?.int64Value
+                    let recordTime = recordTimestamp(from: record).map { Int64($0) }
 
-                        // The heartbeat signature binds one record (its id, counter and last sync), so only
-                        // the record's own identity can supply it, as in the JS, Rust and Python SDKs.
-                        let heartbeatSignature = (identity?["heartbeat_signature"] as? String) ?? ""
-                        let lastSyncUtc = (identity?["last_sync_utc"] as? NSNumber)?.int64Value ?? 0
-
-                        if !heartbeatChain.isEmpty && !heartbeatSignature.isEmpty {
-                            let attestationRecordId = (record["id"] as? String)
-                            if case .failure(let error) = verifyHeartbeatAttestation(
-                                HeartbeatAttestationInputs(
-                                    id: deviceID,
-                                    heartbeatSig: heartbeatSignature,
-                                    lastSyncUtc: lastSyncUtc,
-                                    ctr: counter,
-                                    recordID: attestationRecordId,
-                                    certificateChain: heartbeatChain,
-                                    trustProfile: options.trustProfile
-                                ),
-                                revocationManager: options.revocationManager
-                            ) {
-                                issues.append(issue("HEARTBEAT_VERIFICATION_FAILED", "Device \(deviceID) failed SLAC heartbeat verification: \(error.reason)", .critical))
-                            }
-                        } else if !heartbeatSignature.isEmpty {
-                            issues.append(issue("HEARTBEAT_CHAIN_MISSING", "Missing SLAC heartbeat chain for device \(deviceID).", .warning))
-                        } else if !heartbeatChain.isEmpty && !isAuxRecord && !isVerificationRecord {
-                            issues.append(issue("HEARTBEAT_VERIFICATION_FAILED", "Device \(deviceID) failed SLAC heartbeat verification: heartbeatSig missing", .critical))
+                    if !heartbeatChain.isEmpty && !slacSerial.isEmpty {
+                        if case .failure(let error) = verifySLACBinding(publicKeyBase64: publicKey, slacSerial: slacSerial, certificateChain: heartbeatChain, created: nil, trustProfile: options.trustProfile, revocationManager: options.revocationManager) {
+                            issues.append(issue("HEARTBEAT_VERIFICATION_FAILED", "Device \(deviceID) failed SLAC heartbeat verification: \(error.reason)", .critical))
+                        } else if lastSyncUtc == nil || lastSyncUtc! <= 0 {
+                            issues.append(issue("HEARTBEAT_VERIFICATION_FAILED", "Device \(deviceID) failed SLAC heartbeat verification: Missing trusted heartbeat timestamp", .critical))
+                        } else if let recordTime, lastSyncUtc! > recordTime {
+                            issues.append(issue("LAST_SYNC_AFTER_RECORD", "Device \(deviceID) reports last_sync_utc \(lastSyncUtc!) after record timestamp \(recordTime).", .critical))
                         }
+                    } else if !slacSerial.isEmpty {
+                        issues.append(issue("HEARTBEAT_CHAIN_MISSING", "Missing SLAC heartbeat chain for device \(deviceID).", .warning))
+                    } else if !heartbeatChain.isEmpty && requiresDeviceAttestation {
+                        issues.append(issue("HEARTBEAT_VERIFICATION_FAILED", "Device \(deviceID) failed SLAC heartbeat verification: record does not bind a SLAC serial (identity.slac_serial)", .critical))
                     }
                 }
 
@@ -649,12 +658,15 @@ public final class LukuArchive {
                     issues.append(issue("RECORD_CANONICAL_MISSING", "Record type \(recordType) on device \(deviceID) does not include a canonical_string.", isCompatAttachment ? .warning : .critical))
                 } else if signature.isEmpty {
                     issues.append(issue("RECORD_SIGNATURE_MISSING", "Record type \(recordType) on device \(deviceID) is missing a signature.", isCompatAttachment ? .warning : .critical))
+                } else if algUnsupported {
+                    // Already rejected as RECORD_ALG_UNSUPPORTED: a non-ML-DSA-65 signature is never checked.
                 } else if !verifyDetachedSignature(publicKeyBase64: publicKey, payload: Data(canonicalString.utf8), signatureBase64: signature) {
                     issues.append(issue("RECORD_SIGNATURE_INVALID", "Invalid signature for record type \(recordType) on device \(deviceID).", .critical))
                 }
 
                 if !isNonChainAdvancing, !signature.isEmpty {
-                    lastSignatures[deviceID] = signature
+                    // A signature that is not base64 cannot be linked to (nil): any successor is a broken link.
+                    lastSignatures[deviceID] = .some(LukuMLDSA.digestLink(signature))
                 }
                 if !isNonChainAdvancing, let counter {
                     lastCounters[deviceID] = counter
@@ -762,9 +774,12 @@ public final class LukuArchive {
         let currentBlocksRaw = try serializedBlocks()
         manifest.blocksHash = sha256Hex(Data(currentBlocksRaw.utf8))
         manifest.createdAtUTC = timestamp
+        // The manifest is re-signed by this exporter, so it publishes this exporter's key.
+        manifest.extra["exporter_public_key"] = signer.publicKeyBase64
+        manifest.extra["exporter_alg"] = LukuMLDSA.alg
         manifestRaw = try serializeJSONObject(manifest.jsonObject(), pretty: true)
         blocksRaw = currentBlocksRaw
-        manifestSig = try detachedSignatureBase64(privateKey: signer.privateKey, payload: Data(manifestRaw.utf8))
+        manifestSig = try detachedSignatureBase64(secretKey: signer.secretKey, payload: Data(manifestRaw.utf8))
         sealsRaw = try ArchiveSeals.create(manifest: Data(manifestRaw.utf8), timestamp: Int64(timestamp))
     }
 
@@ -870,6 +885,11 @@ public enum LukuFile {
         LukuIDSDK.recomputeRecordCanonicalString(record, deviceID: deviceID, publicKey: publicKey)
     }
 
+    /// The canonical string a device signs: the structural string plus the Identity Binding Suffix.
+    public static func recomputeSignedCanonicalString(_ record: [String: Any], deviceID: String, publicKey: String) -> String? {
+        LukuIDSDK.recomputeSignedCanonicalString(record, deviceID: deviceID, publicKey: publicKey)
+    }
+
     public static func verifyEnvelope(envelope: [String: Any], options: LukuVerifyOptions = LukuVerifyOptions()) -> [VerificationIssue] {
         var issues: [VerificationIssue] = []
 
@@ -896,7 +916,6 @@ public enum LukuFile {
         let timestamp = (payload["timestamp_utc"] as? NSNumber)?.uint64Value 
             ?? (envelope["timestamp_utc"] as? NSNumber)?.uint64Value
         let counter = (payload["ctr"] as? NSNumber)?.uint64Value
-        let attestationRecordId = (envelope["id"] as? String)
         let genesisHash = payload["genesis_hash"] as? String ?? ""
         let previousSignature = envelope["previous_signature"] as? String ?? ""
 
@@ -904,7 +923,7 @@ public enum LukuFile {
             issues.append(firmwareIssue)
         }
         if !canonicalStringValue.isEmpty {
-            if let recomputed = recomputeRecordCanonicalString(envelope, deviceID: deviceId, publicKey: publicKey) {
+            if let recomputed = recomputeSignedCanonicalString(envelope, deviceID: deviceId, publicKey: publicKey) {
                 if recomputed != canonicalStringValue {
                     issues.append(VerificationIssue(code: "RECORD_CANONICAL_MISMATCH", message: "Record type \(recordType) has a canonical_string that does not match its independently recomputed alphabetical field order.", criticality: .critical))
                 }
@@ -933,9 +952,23 @@ public enum LukuFile {
             }
         }
 
+        let identity = envelope["identity"] as? [String: Any]
+        // dotluku "Signature Algorithm Profile": ML-DSA-65 only; the detached DAC/heartbeat signatures
+        // were removed (the record signature binds the identity serials instead).
+        var algUnsupported = false
+        if let algIssue = recordAlgorithmIssue(envelope, identity: identity, publicKey: publicKey, recordType: recordType, location: "") {
+            issues.append(algIssue)
+            algUnsupported = true
+        }
+        let legacyEnvelopeFields = ["attestation_dac_signature", "heartbeat_signature"].filter { !((envelope[$0] as? String) ?? "").isEmpty }
+        if !legacyEnvelopeFields.isEmpty {
+            issues.append(VerificationIssue(code: "RECORD_ALG_UNSUPPORTED", message: "Envelope carries the removed detached \(legacyEnvelopeFields.joined(separator: ", ")) field(s).", criticality: .critical))
+        }
+        if let legacyIssue = legacyDetachedSignatureIssue(identity, recordType: recordType, location: "") {
+            issues.append(legacyIssue)
+        }
+
         if !options.allowUntrustedRoots {
-            let identity = envelope["identity"] as? [String: Any]
-            
             let dacDer = (envelope["attestation_dac_der"] as? String)
                 ?? (identity?["dac_der"] as? String)
                 ?? (identity?["attestation_dac_der"] as? String)
@@ -943,104 +976,62 @@ public enum LukuFile {
                 ?? (identity?["attestation_manufacturer_der"] as? String)
             let intDer = (envelope["attestation_intermediate_der"] as? String)
                 ?? (identity?["attestation_intermediate_der"] as? String)
-                
+
             let attestationChain = [
                 pemFromDerString(dacDer),
                 pemFromDerString(manDer),
                 pemFromDerString(intDer)
             ].compactMap { $0 }.joined()
-            
-            let attestationSignature = (envelope["attestation_dac_signature"] as? String)
-                ?? (identity?["dac_signature"] as? String)
 
+            // Identity Binding Suffix: DAC chain valid, DAC leaf key == public_key, DAC serial == identity.dac_serial.
+            let dacSerial = (identity?["dac_serial"] as? String).flatMap { $0.isEmpty ? nil : $0 }
             if attestationChain.isEmpty {
                 issues.append(VerificationIssue(code: "ATTESTATION_CHAIN_MISSING", message: "Missing DAC attestation chain for device \(deviceId).", criticality: .warning))
-                if attestationSignature?.isEmpty != false {
-                    issues.append(VerificationIssue(code: "ATTESTATION_FAILED", message: "Device \(deviceId) failed DAC attestation: attestationSig missing", criticality: .critical))
+                if dacSerial == nil {
+                    issues.append(VerificationIssue(code: "ATTESTATION_FAILED", message: "Device \(deviceId) failed DAC attestation: record does not bind a DAC serial (identity.dac_serial)", criticality: .critical))
                 }
-            } else if attestationSignature?.isEmpty != false {
-                issues.append(VerificationIssue(code: "ATTESTATION_FAILED", message: "Device \(deviceId) failed DAC attestation: attestationSig missing", criticality: .critical))
-            } else {
-                let result = verifyDeviceAttestation(
-                            DeviceAttestationInputs(
-                                id: deviceId,
-                                key: publicKey,
-                                attestationSig: attestationSignature ?? "",
-                                ctr: counter,
-                                vendor: vendor,
-                                recordID: attestationRecordId,
-                        certificateChain: attestationChain,
-                        created: nil,
-                        attestationAlg: nil,
-                        attestationPayloadVersion: nil,
-                        trustProfile: options.trustProfile
-                    ),
-                    revocationManager: options.revocationManager
-                )
-                if case .failure(let error) = result {
-                    issues.append(VerificationIssue(code: "ATTESTATION_FAILED", message: "Device \(deviceId) failed DAC attestation: \(error.reason)", criticality: .critical))
-                }
+            } else if case .failure(let error) = verifyDACBinding(publicKeyBase64: publicKey, dacSerial: dacSerial, certificateChain: attestationChain, vendor: vendor, trustProfile: options.trustProfile, revocationManager: options.revocationManager) {
+                issues.append(VerificationIssue(code: "ATTESTATION_FAILED", message: "Device \(deviceId) failed DAC attestation: \(error.reason)", criticality: .critical))
             }
 
-            // Check Heartbeat (SLAC)
+            // Check Heartbeat (SLAC): chain valid, SLAC leaf key == public_key, SLAC serial ==
+            // identity.slac_serial, plus the trusted heartbeat time rules.
             let slac = (envelope["heartbeat_slac_der"] as? String)
                 ?? (identity?["hb_slac_der"] as? String)
                 ?? (identity?["heartbeat_slac_der"] as? String)
+                ?? (identity?["slac_der"] as? String)
             let hbMan = (envelope["heartbeat_der"] as? String)
                 ?? (identity?["hb_der"] as? String)
                 ?? (identity?["heartbeat_der"] as? String)
             let hbInt = (envelope["heartbeat_intermediate_der"] as? String)
                 ?? (identity?["hb_intermediate_der"] as? String)
                 ?? (identity?["heartbeat_intermediate_der"] as? String)
+            let slacSerial = (identity?["slac_serial"] as? String).flatMap { $0.isEmpty ? nil : $0 }
 
-            if slac != nil && !slac!.isEmpty {
+            if let slac, !slac.isEmpty {
                 let slacChain = [
                     pemFromDerString(slac),
                     pemFromDerString(hbMan),
                     pemFromDerString(hbInt)
                 ].compactMap { $0 }.joined()
-
-                if !slacChain.isEmpty {
-                    let result = validateCertificateChain(
-                        slacChain,
-                        created: options.skipCertificateTemporalChecks ? nil : timestamp.map(Int64.init),
-                        trustProfile: options.trustProfile,
-                        revocationManager: options.revocationManager
-                    )
-                    if !result.ok {
-                        issues.append(VerificationIssue(code: "ATTESTATION_FAILED", message: "Device \(deviceId) failed SLAC (heartbeat) attestation: \(result.reason ?? "unknown error")", criticality: .critical))
-                    } else if !publicKey.isEmpty, let leaf = result.certificates.first, !publicKeyMatchesEd25519CertificateLeaf(leaf, publicKeyBase64: publicKey) {
-                        issues.append(VerificationIssue(code: "ATTESTATION_FAILED", message: "Device \(deviceId) failed SLAC (heartbeat) attestation: SLAC leaf public key does not match envelope public_key", criticality: .critical))
-                    } else {
-                        let slacSignature = (envelope["heartbeat_signature"] as? String) ?? (identity?["heartbeat_signature"] as? String) ?? ""
-                        if !slacSignature.isEmpty {
-                            let lastSyncUtc = (identity?["last_sync_utc"] as? NSNumber)?.int64Value ?? (envelope["last_sync_utc"] as? NSNumber)?.int64Value
-                            if lastSyncUtc == nil || lastSyncUtc! <= 0 {
-                                issues.append(VerificationIssue(code: "ATTESTATION_FAILED", message: "Device \(deviceId) failed SLAC (heartbeat) attestation: Missing trusted heartbeat timestamp", criticality: .critical))
-                            } else if let recordTimestamp = timestamp.map(Int64.init), lastSyncUtc! > recordTimestamp {
-                                issues.append(VerificationIssue(code: "LAST_SYNC_AFTER_RECORD", message: "Device \(deviceId) reports last_sync_utc \(lastSyncUtc!) after record timestamp \(recordTimestamp).", criticality: .critical))
-                            } else {
-                                let attestationRecordId = (envelope["id"] as? String)
-                                if case .failure(let error) = verifyHeartbeatAttestation(
-                                    HeartbeatAttestationInputs(
-                                        id: deviceId,
-                                        heartbeatSig: slacSignature,
-                                        lastSyncUtc: lastSyncUtc!,
-                                        ctr: counter,
-                                        recordID: attestationRecordId,
-                                        certificateChain: slacChain,
-                                        trustProfile: options.trustProfile
-                                    ),
-                                    revocationManager: options.revocationManager
-                                ) {
-                                    issues.append(VerificationIssue(code: "ATTESTATION_FAILED", message: "Device \(deviceId) failed SLAC (heartbeat) attestation: \(error.reason)", criticality: .critical))
-                                }
-                            }
-                        } else {
-                            issues.append(VerificationIssue(code: "ATTESTATION_FAILED", message: "Device \(deviceId) failed SLAC (heartbeat) attestation: heartbeatSig missing", criticality: .critical))
-                        }
-                    }
+                let lastSyncUtc = (identity?["last_sync_utc"] as? NSNumber)?.int64Value ?? (envelope["last_sync_utc"] as? NSNumber)?.int64Value
+                let result = verifySLACBinding(
+                    publicKeyBase64: publicKey,
+                    slacSerial: slacSerial,
+                    certificateChain: slacChain,
+                    created: options.skipCertificateTemporalChecks ? nil : timestamp.map(Int64.init),
+                    trustProfile: options.trustProfile,
+                    revocationManager: options.revocationManager
+                )
+                if case .failure(let error) = result {
+                    issues.append(VerificationIssue(code: "HEARTBEAT_VERIFICATION_FAILED", message: "Device \(deviceId) failed SLAC (heartbeat) verification: \(error.reason)", criticality: .critical))
+                } else if lastSyncUtc == nil || lastSyncUtc! <= 0 {
+                    issues.append(VerificationIssue(code: "HEARTBEAT_VERIFICATION_FAILED", message: "Device \(deviceId) failed SLAC (heartbeat) verification: Missing trusted heartbeat timestamp", criticality: .critical))
+                } else if let recordTimestamp = timestamp.map(Int64.init), lastSyncUtc! > recordTimestamp {
+                    issues.append(VerificationIssue(code: "LAST_SYNC_AFTER_RECORD", message: "Device \(deviceId) reports last_sync_utc \(lastSyncUtc!) after record timestamp \(recordTimestamp).", criticality: .critical))
                 }
+            } else if slacSerial != nil {
+                issues.append(VerificationIssue(code: "HEARTBEAT_CHAIN_MISSING", message: "Missing SLAC heartbeat chain for device \(deviceId).", criticality: .warning))
             }
         }
 
@@ -1048,7 +1039,7 @@ public enum LukuFile {
             issues.append(VerificationIssue(code: "RECORD_CANONICAL_MISSING", message: "Record type \(recordType) does not include a canonical_string.", criticality: .critical))
         } else if signature.isEmpty {
             issues.append(VerificationIssue(code: "RECORD_SIGNATURE_MISSING", message: "Record type \(recordType) is missing a signature.", criticality: .critical))
-        } else if !publicKey.isEmpty {
+        } else if !publicKey.isEmpty && !algUnsupported {
             if let data = canonicalStringValue.data(using: .utf8) {
                 let isSigValid = verifyDetachedSignature(publicKeyBase64: publicKey, payload: data, signatureBase64: signature)
                 if !isSigValid {
@@ -1140,7 +1131,7 @@ public enum LukuFile {
         var previousBlockHash: String?
         let nativeGapThreshold = options.policy?.nativeContinuityGapSeconds
         var currentBatch: [[String: Any]] = []
-        var lastSignature: String?
+        var lastSignatureLink: String?
         var lastNativeTimestamp: UInt64?
 
         func flushCurrentBatch() throws {
@@ -1157,7 +1148,7 @@ public enum LukuFile {
             previousBlockHash = block.blockHash
             blocks.append(block)
             currentBatch = []
-            lastSignature = nil
+            lastSignatureLink = nil
             lastNativeTimestamp = nil
         }
 
@@ -1171,7 +1162,7 @@ public enum LukuFile {
 
             var shouldSplit = false
             if !isNonChainAdvancing {
-                if let lastSig = lastSignature, !lastSig.isEmpty, !previousSignature.isEmpty, previousSignature != lastSig {
+                if let lastLink = lastSignatureLink, !lastLink.isEmpty, !previousSignature.isEmpty, previousSignature != lastLink {
                     shouldSplit = true
                 }
                 if !shouldSplit, let threshold = nativeGapThreshold, let lastTimestamp = lastNativeTimestamp, let timestamp, timestamp > lastTimestamp, (timestamp - lastTimestamp) > threshold {
@@ -1186,7 +1177,7 @@ public enum LukuFile {
             currentBatch.append(record)
             if !isNonChainAdvancing {
                 if !signature.isEmpty {
-                    lastSignature = signature
+                    lastSignatureLink = LukuMLDSA.digestLink(signature)
                 }
                 if let timestamp {
                     lastNativeTimestamp = timestamp
@@ -1231,8 +1222,9 @@ public enum LukuFile {
 
         let blocksRaw = try normalizedBlocks.map { try serializeJSONObject($0.jsonObject(), pretty: false) }.joined(separator: "\n") + "\n"
         var extra = manifestExtra
-        extra["exporter_public_key"] = extra["exporter_public_key"] ?? signer.publicKeyBase64
-        extra["exporter_alg"] = extra["exporter_alg"] ?? "ED25519"
+        // manifest.sig is produced by this exporter key, so the manifest publishes exactly that key.
+        extra["exporter_public_key"] = signer.publicKeyBase64
+        extra["exporter_alg"] = LukuMLDSA.alg
 
         if let policy = options.policy {
             var policyJson: [String: Any] = ["name": policy.name]
@@ -1303,8 +1295,6 @@ public enum LukuFile {
             heartbeatDer: commonIdentityValue("heartbeat_der") ?? commonCerts?["heartbeat_der"],
             heartbeatIntermediateDer: commonIdentityValue("heartbeat_intermediate_der") ?? commonCerts?["heartbeat_intermediate_der"],
             heartbeatRootFingerprint: commonIdentityValue("heartbeat_root_fingerprint") ?? commonCerts?["heartbeat_root_fingerprint"],
-            attestationDacSignature: commonIdentityValue("dac_signature") ?? commonCerts?["dac_signature"],
-            heartbeatSignature: commonIdentityValue("heartbeat_signature") ?? commonCerts?["heartbeat_signature"],
             batch: normalizedBatch
         )
         let fields = try recomputeBlockFields(block)
@@ -1415,23 +1405,68 @@ private func serializeJSONObject(_ json: [String: Any], pretty: Bool) throws -> 
 
 
 
-private func detachedSignatureBase64(privateKey: Curve25519.Signing.PrivateKey, payload: Data) throws -> String {
-    try Data(privateKey.signature(for: payload)).base64EncodedString()
+private func detachedSignatureBase64(secretKey: Data, payload: Data) throws -> String {
+    try LukuMLDSA.sign(secretKey: secretKey, message: payload).base64EncodedString()
 }
 
+/// ML-DSA-65 (pure, empty context) over [payload]; any other key or signature fails.
 private func verifyDetachedSignature(publicKeyBase64: String, payload: Data, signatureBase64: String) -> Bool {
-    guard let publicKeyData = Data(base64Encoded: publicKeyBase64),
-          publicKeyData.count >= 32,
-          let signatureData = Data(base64Encoded: signatureBase64) else {
-        return false
-    }
+    LukuMLDSA.verifyBase64(publicKeyBase64: publicKeyBase64, message: payload, signatureBase64: signatureBase64)
+}
 
-    do {
-        let publicKey = try Curve25519.Signing.PublicKey(rawRepresentation: publicKeyData.prefix(32))
-        return publicKey.isValidSignature(signatureData, for: payload)
-    } catch {
+private let deviceSignedRecordTypes: Set<String> = ["scan", "environment", "biometric", "attachment", "location", "custody"]
+
+/// dotluku "Identity Binding Suffix": `:{dac_serial}:{slac_serial}:{last_sync_utc}` from the record's
+/// own `identity` object; an absent value is an empty component.
+func identityBindingSuffix(_ identity: [String: Any]?) -> String {
+    func component(_ key: String) -> String {
+        guard let value = identity?[key], !(value is NSNull) else { return "" }
+        if let string = value as? String { return string }
+        if let number = value as? NSNumber { return String(number.int64Value) }
+        return "\(value)"
+    }
+    // last_sync_utc 0 means "never synced" (protobuf default) and is an empty component.
+    let lastSync = component("last_sync_utc") == "0" ? "" : component("last_sync_utc")
+    return ":" + component("dac_serial") + ":" + component("slac_serial") + ":" + lastSync
+}
+
+/// The full canonical string a device signs: the structural canonical string followed, for every
+/// device-signed record type, by the Identity Binding Suffix. nil for an unrecognized type/profile.
+func recomputeSignedCanonicalString(_ record: [String: Any], deviceID: String, publicKey: String) -> String? {
+    guard let structural = recomputeRecordCanonicalString(record, deviceID: deviceID, publicKey: publicKey) else { return nil }
+    let type = record["type"] as? String ?? ""
+    return deviceSignedRecordTypes.contains(type) ? structural + identityBindingSuffix(record["identity"] as? [String: Any]) : structural
+}
+
+/// RECORD_ALG_UNSUPPORTED when a device-signed record's `alg` is missing or not ML-DSA-65 (an
+/// `identity.alg`, when present, must also be ML-DSA-65) or its public key is not a raw 1952-byte key.
+func recordAlgorithmIssue(_ record: [String: Any], identity: [String: Any]?, publicKey: String, recordType: String, location: String) -> VerificationIssue? {
+    let recordAlg = record["alg"] as? String ?? ""
+    let identityAlg = identity?["alg"] as? String ?? ""
+    let reason: String
+    if recordAlg.isEmpty {
+        reason = "does not declare alg"
+    } else if recordAlg != LukuMLDSA.alg {
+        reason = "declares alg \(recordAlg)"
+    } else if !identityAlg.isEmpty && identityAlg != LukuMLDSA.alg {
+        reason = "declares identity alg \(identityAlg)"
+    } else if LukuMLDSA.decodePublicKey(publicKey) == nil {
+        reason = "has a public key that is not a raw 1952-byte ML-DSA-65 key"
+    } else {
+        return nil
+    }
+    return VerificationIssue(code: "RECORD_ALG_UNSUPPORTED", message: "Record type \(recordType)\(location) \(reason); only ML-DSA-65 is accepted.", criticality: .critical)
+}
+
+/// RECORD_ALG_UNSUPPORTED when a record still carries the removed detached DAC/heartbeat signatures.
+func legacyDetachedSignatureIssue(_ identity: [String: Any]?, recordType: String, location: String) -> VerificationIssue? {
+    let present = ["dac_signature", "heartbeat_signature"].filter { key in
+        if let string = identity?[key] as? String { return !string.isEmpty }
+        if let data = identity?[key] as? Data { return !data.isEmpty }
         return false
     }
+    guard !present.isEmpty else { return nil }
+    return VerificationIssue(code: "RECORD_ALG_UNSUPPORTED", message: "Record type \(recordType)\(location) carries the removed detached \(present.joined(separator: ", ")) field(s); the record signature binds the DAC and heartbeat identity instead.", criticality: .critical)
 }
 
 private func pemFromDerString(_ value: String?) -> String? {
@@ -1695,7 +1730,7 @@ private func evaluateVerificationRecord(
         let signature = collector["signature"] as? String ?? ""
         let algorithm = collector["alg"] as? String ?? ""
         let signerID = collector["device_id"] as? String ?? ""
-        let valid = signature == (record["signature"] as? String ?? "") && algorithm == (record["alg"] as? String ?? "") && algorithm == "ED25519" && signerID == blockDeviceID &&
+        let valid = signature == (record["signature"] as? String ?? "") && algorithm == (record["alg"] as? String ?? "") && algorithm == LukuMLDSA.alg && signerID == blockDeviceID &&
             verifyDetachedSignature(publicKeyBase64: blockPublicKey, payload: Data(verificationSignaturePayload(record, signerID: signerID).utf8), signatureBase64: signature)
         collectorVerified = valid
         if !valid { issues.append(issue("RECORD_VERIFICATION_COLLECTOR_ATTESTATION_INVALID", "verification record \(id) collector signature could not be authenticated.", .critical)) }

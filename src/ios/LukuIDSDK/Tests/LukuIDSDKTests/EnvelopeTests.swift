@@ -39,11 +39,54 @@ final class EnvelopeTests: XCTestCase {
         throw NSError(domain: "lukuid-tests", code: -1, userInfo: [NSLocalizedDescriptionKey: "Missing samples/envelopes/test/1.1.0/valid_envelope.json"])
     }
 
+    /// A freshly signed ML-DSA-65 environment envelope (identity suffix included in its canonical string).
+    private func mldsaEnvelope() -> [String: Any] {
+        let device = TestMLDSAKey()
+        var envelope: [String: Any] = [
+            "type": "environment", "id": "ENV-MLDSA-1", "alg": "ML-DSA-65",
+            "device": ["vendor": "LUKUID", "device_id": "ENV-MLDSA", "public_key": device.publicKeyBase64],
+            "previous_signature": TestMLDSA.genesis(device.publicKeyBase64),
+            "payload": ["ctr": 3, "timestamp_utc": 1770823456, "uptime_us": 1000, "firmware": "v1.0.0", "temp_c": 21.5] as [String: Any],
+            "identity": ["dac_serial": "01", "slac_serial": "02", "last_sync_utc": 1770800000] as [String: Any]
+        ]
+        let canonical = LukuFile.recomputeSignedCanonicalString(envelope, deviceID: "ENV-MLDSA", publicKey: device.publicKeyBase64)!
+        envelope["canonical_string"] = canonical
+        envelope["signature"] = device.sign(canonical)
+        return envelope
+    }
+
+    private let untrusted = LukuVerifyOptions(allowUntrustedRoots: true, skipCertificateTemporalChecks: true, trustProfile: "dev")
+
     func testVerifyEnvelopeValid() throws {
-        let envelope = try getCurrentValidEnvelope()
-        let issues = LukuFile.verifyEnvelope(envelope: envelope, options: LukuVerifyOptions(allowUntrustedRoots: false, skipCertificateTemporalChecks: true, trustProfile: "test"))
-        // The sample was signed before firmware binding, so its only issue is that warning.
-        XCTAssertEqual(issues.map { "\($0.criticality):\($0.code)" }, ["warning:RECORD_FIRMWARE_MISSING"], "Unexpected issues: \(issues)")
+        let issues = LukuFile.verifyEnvelope(envelope: mldsaEnvelope(), options: untrusted)
+        XCTAssertEqual(issues.map { $0.code }, [], "Unexpected issues: \(issues)")
+    }
+
+    func testLegacyEd25519SampleEnvelopesAreRejected() throws {
+        for envelope in [try getCurrentValidEnvelope(), getValidEnvelope()] {
+            let issues = LukuFile.verifyEnvelope(envelope: envelope, options: LukuVerifyOptions(allowUntrustedRoots: false, skipCertificateTemporalChecks: true, trustProfile: "test"))
+            XCTAssertTrue(issues.contains { $0.code == "RECORD_ALG_UNSUPPORTED" && $0.criticality == .critical }, "\(issues)")
+        }
+    }
+
+    func testEnvelopeCarryingDetachedDacSignatureIsRejected() {
+        var envelope = mldsaEnvelope()
+        var identity = envelope["identity"] as! [String: Any]
+        identity["dac_signature"] = "AAAA"
+        envelope["identity"] = identity
+        XCTAssertTrue(LukuFile.verifyEnvelope(envelope: envelope, options: untrusted).contains { $0.code == "RECORD_ALG_UNSUPPORTED" })
+        var topLevel = mldsaEnvelope()
+        topLevel["attestation_dac_signature"] = "AAAA"
+        XCTAssertTrue(LukuFile.verifyEnvelope(envelope: topLevel, options: untrusted).contains { $0.code == "RECORD_ALG_UNSUPPORTED" })
+    }
+
+    func testIdentitySuffixTamperingIsACanonicalMismatch() {
+        var envelope = mldsaEnvelope()
+        XCTAssertTrue((envelope["canonical_string"] as! String).hasSuffix(":01:02:1770800000"))
+        var identity = envelope["identity"] as! [String: Any]
+        identity["dac_serial"] = "03"
+        envelope["identity"] = identity
+        XCTAssertTrue(LukuFile.verifyEnvelope(envelope: envelope, options: untrusted).contains { $0.code == "RECORD_CANONICAL_MISMATCH" })
     }
 
     func testVerifyEnvelopeKeyMismatch() throws {
@@ -66,10 +109,10 @@ final class EnvelopeTests: XCTestCase {
     }
 
     func testVerifyEnvelopeInvalidSignature() throws {
-        var envelope = getValidEnvelope()
-        envelope["signature"] = Data(repeating: 0, count: 64).base64EncodedString()
+        var envelope = mldsaEnvelope()
+        envelope["signature"] = Data(repeating: 0, count: 3309).base64EncodedString()
 
-        let issues = LukuFile.verifyEnvelope(envelope: envelope, options: LukuVerifyOptions(allowUntrustedRoots: false, skipCertificateTemporalChecks: true, trustProfile: "dev"))
+        let issues = LukuFile.verifyEnvelope(envelope: envelope, options: untrusted)
         XCTAssertTrue(issues.contains { $0.code == "RECORD_SIGNATURE_INVALID" })
     }
 
@@ -91,9 +134,9 @@ final class EnvelopeTests: XCTestCase {
     }
 
     func testVerifyEnvelopeInvalidCanonicalString() {
-        var envelope = getValidEnvelope()
+        var envelope = mldsaEnvelope()
         envelope["canonical_string"] = "tampered:canonical:string"
-        let issues = LukuFile.verifyEnvelope(envelope: envelope, options: LukuVerifyOptions(allowUntrustedRoots: false, skipCertificateTemporalChecks: true, trustProfile: "dev"))
+        let issues = LukuFile.verifyEnvelope(envelope: envelope, options: untrusted)
         XCTAssertTrue(issues.contains { $0.code == "RECORD_SIGNATURE_INVALID" })
     }
 

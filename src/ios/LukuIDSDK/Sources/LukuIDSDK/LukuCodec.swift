@@ -703,6 +703,7 @@ final class LukuCodec {
         dict["signature"] = record.signature
         dict["previous_signature"] = record.previousSignature
         dict["canonical_string"] = record.canonicalString
+        dict["alg"] = record.alg
         dict["payload"] = mapScanPayload(record.payload)
         dict["device"] = mapDeviceInfo(record.device)
         dict["manufacturer"] = mapManufacturerInfo(record.manufacturer)
@@ -807,8 +808,6 @@ final class LukuCodec {
             "dac_serial": identity.dacSerial,
             "slac_serial": identity.slacSerial,
             "last_sync_utc": identity.lastSyncUtc,
-            "dac_signature": identity.dacSignature,
-            "heartbeat_signature": identity.heartbeatSignature,
             "dac_der": identity.dacDer,
             "attestation_manufacturer_der": identity.attestationManufacturerDer,
             "attestation_intermediate_der": identity.attestationIntermediateDer,
@@ -828,6 +827,7 @@ final class LukuCodec {
         dict["signature"] = record.signature
         dict["previous_signature"] = record.previousSignature
         dict["canonical_string"] = record.canonicalString
+        dict["alg"] = record.alg
         dict["payload"] = mapEnvPayload(record.payload)
         dict["device"] = mapDeviceInfo(record.device)
         dict["attachments"] = record.attachments.map { mapAttachment($0) }

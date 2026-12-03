@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.lukuid.sdk
 
-import com.lukuid.sdk.internal.DeviceAttestationInput
 import com.lukuid.sdk.internal.ExternalIdentityInput
-import com.lukuid.sdk.internal.verifyDeviceAttestation
+import com.lukuid.sdk.internal.MlDsa
+import com.lukuid.sdk.internal.verifyDacBinding
 import com.lukuid.sdk.internal.verifyExternalIdentity
+import com.lukuid.sdk.internal.verifySlacBinding
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
@@ -12,11 +13,7 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.nio.charset.StandardCharsets
-import java.security.KeyFactory
 import java.security.PrivateKey
-import java.security.PublicKey
-import java.security.Signature
-import java.security.spec.X509EncodedKeySpec
 import java.time.Instant
 import java.util.Base64
 import java.util.LinkedHashMap
@@ -208,10 +205,22 @@ data class LukuExportOptions(
     val policy: LukuPolicy? = null
 )
 
+/**
+ * The exporter key that signs `manifest.sig`: an ML-DSA-65 private key and the standard base64
+ * of its raw 1952-byte public key (dotluku "manifest.sig").
+ */
 data class LukuSigner(
     val privateKey: PrivateKey,
     val publicKeyBase64: String
-)
+) {
+    companion object {
+        /** A fresh ML-DSA-65 exporter key. */
+        fun generate(): LukuSigner {
+            val keyPair = MlDsa.generateKeyPair()
+            return LukuSigner(keyPair.private, MlDsa.publicKeyBase64(keyPair))
+        }
+    }
+}
 
 class LukuArchive private constructor(
     var manifest: LukuManifest,
@@ -255,8 +264,9 @@ class LukuArchive private constructor(
         )
         val newBlocksRaw = blocks.joinToString("\n") { it.toJson().toString() } + "\n"
         manifest = manifest.copy(createdAtUtc = now, blocksHash = sha256Hex(newBlocksRaw.toByteArray(StandardCharsets.UTF_8)))
-        manifest.extra.putIfAbsent("exporter_public_key", signer.publicKeyBase64)
-        manifest.extra.putIfAbsent("exporter_alg", "ED25519")
+        // The manifest is re-signed by this exporter, so it publishes this exporter's key.
+        manifest.extra["exporter_public_key"] = Companion.requireExporterKey(signer)
+        manifest.extra["exporter_alg"] = MlDsa.ALG
         manifestRaw = manifest.toJson().toString(2)
         blocksRaw = newBlocksRaw
         manifestSig = Companion.signDetached(signer.privateKey, manifestRaw.toByteArray(StandardCharsets.UTF_8))
@@ -309,10 +319,13 @@ class LukuArchive private constructor(
         val issues = mutableListOf<VerificationIssue>()
         issues += ArchiveSeals.verify(sealsRaw, manifestRaw.toByteArray(StandardCharsets.UTF_8))
         val exporterPublicKey = manifest.extra["exporter_public_key"] as? String
+        val exporterAlg = manifest.extra["exporter_alg"] as? String
         if (manifestSig.isBlank()) {
             issues += VerificationIssue("MANIFEST_SIGNATURE_MISSING", "The manifest.sig file is empty or missing.", Criticality.CRITICAL)
         } else if (exporterPublicKey.isNullOrBlank()) {
             issues += VerificationIssue("EXPORTER_KEY_MISSING", "Archive does not publish an exporter_public_key; manifest/block signatures cannot be checked offline.", Criticality.WARNING)
+        } else if ((manifest.extra.containsKey("exporter_alg") && exporterAlg != MlDsa.ALG) || MlDsa.decodePublicKey(exporterPublicKey) == null) {
+            issues += VerificationIssue("RECORD_ALG_UNSUPPORTED", "The manifest exporter key is not ML-DSA-65 (exporter_alg ${exporterAlg ?: "absent"}); legacy exporter signatures are not accepted.", Criticality.CRITICAL)
         } else if (!verifyDetachedSignature(exporterPublicKey, manifestRaw.toByteArray(StandardCharsets.UTF_8), manifestSig)) {
             issues += VerificationIssue("MANIFEST_SIGNATURE_INVALID", "The manifest signature does not verify against the exporter key.", Criticality.CRITICAL)
         }
@@ -365,7 +378,11 @@ class LukuArchive private constructor(
         val continuityTypes = setOf("environment")
 
         for (block in blocks) {
-            val lastSignatures = mutableMapOf<String, String>()
+            // Device -> Signature Digest Link of its last native record (null when that signature was not base64).
+            val lastSignatures = mutableMapOf<String, String?>()
+            if (block.attestationDacSignature != null || block.heartbeatSignature != null) {
+                issues += VerificationIssue("RECORD_ALG_UNSUPPORTED", "Block ${block.blockId} carries the removed detached attestation_dac_signature/heartbeat_signature fields.", Criticality.CRITICAL)
+            }
             val blockDacChain = listOf(
                 pemFromDerString(block.attestationDacDer),
                 pemFromDerString(block.attestationManufacturerDer),
@@ -393,24 +410,23 @@ class LukuArchive private constructor(
                 val canonicalString = record.optString("canonical_string")
                 val timestamp = payload?.optLong("timestamp_utc") ?: record.optLong("timestamp_utc").takeIf { record.has("timestamp_utc") }
                 val counter = payload?.optLong("ctr")?.takeIf { payload.has("ctr") }
-                val attestationRecordId = record.optString("id").ifBlank { null }
-                    ?: record.optString("event_id").ifBlank { null }
-                    ?: record.optString("scan_id").ifBlank { null }
-                    ?: record.optString("attachment_id").ifBlank { null }
-                    ?: record.optString("record_id").ifBlank { null }
                 val genesisHash = payload?.optString("genesis_hash").orEmpty()
+                val identity = record.optJSONObject("identity")
+                val firstForDevice = !isNonChainAdvancing && seenDevices.add(deviceId)
 
-                if (!isNonChainAdvancing && seenDevices.add(deviceId) && counter == 0L && genesisHash.isNotBlank() && previousSignature != genesisHash) {
+                if (firstForDevice && counter == 0L && genesisHash.isNotBlank() && previousSignature != genesisHash) {
                     issues += VerificationIssue("GENESIS_HASH_MISMATCH", "Genesis record (ctr=0) for device $deviceId has previous_signature that does not match genesis_hash.", Criticality.CRITICAL)
                 }
 
                 if (!isNonChainAdvancing) {
-                    genesisRecordIssue(previousSignature, genesisHash, publicKey, deviceId)?.let { issues += it }
+                    genesisRecordIssue(previousSignature, genesisHash, publicKey, deviceId, firstForDevice)?.let { issues += it }
                 }
 
                 if (!isNonChainAdvancing) {
-                    lastSignatures[deviceId]?.let { lastSig ->
-                        if (previousSignature != lastSig) {
+                    // Signature Digest Link: previous_signature is base64 SHA-256 of the previous record's raw signature.
+                    if (lastSignatures.containsKey(deviceId)) {
+                        val expectedLink = lastSignatures[deviceId]
+                        if (expectedLink == null || previousSignature != expectedLink) {
                             issues += VerificationIssue("RECORD_CHAIN_BROKEN", "Record chain broken for device $deviceId at record type $recordType.", Criticality.CRITICAL)
                         }
                     }
@@ -440,8 +456,13 @@ class LukuArchive private constructor(
                     }
                 }
 
+                // dotluku "Signature Algorithm Profile": ML-DSA-65 only. Legacy Ed25519/ECDSA records and
+                // records carrying the removed detached DAC/heartbeat signatures are rejected, not verified.
+                val algUnsupported = !skipsDeviceSignature && recordAlgorithmIssue(record, identity, publicKey, recordType, " on device $deviceId")
+                    ?.also { issues += it } != null
+                legacyDetachedSignatureIssue(identity, recordType, " on device $deviceId")?.let { issues += it }
+
                 if (!options.allowUntrustedRoots) {
-                    val identity = record.optJSONObject("identity")
                     var attestationChain = blockDacChain
                     identity?.optString("dac_der")?.takeIf { it.isNotBlank() }?.let {
                         attestationChain = listOf(
@@ -451,73 +472,52 @@ class LukuArchive private constructor(
                         ).filterNotNull().joinToString("")
                     }
 
-                    val attestationSignature = identity?.optString("dac_signature")?.takeIf { it.isNotBlank() }
-                        ?: ""
+                    // Identity Binding Suffix: the record signature covers identity.dac_serial, so the DAC
+                    // chain, leaf key and leaf serial are checked against it (no detached dac_signature).
+                    val dacSerial = identity?.optString("dac_serial").orEmpty()
+                    val requiresDeviceAttestation = !isAux && !isVerification
                     if (attestationChain.isBlank()) {
                         issues += VerificationIssue("ATTESTATION_CHAIN_MISSING", "Missing DAC attestation chain for device $deviceId.", Criticality.WARNING)
-                        if (!isAux && !isVerification && attestationSignature.isBlank()) {
-                            issues += VerificationIssue("ATTESTATION_FAILED", "Device $deviceId failed DAC attestation: attestationSig missing", Criticality.CRITICAL)
+                        if (requiresDeviceAttestation && dacSerial.isBlank()) {
+                            issues += VerificationIssue("ATTESTATION_FAILED", "Device $deviceId failed DAC attestation: record does not bind a DAC serial (identity.dac_serial)", Criticality.CRITICAL)
                         }
-                    } else if ((!isAux && !isVerification) || attestationSignature.isNotBlank()) {
-                        val result = verifyDeviceAttestation(
-                            DeviceAttestationInput(
-                                id = deviceId,
-                                key = publicKey,
-                                attestationSig = attestationSignature,
-                                ctr = counter,
-                                vendor = vendor,
-                                recordId = attestationRecordId,
-                                certificateChain = attestationChain,
-                                created = null,
-                                trustProfile = options.trustProfile
-                            ),
-                            options.revocationManager
-                        )
+                    } else if (requiresDeviceAttestation || dacSerial.isNotBlank()) {
+                        val result = verifyDacBinding(publicKey, dacSerial, attestationChain, vendor, options.trustProfile, options.revocationManager)
                         if (!result.ok) {
                             issues += VerificationIssue("ATTESTATION_FAILED", "Device $deviceId failed DAC attestation: ${result.reason ?: "unknown"}", Criticality.CRITICAL)
                         }
                     }
 
-                    // Heartbeat (SLAC) Verification
-                    if (!options.allowUntrustedRoots) {
-                        val heartbeatChain = listOf(
-                            pemFromDerString(identity?.optString("slac_der")?.takeIf { it.isNotBlank() } ?: block.heartbeatSlacDer),
-                            pemFromDerString(identity?.optString("heartbeat_der")?.takeIf { it.isNotBlank() } ?: block.heartbeatDer),
-                            pemFromDerString(identity?.optString("heartbeat_intermediate_der")?.takeIf { it.isNotBlank() } ?: block.heartbeatIntermediateDer)
-                        ).filterNotNull().joinToString("")
+                    // Heartbeat (SLAC) Verification: the record signature covers identity.slac_serial and
+                    // identity.last_sync_utc (no detached heartbeat_signature).
+                    val heartbeatChain = listOf(
+                        pemFromDerString(identity?.optString("slac_der")?.takeIf { it.isNotBlank() } ?: block.heartbeatSlacDer),
+                        pemFromDerString(identity?.optString("heartbeat_der")?.takeIf { it.isNotBlank() } ?: block.heartbeatDer),
+                        pemFromDerString(identity?.optString("heartbeat_intermediate_der")?.takeIf { it.isNotBlank() } ?: block.heartbeatIntermediateDer)
+                    ).filterNotNull().joinToString("")
+                    val slacSerial = identity?.optString("slac_serial").orEmpty()
+                    val lastSyncUtc = identity?.takeIf { it.has("last_sync_utc") && !it.isNull("last_sync_utc") }?.optLong("last_sync_utc")
+                    val recordTime = recordTimestamp(record)
 
-                        // The heartbeat signature binds one record (its id, counter and last sync), so only
-                        // the record's own identity can supply it, as in the JS, Rust and Python SDKs.
-                        val heartbeatSignature = identity?.optString("heartbeat_signature")?.takeIf { it.isNotBlank() }
-                        val lastSyncUtc = identity?.optLong("last_sync_utc") ?: 0L
-
-                        if (heartbeatChain.isNotBlank() && !heartbeatSignature.isNullOrBlank()) {
-                            val hbResult = com.lukuid.sdk.internal.verifyHeartbeatAttestation(
-                                com.lukuid.sdk.internal.HeartbeatAttestationInput(
-                                    id = deviceId,
-                                    heartbeatSig = heartbeatSignature,
-                                    lastSyncUtc = lastSyncUtc,
-                                    ctr = counter,
-                                    recordId = attestationRecordId,
-                                    certificateChain = heartbeatChain,
-                                    trustProfile = options.trustProfile
-                                ),
-                                options.revocationManager
-                            )
-                            if (!hbResult.ok) {
-                                issues += VerificationIssue("HEARTBEAT_VERIFICATION_FAILED", "Device $deviceId failed SLAC heartbeat verification: ${hbResult.reason ?: "unknown"}", Criticality.CRITICAL)
-                            }
-                        } else if (!heartbeatSignature.isNullOrBlank()) {
-                            issues += VerificationIssue("HEARTBEAT_CHAIN_MISSING", "Missing SLAC heartbeat chain for device $deviceId.", Criticality.WARNING)
-                        } else if (heartbeatChain.isNotBlank() && !isAux && !isVerification) {
-                            issues += VerificationIssue("HEARTBEAT_VERIFICATION_FAILED", "Device $deviceId failed SLAC heartbeat verification: heartbeatSig missing", Criticality.CRITICAL)
+                    if (heartbeatChain.isNotBlank() && slacSerial.isNotBlank()) {
+                        val hbResult = verifySlacBinding(publicKey, slacSerial, heartbeatChain, null, options.trustProfile, options.revocationManager)
+                        if (!hbResult.ok) {
+                            issues += VerificationIssue("HEARTBEAT_VERIFICATION_FAILED", "Device $deviceId failed SLAC heartbeat verification: ${hbResult.reason ?: "unknown"}", Criticality.CRITICAL)
+                        } else if (lastSyncUtc == null || lastSyncUtc <= 0L) {
+                            issues += VerificationIssue("HEARTBEAT_VERIFICATION_FAILED", "Device $deviceId failed SLAC heartbeat verification: Missing trusted heartbeat timestamp", Criticality.CRITICAL)
+                        } else if (recordTime != null && lastSyncUtc > recordTime) {
+                            issues += VerificationIssue("LAST_SYNC_AFTER_RECORD", "Device $deviceId reports last_sync_utc $lastSyncUtc after record timestamp $recordTime.", Criticality.CRITICAL)
                         }
+                    } else if (slacSerial.isNotBlank()) {
+                        issues += VerificationIssue("HEARTBEAT_CHAIN_MISSING", "Missing SLAC heartbeat chain for device $deviceId.", Criticality.WARNING)
+                    } else if (heartbeatChain.isNotBlank() && requiresDeviceAttestation) {
+                        issues += VerificationIssue("HEARTBEAT_VERIFICATION_FAILED", "Device $deviceId failed SLAC heartbeat verification: record does not bind a SLAC serial (identity.slac_serial)", Criticality.CRITICAL)
                     }
                 }
 
                 firmwareMissingIssue(record, payload, recordType, " on device $deviceId")?.let { issues += it }
                 if (canonicalString.isNotBlank()) {
-                    val recomputedCanonical = recomputeRecordCanonicalString(record, payload, deviceId, publicKey, previousSignature)
+                    val recomputedCanonical = recomputeSignedCanonicalString(record, payload, deviceId, publicKey, previousSignature)
                     if (recomputedCanonical == null) {
                         issues += VerificationIssue("RECORD_SCHEMA_UNRECOGNIZED", "Record type $recordType on device $deviceId has an unrecognized type or scan profile; its canonical_string cannot be independently verified.", Criticality.CRITICAL)
                     } else if (recomputedCanonical != canonicalString) {
@@ -531,11 +531,13 @@ class LukuArchive private constructor(
                     issues += VerificationIssue("RECORD_CANONICAL_MISSING", "Record type $recordType on device $deviceId does not include a canonical_string.", if (isCompatAttachment) Criticality.WARNING else Criticality.CRITICAL)
                 } else if (signature.isBlank()) {
                     issues += VerificationIssue("RECORD_SIGNATURE_MISSING", "Record type $recordType on device $deviceId is missing a signature.", if (isCompatAttachment) Criticality.WARNING else Criticality.CRITICAL)
+                } else if (algUnsupported) {
+                    // Already rejected as RECORD_ALG_UNSUPPORTED: a non-ML-DSA-65 signature is never checked.
                 } else if (!verifyDetachedSignature(publicKey, canonicalString.toByteArray(StandardCharsets.UTF_8), signature)) {
                     issues += VerificationIssue("RECORD_SIGNATURE_INVALID", "Invalid signature for record type $recordType on device $deviceId.", Criticality.CRITICAL)
                 }
 
-                if (!isNonChainAdvancing && signature.isNotBlank()) lastSignatures[deviceId] = signature
+                if (!isNonChainAdvancing && signature.isNotBlank()) lastSignatures[deviceId] = MlDsa.digestLink(signature)
                 if (!isNonChainAdvancing && counter != null) lastCounters[deviceId] = counter
                 if (!isNonChainAdvancing && timestamp != null) lastTimes[deviceId] = timestamp
 
@@ -747,7 +749,7 @@ class LukuArchive private constructor(
             var previousBlockHash: String? = null
             val nativeGapThreshold = options.policy?.nativeContinuityGapSeconds
             var currentBatch = mutableListOf<JSONObject>()
-            var lastSignature: String? = null
+            var lastSignatureLink: String? = null
             var lastNativeTimestamp: Long? = null
 
             fun flushCurrentBatch() {
@@ -759,7 +761,7 @@ class LukuArchive private constructor(
                 previousBlockHash = block.blockHash
                 blocks += block
                 currentBatch = mutableListOf()
-                lastSignature = null
+                lastSignatureLink = null
                 lastNativeTimestamp = null
             }
 
@@ -773,7 +775,7 @@ class LukuArchive private constructor(
 
                 var shouldSplit = false
                 if (!isNonChainAdvancing) {
-                    if (!lastSignature.isNullOrBlank() && previousSignature.isNotBlank() && previousSignature != lastSignature) {
+                    if (!lastSignatureLink.isNullOrBlank() && previousSignature.isNotBlank() && previousSignature != lastSignatureLink) {
                         shouldSplit = true
                     }
                     if (!shouldSplit && nativeGapThreshold != null && lastNativeTimestamp != null && timestamp != null && timestamp > lastNativeTimestamp!! && (timestamp - lastNativeTimestamp!!) > nativeGapThreshold) {
@@ -788,7 +790,7 @@ class LukuArchive private constructor(
                 currentBatch += JSONObject(record.toString())
                 if (!isNonChainAdvancing) {
                     if (signature.isNotBlank()) {
-                        lastSignature = signature
+                        lastSignatureLink = MlDsa.digestLink(signature)
                     }
                     if (timestamp != null) {
                         lastNativeTimestamp = timestamp
@@ -828,8 +830,9 @@ class LukuArchive private constructor(
 
             val blocksRaw = normalizedBlocks.joinToString("\n") { it.toJson().toString() } + "\n"
             applyExportOptions(manifestExtra, options)
-            manifestExtra.putIfAbsent("exporter_public_key", signer.publicKeyBase64)
-            manifestExtra.putIfAbsent("exporter_alg", "ED25519")
+            // manifest.sig is produced by this exporter key, so the manifest publishes exactly that key.
+            manifestExtra["exporter_public_key"] = requireExporterKey(signer)
+            manifestExtra["exporter_alg"] = MlDsa.ALG
 
             val manifest = LukuManifest(
                 type = "LukuArchive",
@@ -886,8 +889,6 @@ class LukuArchive private constructor(
                 heartbeatDer = commonValue("identity", "heartbeat_der") ?: commonCerts?.get("heartbeat_der"),
                 heartbeatIntermediateDer = commonValue("identity", "heartbeat_intermediate_der") ?: commonCerts?.get("heartbeat_intermediate_der"),
                 heartbeatRootFingerprint = commonValue("identity", "heartbeat_root_fingerprint") ?: commonCerts?.get("heartbeat_root_fingerprint"),
-                attestationDacSignature = commonValue("identity", "dac_signature") ?: commonCerts?.get("dac_signature"),
-                heartbeatSignature = commonValue("identity", "heartbeat_signature") ?: commonCerts?.get("heartbeat_signature"),
                 batch = normalizedBatch
             )
             val recomputed = recomputeBlockFields(block)
@@ -1012,7 +1013,7 @@ class LukuArchive private constructor(
                 val signerId = collector.optString("device_id")
                 val signature = collector.optString("signature")
                 val algorithm = collector.optString("alg")
-                val valid = signature == record.optString("signature") && algorithm == record.optString("alg") && algorithm == "ED25519" && signerId == blockDeviceId &&
+                val valid = signature == record.optString("signature") && algorithm == record.optString("alg") && algorithm == MlDsa.ALG && signerId == blockDeviceId &&
                     verifyDetachedSignature(blockPublicKey, verificationPayload(record, signerId).toByteArray(StandardCharsets.UTF_8), signature)
                 collectorVerified = valid
                 if (!valid) issues += VerificationIssue("RECORD_VERIFICATION_COLLECTOR_ATTESTATION_INVALID", "verification record $id collector signature could not be authenticated.", Criticality.CRITICAL)
@@ -1308,35 +1309,78 @@ class LukuArchive private constructor(
             }
         }
 
-        private fun signDetached(privateKey: PrivateKey, payload: ByteArray): String {
-            val signature = Signature.getInstance("Ed25519")
-            signature.initSign(privateKey)
-            signature.update(payload)
-            return Base64.getEncoder().encodeToString(signature.sign())
+        private val DEVICE_SIGNED_TYPES = setOf("scan", "environment", "biometric", "attachment", "location", "custody")
+
+        /**
+         * dotluku "Identity Binding Suffix": `:{dac_serial}:{slac_serial}:{last_sync_utc}` from the
+         * record's own `identity` object; an absent value is an empty component.
+         */
+        fun identityBindingSuffix(identity: JSONObject?): String {
+            fun component(key: String): String {
+                if (identity == null || !identity.has(key) || identity.isNull(key)) return ""
+                return when (val value = identity.get(key)) {
+                    is Number -> value.toLong().toString()
+                    else -> value.toString()
+                }
+            }
+            // last_sync_utc 0 means "never synced" (protobuf default) and is an empty component.
+            val lastSync = component("last_sync_utc").let { if (it == "0") "" else it }
+            return ":" + component("dac_serial") + ":" + component("slac_serial") + ":" + lastSync
         }
 
-        fun verifyDetachedSignature(publicKeyBase64: String, payload: ByteArray, signatureBase64: String): Boolean {
-            val publicKey = rawEd25519PublicKey(publicKeyBase64) ?: return false
-            val signatureBytes = runCatching { Base64.getDecoder().decode(signatureBase64) }.getOrNull() ?: return false
-            return runCatching {
-                val verifier = Signature.getInstance("Ed25519")
-                verifier.initVerify(publicKey)
-                verifier.update(payload)
-                verifier.verify(signatureBytes)
-            }.getOrDefault(false)
+        /**
+         * The full canonical string a device signs: the structural canonical string
+         * ([recomputeRecordCanonicalString]) followed, for every device-signed record type, by the
+         * Identity Binding Suffix. Returns null for an unrecognized type or scan profile.
+         */
+        fun recomputeSignedCanonicalString(
+            record: JSONObject,
+            payload: JSONObject?,
+            deviceId: String,
+            publicKey: String,
+            previousSignature: String
+        ): String? {
+            val structural = recomputeRecordCanonicalString(record, payload, deviceId, publicKey, previousSignature) ?: return null
+            val recordType = record.optString("type", "unknown")
+            return if (recordType in DEVICE_SIGNED_TYPES) structural + identityBindingSuffix(record.optJSONObject("identity")) else structural
         }
 
-        private fun rawEd25519PublicKey(publicKeyBase64: String): PublicKey? {
-            val raw = runCatching { Base64.getDecoder().decode(publicKeyBase64) }.getOrNull() ?: return null
-            if (raw.size < 32) return null
-            val prefix = byteArrayOf(
-                0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00
-            )
-            val spki = prefix + raw.copyOfRange(0, 32)
-            return runCatching {
-                KeyFactory.getInstance("Ed25519").generatePublic(X509EncodedKeySpec(spki))
-            }.getOrNull()
+        /**
+         * RECORD_ALG_UNSUPPORTED when a device-signed record's `alg` is missing or not ML-DSA-65 (an
+         * `identity.alg`, when present, must also be ML-DSA-65) or its public key is not a raw
+         * 1952-byte key.
+         */
+        internal fun recordAlgorithmIssue(record: JSONObject, identity: JSONObject?, publicKey: String, recordType: String, location: String): VerificationIssue? {
+            val recordAlg = record.optString("alg")
+            val identityAlg = identity?.optString("alg").orEmpty()
+            val reason = when {
+                recordAlg.isEmpty() -> "does not declare alg"
+                recordAlg != MlDsa.ALG -> "declares alg $recordAlg"
+                identityAlg.isNotEmpty() && identityAlg != MlDsa.ALG -> "declares identity alg $identityAlg"
+                MlDsa.decodePublicKey(publicKey) == null -> "has a public key that is not a raw 1952-byte ML-DSA-65 key"
+                else -> return null
+            }
+            return VerificationIssue("RECORD_ALG_UNSUPPORTED", "Record type $recordType$location $reason; only ML-DSA-65 is accepted.", Criticality.CRITICAL)
         }
+
+        /** RECORD_ALG_UNSUPPORTED when a record still carries the removed detached DAC/heartbeat signatures. */
+        internal fun legacyDetachedSignatureIssue(identity: JSONObject?, recordType: String, location: String): VerificationIssue? {
+            val present = listOf("dac_signature", "heartbeat_signature").filter { identity?.optString(it).orEmpty().isNotEmpty() }
+            if (present.isEmpty()) return null
+            return VerificationIssue("RECORD_ALG_UNSUPPORTED", "Record type $recordType$location carries the removed detached ${present.joinToString(", ")} field(s); the record signature binds the DAC and heartbeat identity instead.", Criticality.CRITICAL)
+        }
+
+        internal fun requireExporterKey(signer: LukuSigner): String {
+            require(MlDsa.decodePublicKey(signer.publicKeyBase64) != null) { "exporter public key must be the standard base64 of a raw 1952-byte ML-DSA-65 key" }
+            return signer.publicKeyBase64
+        }
+
+        private fun signDetached(privateKey: PrivateKey, payload: ByteArray): String =
+            MlDsa.encodeBase64(MlDsa.sign(privateKey, payload))
+
+        /** ML-DSA-65 (pure, empty context) over [payload]; any other key or signature fails. */
+        fun verifyDetachedSignature(publicKeyBase64: String, payload: ByteArray, signatureBase64: String): Boolean =
+            MlDsa.verifyBase64(publicKeyBase64, payload, signatureBase64)
 
         private fun sha256Hex(input: ByteArray): String {
             val digest = java.security.MessageDigest.getInstance("SHA-256").digest(input)

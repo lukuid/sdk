@@ -41,7 +41,7 @@ object Capture {
     }
 
     /**
-     * Checks a `capture` reply: the record's Ed25519 signature over its canonical string must
+     * Checks a `capture` reply: the record's ML-DSA-65 signature over its canonical string must
      * verify with the device key, and with a token the signed canonical string and the payload
      * must both carry it as the nonce. Field-by-field canonical recomputation and certificate
      * chains are checked when the record is exported or verified as evidence.

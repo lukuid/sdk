@@ -2,7 +2,6 @@
 // `capture`: the device makes one signed record now, stores it, and returns it. A challenge
 // token becomes the record's signed nonce, which proves the record was made after the token
 // was issued.
-import CryptoKit
 import Foundation
 
 /// The stored record returned by `capture`.
@@ -47,7 +46,7 @@ public enum Capture {
             .replacingOccurrences(of: "/", with: "_")
     }
 
-    /// Checks a `capture` reply: the record's Ed25519 signature over its canonical string must
+    /// Checks a `capture` reply: the record's ML-DSA-65 signature over its canonical string must
     /// verify with the device key, and with a token the signed canonical string and the payload
     /// must both carry it as the nonce. Field-by-field canonical recomputation and certificate
     /// chains are checked when the record is exported or verified as evidence.
@@ -63,9 +62,8 @@ public enum Capture {
         let canonical = record["canonical_string"] as? String ?? ""
         let signature: Data? = (record["signature"] as? Data) ?? (record["signature"] as? String).flatMap { Data(base64Encoded: $0) }
         guard !canonical.isEmpty, let signature,
-              let keyData = Data(base64Encoded: publicKey), keyData.count == 32,
-              let key = try? Curve25519.Signing.PublicKey(rawRepresentation: keyData),
-              key.isValidSignature(signature, for: Data(canonical.utf8)) else {
+              let keyData = LukuMLDSA.decodePublicKey(publicKey),
+              LukuMLDSA.verify(publicKey: keyData, message: Data(canonical.utf8), signature: signature) else {
             throw CaptureError(code: "RECORD_SIGNATURE_INVALID", message: "The captured record signature does not verify with the device key")
         }
         let nonce = ((record["payload"] as? [String: Any])?["nonce"] as? String) ?? ""

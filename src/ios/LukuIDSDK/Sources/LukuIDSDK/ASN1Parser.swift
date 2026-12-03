@@ -125,6 +125,70 @@ class ASN1Parser {
         return pubKeyBitString.data.dropFirst()
     }
 
+    /// The algorithm-bearing fields of a certificate, as exact DER, for the ML-DSA-65 profile check.
+    struct CertificateAlgorithms {
+        /// Certificate.signatureAlgorithm (full DER element).
+        let signatureAlgorithm: Data
+        /// TBSCertificate.signature (full DER element).
+        let tbsSignatureAlgorithm: Data
+        /// SubjectPublicKeyInfo.algorithm (full DER element).
+        let publicKeyAlgorithm: Data
+        /// SubjectPublicKeyInfo.subjectPublicKey BIT STRING content without the unused-bits octet.
+        let publicKey: Data
+        let publicKeyUnusedBits: UInt8
+        /// serialNumber INTEGER content octets (including any leading 00).
+        let serialNumber: Data
+    }
+
+    private static func elementBytes(_ data: Data, _ offset: Int, _ element: ASN1Element) -> Data {
+        Data(data.subdata(in: offset..<(offset + element.totalLength)))
+    }
+
+    static func extractCertificateAlgorithms(_ certData: Data) throws -> CertificateAlgorithms {
+        let source = Data(certData)
+        let root = try parseElement(source, at: 0)
+        guard root.tag == 0x30 else { throw ASN1Error.unexpectedTag }
+        let rootData = Data(root.data)
+        let tbs = try parseElement(rootData, at: 0)
+        guard tbs.tag == 0x30 else { throw ASN1Error.unexpectedTag }
+        let outerAlgOffset = tbs.totalLength
+        let outerAlg = try parseElement(rootData, at: outerAlgOffset)
+        guard outerAlg.tag == 0x30 else { throw ASN1Error.unexpectedTag }
+
+        let tbsData = Data(tbs.data)
+        var offset = 0
+        let version = try parseElement(tbsData, at: offset)
+        if version.tag == 0xA0 { offset += version.totalLength }
+        let serial = try parseElement(tbsData, at: offset)
+        guard serial.tag == 0x02 else { throw ASN1Error.unexpectedTag }
+        offset += serial.totalLength
+        let tbsAlg = try parseElement(tbsData, at: offset)
+        let tbsAlgBytes = elementBytes(tbsData, offset, tbsAlg)
+        offset += tbsAlg.totalLength
+        let issuer = try parseElement(tbsData, at: offset)
+        offset += issuer.totalLength
+        let validity = try parseElement(tbsData, at: offset)
+        offset += validity.totalLength
+        let subject = try parseElement(tbsData, at: offset)
+        offset += subject.totalLength
+        let spki = try parseElement(tbsData, at: offset)
+        guard spki.tag == 0x30 else { throw ASN1Error.unexpectedTag }
+        let spkiData = Data(spki.data)
+        let keyAlg = try parseElement(spkiData, at: 0)
+        let keyAlgBytes = elementBytes(spkiData, 0, keyAlg)
+        let bitString = try parseElement(spkiData, at: keyAlg.totalLength)
+        guard bitString.tag == 0x03, bitString.length >= 1 else { throw ASN1Error.unexpectedTag }
+        let bits = Data(bitString.data)
+        return CertificateAlgorithms(
+            signatureAlgorithm: elementBytes(rootData, outerAlgOffset, outerAlg),
+            tbsSignatureAlgorithm: tbsAlgBytes,
+            publicKeyAlgorithm: keyAlgBytes,
+            publicKey: Data(bits.subdata(in: 1..<bits.count)),
+            publicKeyUnusedBits: bits[0],
+            serialNumber: Data(serial.data)
+        )
+    }
+
     static func extractSubjectValues(_ certData: Data) throws -> [String] {
         let tbs = try extractTBSCertificate(certData)
         let subject = try extractSubjectElement(tbs.data)

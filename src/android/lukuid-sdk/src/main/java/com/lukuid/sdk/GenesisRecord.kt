@@ -1,44 +1,31 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.lukuid.sdk
 
-import java.security.MessageDigest
-import java.util.Base64
+import com.lukuid.sdk.internal.MlDsa
 
 /**
- * Genesis record (dotluku spec "Genesis Anchoring"): a native record whose
- * previous_signature is the canonical base64 of exactly 32 bytes carries
- * SHA-256 of the device's raw Ed25519 public key instead of a 64-byte
- * predecessor signature. That value must match the record's public key, and
- * genesis_hash when present. The key survives DAC reissue.
+ * Genesis record (dotluku spec "Genesis Anchoring"): a native record is the Genesis Record iff
+ * its previous_signature equals the base64 SHA-256 of the device's raw 1952-byte ML-DSA-65
+ * public key. Every link is the base64 of 32 bytes, so genesis is identified by this equality,
+ * never by length. genesis_hash, when present on the Genesis Record, must equal that value. The
+ * key survives DAC reissue. The first native record for a device in an archive must carry a
+ * valid ML-DSA-65 public key; any other previous_signature on it is a floating anchor.
  */
 internal fun genesisRecordIssue(
     previousSignature: String,
     genesisHash: String,
     publicKeyBase64: String?,
-    deviceId: String
+    deviceId: String,
+    firstForDevice: Boolean = true
 ): VerificationIssue? {
-    val previous = try {
-        Base64.getDecoder().decode(previousSignature)
-    } catch (e: IllegalArgumentException) {
-        return null
-    }
-    if (previous.size != 32 || Base64.getEncoder().encodeToString(previous) != previousSignature) {
-        return null
-    }
-    val publicKey = publicKeyBase64
-        ?.let { value -> try { Base64.getDecoder().decode(value) } catch (e: IllegalArgumentException) { null } }
-        ?.takeIf { it.size == 32 }
-        ?: return VerificationIssue(
+    val anchor = MlDsa.genesisLink(publicKeyBase64)
+        ?: return if (firstForDevice) VerificationIssue(
             "GENESIS_HASH_MISMATCH",
             "Genesis record for device $deviceId cannot be anchored: device public key missing or invalid.",
             Criticality.CRITICAL
-        )
-    if (!MessageDigest.getInstance("SHA-256").digest(publicKey).contentEquals(previous)) {
-        return VerificationIssue(
-            "GENESIS_HASH_MISMATCH",
-            "Genesis record for device $deviceId has previous_signature that does not match the SHA-256 of its public key.",
-            Criticality.CRITICAL
-        )
+        ) else null
+    if (previousSignature != anchor) {
+        return null
     }
     if (genesisHash.isNotEmpty() && genesisHash != previousSignature) {
         return VerificationIssue(

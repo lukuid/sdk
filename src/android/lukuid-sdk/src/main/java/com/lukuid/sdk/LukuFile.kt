@@ -1,13 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.lukuid.sdk
 
-import com.lukuid.sdk.internal.DeviceAttestationInput
-import com.lukuid.sdk.internal.HeartbeatAttestationInput
 import com.lukuid.sdk.internal.JsonUtils
-import com.lukuid.sdk.internal.publicKeyMatchesEd25519CertificateLeaf
-import com.lukuid.sdk.internal.validateCertificateChain
-import com.lukuid.sdk.internal.verifyDeviceAttestation
-import com.lukuid.sdk.internal.verifyHeartbeatAttestation
+import com.lukuid.sdk.internal.verifyDacBinding
+import com.lukuid.sdk.internal.verifySlacBinding
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
@@ -157,13 +153,6 @@ object LukuFile {
         }
         val isAuxRecord = recordType == "attachment" || recordType == "location" || recordType == "custody"
         val payload = envelope.optJSONObject("payload") ?: JSONObject()
-        val recordCtr = payload.optLong("ctr").takeIf { payload.has("ctr") }
-            ?: envelope.optLong("ctr").takeIf { envelope.has("ctr") }
-        val attestationRecordId = envelope.optString("id").ifBlank { null }
-            ?: envelope.optString("event_id").ifBlank { null }
-            ?: envelope.optString("scan_id").ifBlank { null }
-            ?: envelope.optString("attachment_id").ifBlank { null }
-            ?: envelope.optString("record_id").ifBlank { null }
         
         val device = envelope.optJSONObject("device")
         val deviceId = envelope.optString("device_id").takeIf { it.isNotEmpty() } ?: device?.optString("device_id") ?: ""
@@ -194,9 +183,17 @@ object LukuFile {
             genesisRecordIssue(previousSignature, genesisHash, publicKey, deviceId)?.let { issues.add(it) }
         }
 
+        val identity = envelope.optJSONObject("identity")
+        // dotluku "Signature Algorithm Profile": ML-DSA-65 only; the detached DAC/heartbeat
+        // signatures were removed (the record signature binds the identity serials instead).
+        val algUnsupported = LukuArchive.recordAlgorithmIssue(envelope, identity, publicKey, recordType, "")?.also { issues.add(it) } != null
+        val legacyEnvelopeFields = listOf("attestation_dac_signature", "heartbeat_signature").filter { envelope.optString(it).isNotEmpty() }
+        if (legacyEnvelopeFields.isNotEmpty()) {
+            issues.add(VerificationIssue("RECORD_ALG_UNSUPPORTED", "Envelope carries the removed detached ${legacyEnvelopeFields.joinToString(", ")} field(s).", Criticality.CRITICAL))
+        }
+        LukuArchive.legacyDetachedSignatureIssue(identity, recordType, "")?.let { issues.add(it) }
+
         if (!options.allowUntrustedRoots) {
-            val identity = envelope.optJSONObject("identity")
-            
             val dacDer = envelope.optString("attestation_dac_der").takeIf { it.isNotEmpty() }
                 ?: identity?.optString("dac_der")?.takeIf { it.isNotEmpty() }
                 ?: identity?.optString("attestation_dac_der")?.takeIf { it.isNotEmpty() }
@@ -210,47 +207,35 @@ object LukuFile {
                 manDer?.let { pemFromDerBase64(it) },
                 intDer?.let { pemFromDerBase64(it) }
             ).joinToString("")
-            
-            val attestationSignature = envelope.optString("attestation_dac_signature").takeIf { it.isNotEmpty() }
-                ?: identity?.optString("dac_signature")?.takeIf { it.isNotEmpty() }
+
+            // Identity Binding Suffix: DAC chain valid, DAC leaf key == public_key, DAC serial == identity.dac_serial.
+            val dacSerial = identity?.optString("dac_serial")?.takeIf { it.isNotEmpty() }
 
             if (attestationChain.isEmpty()) {
                 issues.add(VerificationIssue("ATTESTATION_CHAIN_MISSING", "Missing DAC attestation chain for device $deviceId.", Criticality.WARNING))
-                if (attestationSignature.isNullOrEmpty()) {
-                    issues.add(VerificationIssue("ATTESTATION_FAILED", "Device $deviceId failed DAC attestation: attestationSig missing", Criticality.CRITICAL))
+                if (dacSerial == null) {
+                    issues.add(VerificationIssue("ATTESTATION_FAILED", "Device $deviceId failed DAC attestation: record does not bind a DAC serial (identity.dac_serial)", Criticality.CRITICAL))
                 }
-            } else if (attestationSignature.isNullOrEmpty()) {
-                issues.add(VerificationIssue("ATTESTATION_FAILED", "Device $deviceId failed DAC attestation: attestationSig missing", Criticality.CRITICAL))
             } else {
-                val result = verifyDeviceAttestation(
-                    DeviceAttestationInput(
-                        id = deviceId,
-                        key = publicKey,
-                        attestationSig = attestationSignature,
-                        ctr = recordCtr,
-                        vendor = vendor,
-                        recordId = attestationRecordId,
-                        certificateChain = attestationChain,
-                        created = null,
-                        trustProfile = options.trustProfile
-                    ),
-                    options.revocationManager
-                )
+                val result = verifyDacBinding(publicKey, dacSerial, attestationChain, vendor, options.trustProfile, options.revocationManager)
                 if (!result.ok) {
                     issues.add(VerificationIssue("ATTESTATION_FAILED", "Device $deviceId failed DAC attestation: ${result.reason}", Criticality.CRITICAL))
                 }
             }
 
-            // Check Heartbeat (SLAC)
+            // Check Heartbeat (SLAC): chain valid, SLAC leaf key == public_key, SLAC serial == identity.slac_serial,
+            // plus the trusted heartbeat time rules.
             val slac = envelope.optString("heartbeat_slac_der").takeIf { it.isNotEmpty() }
                 ?: identity?.optString("hb_slac_der")?.takeIf { it.isNotEmpty() }
                 ?: identity?.optString("heartbeat_slac_der")?.takeIf { it.isNotEmpty() }
+                ?: identity?.optString("slac_der")?.takeIf { it.isNotEmpty() }
             val hbMan = envelope.optString("heartbeat_der").takeIf { it.isNotEmpty() }
                 ?: identity?.optString("hb_der")?.takeIf { it.isNotEmpty() }
                 ?: identity?.optString("heartbeat_der")?.takeIf { it.isNotEmpty() }
             val hbInt = envelope.optString("heartbeat_intermediate_der").takeIf { it.isNotEmpty() }
                 ?: identity?.optString("hb_intermediate_der")?.takeIf { it.isNotEmpty() }
                 ?: identity?.optString("heartbeat_intermediate_der")?.takeIf { it.isNotEmpty() }
+            val slacSerial = identity?.optString("slac_serial")?.takeIf { it.isNotEmpty() }
 
             if (!slac.isNullOrEmpty()) {
                 val slacChain = listOfNotNull(
@@ -259,56 +244,34 @@ object LukuFile {
                     hbInt?.let { pemFromDerBase64(it) }
                 ).joinToString("")
 
-                if (slacChain.isNotEmpty()) {
-                    val chainResult = validateCertificateChain(
-                        slacChain,
-                        if (options.skipCertificateTemporalChecks) null else timestamp,
-                        options.trustProfile,
-                        options.revocationManager
-                    )
-                    val slacSignature = envelope.optString("heartbeat_signature").takeIf { it.isNotEmpty() }
-                        ?: identity?.optString("heartbeat_signature")?.takeIf { it.isNotEmpty() }
-                    if (!chainResult.ok) {
-                        issues.add(VerificationIssue("ATTESTATION_FAILED", "Device $deviceId failed SLAC (heartbeat) attestation: ${chainResult.reason}", Criticality.CRITICAL))
-                    } else if (publicKey.isNotEmpty() && chainResult.certificates.isNotEmpty() && !publicKeyMatchesEd25519CertificateLeaf(chainResult.certificates[0], publicKey)) {
-                        issues.add(VerificationIssue("ATTESTATION_FAILED", "Device $deviceId failed SLAC (heartbeat) attestation: SLAC leaf public key does not match envelope public_key", Criticality.CRITICAL))
-                    } else if (!slacSignature.isNullOrEmpty()) {
-                        val lastSyncUtc = when {
-                            identity?.has("last_sync_utc") == true -> identity.optLong("last_sync_utc")
-                            envelope.has("last_sync_utc") -> envelope.optLong("last_sync_utc")
-                            else -> null
-                        }
-                        if (lastSyncUtc == null || lastSyncUtc <= 0L) {
-                            issues.add(VerificationIssue("ATTESTATION_FAILED", "Device $deviceId failed SLAC (heartbeat) attestation: Missing trusted heartbeat timestamp", Criticality.CRITICAL))
-                        } else if (timestamp != null && lastSyncUtc > timestamp) {
-                            issues.add(VerificationIssue("LAST_SYNC_AFTER_RECORD", "Device $deviceId reports last_sync_utc $lastSyncUtc after record timestamp $timestamp.", Criticality.CRITICAL))
-                        } else {
-                            val slacResult = verifyHeartbeatAttestation(
-                                HeartbeatAttestationInput(
-                                    id = deviceId,
-                                    heartbeatSig = slacSignature,
-                                    lastSyncUtc = lastSyncUtc,
-                                    ctr = recordCtr,
-                                    recordId = attestationRecordId,
-                                    certificateChain = slacChain,
-                                    trustProfile = options.trustProfile
-                                ),
-                                options.revocationManager
-                            )
-                            if (!slacResult.ok) {
-                                issues.add(VerificationIssue("ATTESTATION_FAILED", "Device $deviceId failed SLAC (heartbeat) attestation: ${slacResult.reason}", Criticality.CRITICAL))
-                            }
-                        }
-                    } else {
-                        issues.add(VerificationIssue("ATTESTATION_FAILED", "Device $deviceId failed SLAC (heartbeat) attestation: heartbeatSig missing", Criticality.CRITICAL))
-                    }
+                val slacResult = verifySlacBinding(
+                    publicKey,
+                    slacSerial,
+                    slacChain,
+                    if (options.skipCertificateTemporalChecks) null else timestamp,
+                    options.trustProfile,
+                    options.revocationManager
+                )
+                val lastSyncUtc = when {
+                    identity?.has("last_sync_utc") == true && !identity.isNull("last_sync_utc") -> identity.optLong("last_sync_utc")
+                    envelope.has("last_sync_utc") && !envelope.isNull("last_sync_utc") -> envelope.optLong("last_sync_utc")
+                    else -> null
                 }
+                if (!slacResult.ok) {
+                    issues.add(VerificationIssue("HEARTBEAT_VERIFICATION_FAILED", "Device $deviceId failed SLAC (heartbeat) verification: ${slacResult.reason}", Criticality.CRITICAL))
+                } else if (lastSyncUtc == null || lastSyncUtc <= 0L) {
+                    issues.add(VerificationIssue("HEARTBEAT_VERIFICATION_FAILED", "Device $deviceId failed SLAC (heartbeat) verification: Missing trusted heartbeat timestamp", Criticality.CRITICAL))
+                } else if (timestamp != null && lastSyncUtc > timestamp) {
+                    issues.add(VerificationIssue("LAST_SYNC_AFTER_RECORD", "Device $deviceId reports last_sync_utc $lastSyncUtc after record timestamp $timestamp.", Criticality.CRITICAL))
+                }
+            } else if (slacSerial != null) {
+                issues.add(VerificationIssue("HEARTBEAT_CHAIN_MISSING", "Missing SLAC heartbeat chain for device $deviceId.", Criticality.WARNING))
             }
         }
 
         LukuArchive.firmwareMissingIssue(envelope, payload, recordType, "")?.let { issues.add(it) }
         if (canonicalStringValue.isNotEmpty()) {
-            val recomputedCanonical = LukuArchive.recomputeRecordCanonicalString(envelope, payload, deviceId, publicKey, previousSignature)
+            val recomputedCanonical = LukuArchive.recomputeSignedCanonicalString(envelope, payload, deviceId, publicKey, previousSignature)
             if (recomputedCanonical == null) {
                 issues.add(VerificationIssue("RECORD_SCHEMA_UNRECOGNIZED", "Record type $recordType has an unrecognized type or scan profile; its canonical_string cannot be independently verified.", Criticality.CRITICAL))
             } else if (recomputedCanonical != canonicalStringValue) {
@@ -320,7 +283,7 @@ object LukuFile {
             issues.add(VerificationIssue("RECORD_CANONICAL_MISSING", "Record type $recordType does not include a canonical_string.", Criticality.CRITICAL))
         } else if (signature.isEmpty()) {
             issues.add(VerificationIssue("RECORD_SIGNATURE_MISSING", "Record type $recordType is missing a signature.", Criticality.CRITICAL))
-        } else if (publicKey.isNotEmpty()) {
+        } else if (publicKey.isNotEmpty() && !algUnsupported) {
             val isSigValid = LukuArchive.verifyDetachedSignature(publicKey, canonicalStringValue.toByteArray(java.nio.charset.StandardCharsets.UTF_8), signature)
             if (!isSigValid) {
                 issues.add(VerificationIssue("RECORD_SIGNATURE_INVALID", "Invalid signature for record type $recordType.", Criticality.CRITICAL))
