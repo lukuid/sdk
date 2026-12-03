@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // Device.capture: the reply is the stored record, checked before it reaches the app
-// (canonical string, Ed25519 signature, challenge nonce), with keepalive frames while
+// (canonical string, ML-DSA-65 signature, challenge nonce), with keepalive frames while
 // the reader waits, BUSY when another capture runs, and replies routed by request_id.
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { webcrypto } from 'node:crypto';
+import { ml_dsa65 } from '@noble/post-quantum/ml-dsa.js';
 import {
   createDevice,
   createChallengeToken,
@@ -56,15 +57,15 @@ interface Signer {
 }
 
 async function signer(): Promise<Signer> {
-  const pair = (await crypto.subtle.generateKey({ name: 'Ed25519' }, true, ['sign', 'verify'])) as CryptoKeyPair;
-  const raw = new Uint8Array(await crypto.subtle.exportKey('raw', pair.publicKey));
+  const pair = ml_dsa65.keygen();
   return {
-    publicKey: b64(raw),
-    sign: async (text) => new Uint8Array(await crypto.subtle.sign('Ed25519', pair.privateKey, new TextEncoder().encode(text)))
+    publicKey: b64(pair.publicKey),
+    sign: async (text) => ml_dsa65.sign(new TextEncoder().encode(text), pair.secretKey)
   };
 }
 
-const PREVIOUS = new Uint8Array(64).fill(3);
+// A Signature Digest Link (SHA-256 of the previous record's signature) is 32 bytes.
+const PREVIOUS = new Uint8Array(32).fill(3);
 
 // A signed animal scan as the reader stores it; `mutate` changes the payload after signing.
 async function scanRecord(key: Signer, nonce: string, mutate?: (payload: Record<string, unknown>) => void): Promise<Record<string, unknown>> {
@@ -202,6 +203,18 @@ describe('capture', () => {
     }));
     const result = await device.capture({ token: TOKEN });
     assert.equal(result.nonce, TOKEN);
+  });
+
+  it('rejects a legacy Ed25519 record with RECORD_ALG_UNSUPPORTED', async () => {
+    const pair = (await crypto.subtle.generateKey({ name: 'Ed25519' }, true, ['sign', 'verify'])) as CryptoKeyPair;
+    const legacyKey = b64(new Uint8Array(await crypto.subtle.exportKey('raw', pair.publicKey)));
+    const record: JsonObject = { id: 'legacy', previous_signature: b64(new Uint8Array(64).fill(3)), payload: { ctr: 1, timestamp_utc: 1, profile: 'animal' } };
+    const canonical = recomputeRecordCanonicalString(record, 'scan', DEVICE_ID, legacyKey) as string;
+    const signature = b64(new Uint8Array(await crypto.subtle.sign('Ed25519', pair.privateKey, new TextEncoder().encode(canonical))));
+    await assert.rejects(
+      verifyCaptureReply({ full_record_response: { scan_full: { ...record, canonical_string: canonical, signature } } }, { id: DEVICE_ID, key: legacyKey }),
+      (e: unknown) => e instanceof CaptureError && e.code === 'RECORD_ALG_UNSUPPORTED'
+    );
   });
 
   it('verifies an environment record with a nonce', async () => {

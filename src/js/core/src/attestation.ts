@@ -1,24 +1,49 @@
-import { ml_dsa65 } from '@noble/post-quantum/ml-dsa.js';
 // SPDX-License-Identifier: Apache-2.0
-import forge from 'node-forge';
+// LukuID certificate-chain and attestation verification. Every LukuID chain step (root ->
+// intermediate -> functional authority -> DAC/SLAC) is ML-DSA-65 only (dotluku "Signature
+// Algorithm Profile (ML-DSA-65)"): any other key or signature algorithm is rejected.
+// Third-party `external_identity` roots keep their issuers' algorithms (out of scope).
+import type { RevocationManager } from './revocation.js';
+import {
+  ML_DSA_65,
+  ML_DSA_65_OID,
+  bytesEqual,
+  decodeBase64Strict,
+  decodeMlDsa65PublicKey,
+  decodeMlDsa65Signature,
+  mlDsa65PublicKeyFromSpki,
+  verifyMlDsa65Raw
+} from './mldsa.js';
 
 export interface DeviceAttestationInputs {
   id: string;
+  /** Standard base64 of the raw 1952-byte ML-DSA-65 device public key. */
   key: string;
-  attestationSig: string;
-  ctr?: number;
-  vendor?: string;
-  recordId?: string;
+  /** PEM chain DAC -> manufacturer authority -> intermediate (root optional). */
   certificateChain?: string;
-  created?: number; // Unix timestamp
+  /**
+   * The record's bound `identity.dac_serial` (lowercase hex of the DER serialNumber content
+   * octets). When given, the DAC leaf serial must equal it.
+   */
+  dacSerial?: string;
+  /**
+   * Device-info self-signature: ML-DSA-65 by the device key over UTF-8 `"{id}:{key}"`.
+   * When given, it must verify.
+   */
+  attestationSig?: string;
+  /** When given, must be `ML-DSA-65`. */
   attestationAlg?: string;
-  attestationPayloadVersion?: number;
+  vendor?: string;
   trustProfile?: string;
+  /** TEST ONLY: see {@link CertificateChainValidationInputs.testOnlyTrustedRootsPem}. */
+  testOnlyTrustedRootsPem?: string[];
 }
 
 export interface DeviceAttestationResult {
   ok: boolean;
   reason?: string;
+  /** Set when a certificate in the chain is not ML-DSA-65 (RECORD_ALG_UNSUPPORTED). */
+  algUnsupported?: boolean;
 }
 
 export interface CertificateChainValidationInputs {
@@ -26,6 +51,12 @@ export interface CertificateChainValidationInputs {
   created?: number;
   trustProfile?: string;
   validityAnchor?: 'created' | 'dac_not_before_plus_grace';
+  /**
+   * TEST ONLY. Additional self-signed ML-DSA-65 root certificates (PEM) accepted as chain
+   * anchors next to the pinned LukuID root, so tests can build throwaway PKIs. Empty by
+   * default; production callers must never set it.
+   */
+  testOnlyTrustedRootsPem?: string[];
 }
 
 export interface CertificateChainValidationResult {
@@ -33,6 +64,12 @@ export interface CertificateChainValidationResult {
   reason?: string;
   certSpkis?: Uint8Array[];
   leafVendor?: string;
+  /** Raw 1952-byte ML-DSA-65 public key of the leaf certificate. */
+  leafPublicKey?: Uint8Array;
+  /** Lowercase hex of the leaf DER serialNumber INTEGER content octets. */
+  leafSerial?: string;
+  /** Set when a certificate in the chain is not ML-DSA-65 (RECORD_ALG_UNSUPPORTED). */
+  algUnsupported?: boolean;
 }
 
 export interface ExternalIdentityInputs {
@@ -42,6 +79,8 @@ export interface ExternalIdentityInputs {
   signature: string;
   expectedPayload: string;
   trustedFingerprints: string[];
+  /** TEST ONLY: additional roots treated like the pinned LukuID root (Lukuroot exception). */
+  testOnlyTrustedRootsPem?: string[];
 }
 
 // Trusted Root Certificates (PEM)
@@ -167,15 +206,12 @@ DxQWGRk=
 -----END CERTIFICATE-----`
 ];
 
-const textEncoder = new TextEncoder();
+/** OID marking a leaf as a LukuID-issued external identity (dotluku "Lukuroot Exception"). */
+const LUKUROOT_EXTERNAL_IDENTITY_OID = '1.3.6.1.4.1.65432.1.4';
+const CERTIFICATE_POLICIES_OID = '2.5.29.32';
+const ED25519_OID = '1.3.101.112';
 
-function binaryStringToBytes(value: string): Uint8Array {
-  const bytes = new Uint8Array(value.length);
-  for (let i = 0; i < value.length; i++) {
-    bytes[i] = value.charCodeAt(i);
-  }
-  return bytes;
-}
+const textEncoder = new TextEncoder();
 
 function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
   const buffer = new ArrayBuffer(bytes.byteLength);
@@ -183,34 +219,21 @@ function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
   return buffer;
 }
 
-function decodeBase64(value: string): Uint8Array | null {
-  try {
-    const normalized = value.replace(/\s+/g, '');
-    if (typeof globalThis !== 'undefined' && 'Buffer' in globalThis) {
-      return Uint8Array.from((globalThis as any).Buffer.from(normalized, 'base64'));
-    }
-    const binString = atob(normalized);
-    const bytes = new Uint8Array(binString.length);
-    for (let i = 0; i < binString.length; i++) {
-      bytes[i] = binString.charCodeAt(i);
-    }
-    return bytes;
-  } catch {
-    return null;
-  }
+function bytesToHex(bytes: Uint8Array): string {
+  return Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('');
 }
 
-const ED25519_SPKI_PREFIX = Uint8Array.from([0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00]);
-const P256_SPKI_PREFIX = Uint8Array.from([
-  0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02,
-  0x01, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03,
-  0x42, 0x00
-]);
+interface AlgorithmIdentifier {
+  oid: string;
+  paramsAbsent: boolean;
+}
 
 interface ParsedCertificate {
   certDer: Uint8Array;
   tbsDer: Uint8Array;
-  signatureAlgorithmOid: string;
+  serialHex: string;
+  signatureAlgorithm: AlgorithmIdentifier;
+  tbsSignatureAlgorithm: AlgorithmIdentifier;
   signatureBits: Uint8Array;
   subjectOrganization?: string;
   subjectOrganizationalUnits: string[];
@@ -219,6 +242,9 @@ interface ParsedCertificate {
   validFrom: number;
   validTo: number;
   spkiDer: Uint8Array;
+  spkiAlgorithm: AlgorithmIdentifier;
+  extensionOids: string[];
+  policyOids: string[];
 }
 
 interface DerElement {
@@ -230,50 +256,43 @@ interface DerElement {
   end: number;
 }
 
-function readDerElement(bytes: Uint8Array, start: number): DerElement {
-  if (start >= bytes.length) {
+function readDerElement(bytes: Uint8Array, start: number, limit: number = bytes.length): DerElement {
+  if (start + 2 > limit) {
     throw new Error('Unexpected end of DER input');
   }
-
   const tag = bytes[start];
   const lengthOctet = bytes[start + 1];
-  if (lengthOctet === undefined) {
-    throw new Error('Invalid DER length');
-  }
-
   let length = 0;
   let lengthBytes = 1;
   if ((lengthOctet & 0x80) === 0) {
     length = lengthOctet;
   } else {
     const count = lengthOctet & 0x7f;
-    if (count === 0 || count > 4) {
+    if (count === 0 || count > 3) {
       throw new Error('Unsupported DER length encoding');
     }
     lengthBytes += count;
-    if (start + 1 + count >= bytes.length) {
+    if (start + 1 + count >= limit) {
       throw new Error('Truncated DER length');
     }
     for (let index = 0; index < count; index += 1) {
-      length = (length << 8) | bytes[start + 2 + index];
+      length = length * 256 + bytes[start + 2 + index];
     }
   }
-
   const headerLength = 1 + lengthBytes;
   const contentStart = start + headerLength;
   const contentEnd = contentStart + length;
-  if (contentEnd > bytes.length) {
+  if (contentEnd > limit) {
     throw new Error('Truncated DER element');
   }
+  return { tag, start, headerLength, contentStart, contentEnd, end: contentEnd };
+}
 
-  return {
-    tag,
-    start,
-    headerLength,
-    contentStart,
-    contentEnd,
-    end: contentEnd
-  };
+function expectTag(element: DerElement, tag: number, label: string): DerElement {
+  if (element.tag !== tag) {
+    throw new Error(`${label}: unexpected DER tag 0x${element.tag.toString(16)}`);
+  }
+  return element;
 }
 
 function decodePemCertificate(pem: string): Uint8Array {
@@ -281,7 +300,7 @@ function decodePemCertificate(pem: string): Uint8Array {
     .replace(/-----BEGIN CERTIFICATE-----/g, '')
     .replace(/-----END CERTIFICATE-----/g, '')
     .replace(/\s+/g, '');
-  const der = decodeBase64(body);
+  const der = decodeBase64Strict(body);
   if (!der) {
     throw new Error('Invalid certificate PEM');
   }
@@ -292,21 +311,18 @@ function decodeDerOid(bytes: Uint8Array): string {
   if (bytes.length === 0) {
     throw new Error('Invalid DER OID');
   }
-
   const values: number[] = [];
   const first = bytes[0];
-  values.push(Math.floor(first / 40));
-  values.push(first % 40);
-
+  values.push(first < 80 ? Math.floor(first / 40) : 2);
+  values.push(first < 80 ? first % 40 : first - 80);
   let value = 0;
   for (let index = 1; index < bytes.length; index += 1) {
-    value = (value << 7) | (bytes[index] & 0x7f);
+    value = value * 128 + (bytes[index] & 0x7f);
     if ((bytes[index] & 0x80) === 0) {
       values.push(value);
       value = 0;
     }
   }
-
   return values.join('.');
 }
 
@@ -334,23 +350,28 @@ function parseDerTime(bytes: Uint8Array, tag: number): number {
   throw new Error(`Unsupported time tag 0x${tag.toString(16)}`);
 }
 
+function parseAlgorithmIdentifier(bytes: Uint8Array, element: DerElement): AlgorithmIdentifier {
+  expectTag(element, 0x30, 'AlgorithmIdentifier');
+  const oidElement = expectTag(readDerElement(bytes, element.contentStart, element.contentEnd), 0x06, 'AlgorithmIdentifier OID');
+  return {
+    oid: decodeDerOid(bytes.slice(oidElement.contentStart, oidElement.contentEnd)),
+    paramsAbsent: oidElement.end === element.contentEnd
+  };
+}
+
 function parseSubjectAttributes(bytes: Uint8Array, nameElement: DerElement): { organization?: string; organizationalUnits: string[] } {
   let organization: string | undefined;
   const organizationalUnits: string[] = [];
   let cursor = nameElement.contentStart;
-
   while (cursor < nameElement.contentEnd) {
-    const setElement = readDerElement(bytes, cursor);
+    const setElement = readDerElement(bytes, cursor, nameElement.contentEnd);
     let setCursor = setElement.contentStart;
     while (setCursor < setElement.contentEnd) {
-      const attribute = readDerElement(bytes, setCursor);
-      let attrCursor = attribute.contentStart;
-      const oidElement = readDerElement(bytes, attrCursor);
+      const attribute = readDerElement(bytes, setCursor, setElement.contentEnd);
+      const oidElement = readDerElement(bytes, attribute.contentStart, attribute.contentEnd);
       const oid = decodeDerOid(bytes.slice(oidElement.contentStart, oidElement.contentEnd));
-      attrCursor = oidElement.end;
-      const value = readDerElement(bytes, attrCursor);
+      const value = readDerElement(bytes, oidElement.end, attribute.contentEnd);
       const valueString = decodeDerString(bytes.slice(value.contentStart, value.contentEnd));
-      
       if (oid === '2.5.4.10') {
         organization = valueString;
       } else if (oid === '2.5.4.11') {
@@ -360,68 +381,94 @@ function parseSubjectAttributes(bytes: Uint8Array, nameElement: DerElement): { o
     }
     cursor = setElement.end;
   }
-
   return { organization, organizationalUnits };
 }
 
+function parseExtensions(bytes: Uint8Array, wrapper: DerElement): { extensionOids: string[]; policyOids: string[] } {
+  const extensionOids: string[] = [];
+  const policyOids: string[] = [];
+  const sequence = expectTag(readDerElement(bytes, wrapper.contentStart, wrapper.contentEnd), 0x30, 'Extensions');
+  let cursor = sequence.contentStart;
+  while (cursor < sequence.contentEnd) {
+    const extension = expectTag(readDerElement(bytes, cursor, sequence.contentEnd), 0x30, 'Extension');
+    const oidElement = expectTag(readDerElement(bytes, extension.contentStart, extension.contentEnd), 0x06, 'Extension OID');
+    const oid = decodeDerOid(bytes.slice(oidElement.contentStart, oidElement.contentEnd));
+    extensionOids.push(oid);
+    let valueElement = readDerElement(bytes, oidElement.end, extension.contentEnd);
+    if (valueElement.tag === 0x01) {
+      valueElement = readDerElement(bytes, valueElement.end, extension.contentEnd);
+    }
+    expectTag(valueElement, 0x04, 'Extension value');
+    if (oid === CERTIFICATE_POLICIES_OID) {
+      const policies = expectTag(readDerElement(bytes, valueElement.contentStart, valueElement.contentEnd), 0x30, 'CertificatePolicies');
+      let policyCursor = policies.contentStart;
+      while (policyCursor < policies.contentEnd) {
+        const policy = expectTag(readDerElement(bytes, policyCursor, policies.contentEnd), 0x30, 'PolicyInformation');
+        const policyOid = expectTag(readDerElement(bytes, policy.contentStart, policy.contentEnd), 0x06, 'Policy OID');
+        policyOids.push(decodeDerOid(bytes.slice(policyOid.contentStart, policyOid.contentEnd)));
+        policyCursor = policy.end;
+      }
+    }
+    cursor = extension.end;
+  }
+  return { extensionOids, policyOids };
+}
+
 function parseDerCertificate(certDer: Uint8Array): ParsedCertificate {
-  const certificate = readDerElement(certDer, 0);
-  if (certificate.tag !== 0x30) {
-    throw new Error('Certificate is not a DER SEQUENCE');
+  const certificate = expectTag(readDerElement(certDer, 0), 0x30, 'Certificate');
+  if (certificate.end !== certDer.length) {
+    throw new Error('Certificate has trailing data');
+  }
+  const tbs = expectTag(readDerElement(certDer, certificate.contentStart, certificate.contentEnd), 0x30, 'TBSCertificate');
+  const signatureAlgorithmElement = readDerElement(certDer, tbs.end, certificate.contentEnd);
+  const signatureValue = expectTag(readDerElement(certDer, signatureAlgorithmElement.end, certificate.contentEnd), 0x03, 'signatureValue');
+  if (signatureValue.end !== certificate.contentEnd || signatureValue.contentEnd <= signatureValue.contentStart || certDer[signatureValue.contentStart] !== 0) {
+    throw new Error('Invalid certificate signature encoding');
   }
 
-  const tbsCertificate = readDerElement(certDer, certificate.contentStart);
-  if (tbsCertificate.tag !== 0x30) {
-    throw new Error('TBSCertificate is not a DER SEQUENCE');
-  }
-
-  const signatureAlgorithm = readDerElement(certDer, tbsCertificate.end);
-  const signatureValue = readDerElement(certDer, signatureAlgorithm.end);
-  const algOidElement = readDerElement(certDer, signatureAlgorithm.contentStart);
-  const signatureAlgorithmOid = decodeDerOid(certDer.slice(algOidElement.contentStart, algOidElement.contentEnd));
-  const signatureBits = certDer.slice(signatureValue.contentStart + 1, signatureValue.contentEnd);
-
-  let cursor = tbsCertificate.contentStart;
-  let elementIndex = 0;
-  let issuerDer = new Uint8Array(0);
-
-  if (cursor < tbsCertificate.contentStart + tbsCertificate.headerLength + 10) { // version is optional and at the start
-    const maybeVersion = readDerElement(certDer, cursor);
-    if (maybeVersion.tag === 0xa0) {
-      cursor = maybeVersion.end;
-    }
-  }
-
-  while (cursor < tbsCertificate.contentEnd) {
-    const element = readDerElement(certDer, cursor);
-    if (elementIndex === 2) {
-      issuerDer = certDer.slice(element.start, element.end);
-    }
-    if (elementIndex === 3) {
-      const notBefore = readDerElement(certDer, element.contentStart);
-      const notAfter = readDerElement(certDer, notBefore.end);
-      const subject = readDerElement(certDer, element.end);
-      const spki = readDerElement(certDer, subject.end);
-      const attrs = parseSubjectAttributes(certDer, subject);
-      return {
-        certDer,
-        tbsDer: certDer.slice(tbsCertificate.start, tbsCertificate.end),
-        signatureAlgorithmOid,
-        signatureBits,
-        subjectOrganization: attrs.organization,
-        subjectOrganizationalUnits: attrs.organizationalUnits,
-        subjectDer: certDer.slice(subject.start, subject.end),
-        issuerDer,
-        validFrom: parseDerTime(certDer.slice(notBefore.contentStart, notBefore.contentEnd), notBefore.tag),
-        validTo: parseDerTime(certDer.slice(notAfter.contentStart, notAfter.contentEnd), notAfter.tag),
-        spkiDer: certDer.slice(spki.start, spki.end)
-      };
-    }
+  let cursor = tbs.contentStart;
+  let element = readDerElement(certDer, cursor, tbs.contentEnd);
+  if (element.tag === 0xa0) {
     cursor = element.end;
-    elementIndex += 1;
+    element = readDerElement(certDer, cursor, tbs.contentEnd);
+  }
+  const serial = expectTag(element, 0x02, 'serialNumber');
+  const tbsSignatureAlgorithmElement = readDerElement(certDer, serial.end, tbs.contentEnd);
+  const issuer = expectTag(readDerElement(certDer, tbsSignatureAlgorithmElement.end, tbs.contentEnd), 0x30, 'issuer');
+  const validity = expectTag(readDerElement(certDer, issuer.end, tbs.contentEnd), 0x30, 'validity');
+  const subject = expectTag(readDerElement(certDer, validity.end, tbs.contentEnd), 0x30, 'subject');
+  const spki = expectTag(readDerElement(certDer, subject.end, tbs.contentEnd), 0x30, 'subjectPublicKeyInfo');
+  const notBefore = readDerElement(certDer, validity.contentStart, validity.contentEnd);
+  const notAfter = readDerElement(certDer, notBefore.end, validity.contentEnd);
+
+  let extensions = { extensionOids: [] as string[], policyOids: [] as string[] };
+  cursor = spki.end;
+  while (cursor < tbs.contentEnd) {
+    const optional = readDerElement(certDer, cursor, tbs.contentEnd);
+    if (optional.tag === 0xa3) {
+      extensions = parseExtensions(certDer, optional);
+    }
+    cursor = optional.end;
   }
 
-  throw new Error('Certificate metadata missing');
+  const attrs = parseSubjectAttributes(certDer, subject);
+  return {
+    certDer,
+    tbsDer: certDer.slice(tbs.start, tbs.end),
+    serialHex: bytesToHex(certDer.slice(serial.contentStart, serial.contentEnd)),
+    signatureAlgorithm: parseAlgorithmIdentifier(certDer, signatureAlgorithmElement),
+    tbsSignatureAlgorithm: parseAlgorithmIdentifier(certDer, tbsSignatureAlgorithmElement),
+    signatureBits: certDer.slice(signatureValue.contentStart + 1, signatureValue.contentEnd),
+    subjectOrganization: attrs.organization,
+    subjectOrganizationalUnits: attrs.organizationalUnits,
+    subjectDer: certDer.slice(subject.start, subject.end),
+    issuerDer: certDer.slice(issuer.start, issuer.end),
+    validFrom: parseDerTime(certDer.slice(notBefore.contentStart, notBefore.contentEnd), notBefore.tag),
+    validTo: parseDerTime(certDer.slice(notAfter.contentStart, notAfter.contentEnd), notAfter.tag),
+    spkiDer: certDer.slice(spki.start, spki.end),
+    spkiAlgorithm: parseAlgorithmIdentifier(certDer, readDerElement(certDer, spki.contentStart, spki.contentEnd)),
+    ...extensions
+  };
 }
 
 function parsePemChain(chainPem: string): ParsedCertificate[] {
@@ -429,40 +476,15 @@ function parsePemChain(chainPem: string): ParsedCertificate[] {
   return matches.map((pem) => parseDerCertificate(decodePemCertificate(pem)));
 }
 
-interface NodeLikeX509Certificate {
-  raw: Uint8Array;
-  subject: string;
-  issuer: string;
-  validFrom: string;
-  validTo: string;
-  fingerprint: string;
-  verify(publicKey: unknown): boolean;
-  publicKey: {
-    export(options: { format: 'der'; type: 'spki' }): Uint8Array | ArrayBuffer;
-  };
-}
-
-async function getNodeX509CertificateConstructor(): Promise<
-  ((new (input: string | Uint8Array) => NodeLikeX509Certificate) & { prototype: NodeLikeX509Certificate }) | null
-> {
-  const processObject = (globalThis as Record<string, unknown>).process as
-    | { versions?: { node?: string } }
-    | undefined;
-  if (!processObject?.versions?.node) {
-    return null;
+/** Raw public-key bits (the SPKI BIT STRING content after the unused-bits octet). */
+export function spkiPublicKeyBits(spkiDer: Uint8Array): Uint8Array {
+  const spki = expectTag(readDerElement(spkiDer, 0), 0x30, 'SubjectPublicKeyInfo');
+  const algorithm = expectTag(readDerElement(spkiDer, spki.contentStart, spki.contentEnd), 0x30, 'SPKI algorithm');
+  const bits = expectTag(readDerElement(spkiDer, algorithm.end, spki.contentEnd), 0x03, 'SPKI public key');
+  if (bits.end !== spki.contentEnd || bits.contentEnd <= bits.contentStart || spkiDer[bits.contentStart] !== 0) {
+    throw new Error('Invalid SPKI public key encoding');
   }
-
-  try {
-    const dynamicImport = Function('return import("node:crypto")') as () => Promise<unknown>;
-    const cryptoModule = (await dynamicImport()) as {
-      X509Certificate?: (new (input: string | Uint8Array) => NodeLikeX509Certificate) & {
-        prototype: NodeLikeX509Certificate;
-      };
-    };
-    return cryptoModule.X509Certificate ?? null;
-  } catch {
-    return null;
-  }
+  return spkiDer.slice(bits.contentStart + 1, bits.contentEnd);
 }
 
 function getSubtleCrypto(): SubtleCrypto {
@@ -473,246 +495,145 @@ function getSubtleCrypto(): SubtleCrypto {
   return subtle;
 }
 
-import { RevocationManager } from './revocation.js';
+async function sha256Hex(data: Uint8Array): Promise<string> {
+  const digest = await getSubtleCrypto().digest('SHA-256', toArrayBuffer(data));
+  return bytesToHex(new Uint8Array(digest));
+}
 
 const DAC_VALIDITY_ANCHOR_GRACE_SECONDS = 3600;
 
-export interface HeartbeatAttestationInputs {
-  id: string;
-  heartbeatSig: string;
-  lastSyncUtc: number;
-  ctr?: number;
-  recordId?: string;
-  certificateChain?: string;
-  trustProfile?: string;
+/** A certificate whose key and signature are both ML-DSA-65 with absent parameters (RFC 9881). */
+function isMlDsa65Certificate(cert: ParsedCertificate): boolean {
+  return cert.signatureAlgorithm.oid === ML_DSA_65_OID && cert.signatureAlgorithm.paramsAbsent
+    && cert.tbsSignatureAlgorithm.oid === ML_DSA_65_OID && cert.tbsSignatureAlgorithm.paramsAbsent
+    && cert.spkiAlgorithm.oid === ML_DSA_65_OID && cert.spkiAlgorithm.paramsAbsent
+    && mlDsa65PublicKeyFromSpki(cert.spkiDer) !== null;
 }
 
-export function buildRecordAttestationPayload(id: string, key: string, ctr?: number, vendor?: string, recordId?: string): string {
-  if (ctr !== undefined && vendor && recordId) {
-    return `attestation:${id}:${key}:${ctr}:${vendor}:${recordId}`;
+/** ML-DSA-65 check that `cert` was signed by the holder of `issuerSpkiDer`. */
+function certificateSignedBy(cert: ParsedCertificate, issuerSpkiDer: Uint8Array): boolean {
+  const issuerKey = mlDsa65PublicKeyFromSpki(issuerSpkiDer);
+  return Boolean(issuerKey && isMlDsa65Certificate(cert) && verifyMlDsa65Raw(issuerKey, cert.signatureBits, cert.tbsDer));
+}
+
+function trustedRoots(testOnlyTrustedRootsPem: string[] | undefined): ParsedCertificate[] {
+  const roots = TRUSTED_ROOT_CERTS_PEM.map((pem) => parseDerCertificate(decodePemCertificate(pem)));
+  for (const pem of testOnlyTrustedRootsPem ?? []) {
+    roots.push(...parsePemChain(pem));
   }
-  return `${id}:${key}`;
+  // A root anchors a chain only if it is itself a valid self-signed ML-DSA-65 certificate.
+  return roots.filter((root) => certificateSignedBy(root, root.spkiDer));
 }
 
-export function buildRecordHeartbeatPayload(id: string, lastSyncUtc: number, ctr?: number, recordId?: string): string {
-  if (ctr !== undefined && recordId) {
-    return `heartbeat:${id}:${lastSyncUtc}:${ctr}:${recordId}`;
-  }
-  return `heartbeat:${id}:${lastSyncUtc}`;
-}
-
+/**
+ * Verifies the ML-DSA-65 device-info attestation or a record's DAC binding: the DAC chain
+ * validates to a pinned root under the DAC anchor time rule, the DAC leaf key equals `key`,
+ * and the bound serial (record) and/or info self-signature (device info) match.
+ */
 export async function verifyDeviceAttestation(
   inputs: DeviceAttestationInputs,
   revocationManager?: RevocationManager
 ): Promise<DeviceAttestationResult> {
-  if (inputs.attestationSig.trim().length === 0) {
-    return { ok: false, reason: 'Missing signature' };
+  if (inputs.attestationAlg !== undefined && inputs.attestationAlg !== ML_DSA_65) {
+    return { ok: false, reason: `RECORD_ALG_UNSUPPORTED: attestation algorithm ${inputs.attestationAlg} is not ${ML_DSA_65}` };
+  }
+  const devicePublicKey = decodeMlDsa65PublicKey(inputs.key);
+  if (!devicePublicKey) {
+    return { ok: false, reason: 'RECORD_ALG_UNSUPPORTED: device public key is not a 1952-byte ML-DSA-65 key' };
+  }
+  if (inputs.dacSerial === undefined && inputs.attestationSig === undefined) {
+    return { ok: false, reason: 'Nothing is bound to the DAC (no dac_serial and no attestation signature)' };
+  }
+  if (!inputs.certificateChain) {
+    return { ok: false, reason: 'Missing DAC certificate chain' };
   }
 
-  const hasModernAttestationBinding = inputs.ctr !== undefined && Boolean(inputs.vendor) && Boolean(inputs.recordId);
-  const payloadCandidates = hasModernAttestationBinding
-    ? [buildRecordAttestationPayload(inputs.id, inputs.key, inputs.ctr, inputs.vendor, inputs.recordId)]
-    : [
-        buildRecordAttestationPayload(inputs.id, inputs.key, inputs.ctr, inputs.vendor, inputs.recordId),
-        `${inputs.id}:${inputs.key}`
-      ].filter((value, index, values) => values.indexOf(value) === index);
-  let leafSpki: Uint8Array | null = null;
-
-  if (inputs.certificateChain) {
-    const chainResult = await validateCertificateChain({
-      certificateChain: inputs.certificateChain,
-      validityAnchor: 'dac_not_before_plus_grace',
-      trustProfile: inputs.trustProfile
-    }, revocationManager);
-    if (!chainResult.ok) {
-      return { ok: false, reason: chainResult.reason ?? 'Chain processing error' };
+  const chainResult = await validateCertificateChain({
+    certificateChain: inputs.certificateChain,
+    validityAnchor: 'dac_not_before_plus_grace',
+    trustProfile: inputs.trustProfile,
+    testOnlyTrustedRootsPem: inputs.testOnlyTrustedRootsPem
+  }, revocationManager);
+  if (!chainResult.ok) {
+    return { ok: false, reason: chainResult.reason ?? 'Chain processing error', algUnsupported: chainResult.algUnsupported };
+  }
+  if (!chainResult.leafPublicKey || !bytesEqual(chainResult.leafPublicKey, devicePublicKey)) {
+    return { ok: false, reason: 'DAC leaf public key does not match the device public key' };
+  }
+  if (inputs.dacSerial !== undefined && chainResult.leafSerial !== inputs.dacSerial) {
+    return { ok: false, reason: `DAC serial ${chainResult.leafSerial ?? 'missing'} does not match bound dac_serial ${inputs.dacSerial || '(empty)'}` };
+  }
+  if (inputs.vendor) {
+    if (!chainResult.leafVendor) {
+      return { ok: false, reason: 'Certificate does not contain a vendor organization' };
     }
-    leafSpki = chainResult.certSpkis?.[0] ?? null;
-
-    if (inputs.vendor) {
-      if (!chainResult.leafVendor) {
-        return { ok: false, reason: 'Certificate does not contain a vendor organization' };
-      }
-      if (chainResult.leafVendor !== inputs.vendor) {
-        return { ok: false, reason: `Vendor mismatch: expected ${inputs.vendor}, got ${chainResult.leafVendor}` };
-      }
+    if (chainResult.leafVendor !== inputs.vendor) {
+      return { ok: false, reason: `Vendor mismatch: expected ${inputs.vendor}, got ${chainResult.leafVendor}` };
     }
   }
-
-  // 2. Verify Signature
-  if (leafSpki) {
-    try {
-      const signature = decodeBase64(inputs.attestationSig);
-      if (!signature) return { ok: false, reason: 'Invalid signature base64' };
-      const subtle = getSubtleCrypto();
-      
-      let verified = false;
-      // Try Ed25519
-      try {
-        const importedKey = await subtle.importKey('spki', toArrayBuffer(leafSpki), { name: 'Ed25519' }, false, ['verify']);
-        for (const payloadString of payloadCandidates) {
-          if (await subtle.verify('Ed25519', importedKey, toArrayBuffer(signature), toArrayBuffer(textEncoder.encode(payloadString)))) {
-            verified = true;
-            break;
-          }
-        }
-      } catch {}
-
-      // Try ECDSA P-256
-      if (!verified) {
-        try {
-          const importedKey = await subtle.importKey('spki', toArrayBuffer(leafSpki), { name: 'ECDSA', namedCurve: 'P-256' }, false, ['verify']);
-          const rawSignature = signature.length === 64 ? signature : derToRawEcSignature(signature, 32);
-          for (const payloadString of payloadCandidates) {
-            if (await subtle.verify({ name: 'ECDSA', hash: 'SHA-256' }, importedKey, toArrayBuffer(rawSignature), toArrayBuffer(textEncoder.encode(payloadString)))) {
-              verified = true;
-              break;
-            }
-          }
-        } catch {}
-      }
-
-      if (verified) {
-        return { ok: true };
-      }
-      return { ok: false, reason: 'Signature verification failed against leaf' };
-    } catch (error) {
-      return { ok: false, reason: `Leaf verification error: ${error instanceof Error ? error.message : String(error)}` };
+  if (inputs.attestationSig !== undefined) {
+    const signature = decodeMlDsa65Signature(inputs.attestationSig);
+    if (!signature) {
+      return { ok: false, reason: 'Attestation signature is not a 3309-byte ML-DSA-65 signature' };
     }
-  } else {
-    // Legacy fallback
-    const subtle = getSubtleCrypto();
-    const signature = decodeBase64(inputs.attestationSig);
-    if (!signature) return { ok: false, reason: 'Invalid signature base64' };
-    for (const rootPem of TRUSTED_ROOT_CERTS_PEM) {
-      try {
-        const root = forge.pki.certificateFromPem(rootPem);
-        const spki = toArrayBuffer(binaryStringToBytes(
-          forge.asn1.toDer(forge.pki.publicKeyToAsn1(root.publicKey)).getBytes()
-        ));
-        
-        // Try Ed25519
-        try {
-          const importedKey = await subtle.importKey('spki', spki, { name: 'Ed25519' }, false, ['verify']);
-          for (const payloadString of payloadCandidates) {
-            const payload = toArrayBuffer(textEncoder.encode(payloadString));
-            if (await subtle.verify({ name: 'Ed25519' }, importedKey, toArrayBuffer(signature), payload)) {
-              return { ok: true };
-            }
-          }
-        } catch {}
-
-        // Try ECDSA P-256
-        try {
-          const importedKey = await subtle.importKey('spki', spki, { name: 'ECDSA', namedCurve: 'P-256' }, false, ['verify']);
-          const rawSignature = signature.length === 64 ? signature : derToRawEcSignature(signature, 32);
-          for (const payloadString of payloadCandidates) {
-            const payload = toArrayBuffer(textEncoder.encode(payloadString));
-            if (await subtle.verify({ name: 'ECDSA', hash: 'SHA-256' }, importedKey, toArrayBuffer(rawSignature), payload)) {
-              return { ok: true };
-            }
-          }
-        } catch {}
-      } catch { continue; }
+    if (!verifyMlDsa65Raw(devicePublicKey, signature, `${inputs.id}:${inputs.key}`)) {
+      return { ok: false, reason: 'Attestation signature verification failed against the device key' };
     }
   }
-
-  return { ok: false, reason: 'Attestation verification failed' };
+  return { ok: true };
 }
 
+export interface HeartbeatAttestationInputs {
+  id: string;
+  /** Standard base64 of the raw 1952-byte ML-DSA-65 device public key. */
+  key: string;
+  /** The record's bound `identity.slac_serial`. */
+  slacSerial: string;
+  /** The record's bound `identity.last_sync_utc` (trusted heartbeat time). */
+  lastSyncUtc: number;
+  certificateChain?: string;
+  /** Record time used for the SLAC chain validity window, when temporal checks apply. */
+  created?: number;
+  trustProfile?: string;
+  /** TEST ONLY: see {@link CertificateChainValidationInputs.testOnlyTrustedRootsPem}. */
+  testOnlyTrustedRootsPem?: string[];
+}
+
+/**
+ * Verifies a record's SLAC (trusted-time) binding: the SLAC chain validates to a pinned root,
+ * the SLAC leaf key equals `key`, the leaf serial equals the bound `slacSerial`, and a trusted
+ * heartbeat time is present.
+ */
 export async function verifyHeartbeatAttestation(
   inputs: HeartbeatAttestationInputs,
   revocationManager?: RevocationManager
 ): Promise<DeviceAttestationResult> {
-  if (inputs.heartbeatSig.trim().length === 0) {
-    return { ok: false, reason: 'Missing heartbeat signature' };
+  const devicePublicKey = decodeMlDsa65PublicKey(inputs.key);
+  if (!devicePublicKey) {
+    return { ok: false, reason: 'RECORD_ALG_UNSUPPORTED: device public key is not a 1952-byte ML-DSA-65 key' };
   }
-
-  const hasModernHeartbeatBinding = inputs.ctr !== undefined && Boolean(inputs.recordId);
-  const payloadCandidates = hasModernHeartbeatBinding
-    ? [buildRecordHeartbeatPayload(inputs.id, inputs.lastSyncUtc, inputs.ctr, inputs.recordId)]
-    : [
-        buildRecordHeartbeatPayload(inputs.id, inputs.lastSyncUtc, inputs.ctr, inputs.recordId),
-        `heartbeat:${inputs.id}:${inputs.lastSyncUtc}`
-      ].filter((value, index, values) => values.indexOf(value) === index);
-  let leafSpki: Uint8Array | null = null;
-  let authoritySpki: Uint8Array | null = null;
-
-  if (inputs.certificateChain) {
-    const chainResult = await validateCertificateChain(
-      {
-        certificateChain: inputs.certificateChain,
-        trustProfile: inputs.trustProfile
-      },
-      revocationManager
-    );
-    if (!chainResult.ok) {
-      return { ok: false, reason: chainResult.reason ?? 'Chain processing error' };
-    }
-    leafSpki = chainResult.certSpkis?.[0] ?? null;
-    authoritySpki = chainResult.certSpkis?.[1] ?? null;
+  if (!Number.isSafeInteger(inputs.lastSyncUtc) || inputs.lastSyncUtc <= 0) {
+    return { ok: false, reason: 'Missing trusted heartbeat timestamp' };
   }
-
-  const verifyAgainstSpki = async (spki: Uint8Array, payloadString: string): Promise<DeviceAttestationResult> => {
-    try {
-      const signature = decodeBase64(inputs.heartbeatSig);
-      if (!signature) return { ok: false, reason: 'Invalid signature base64' };
-
-      const subtle = getSubtleCrypto();
-      // Try Ed25519 first (typical for SLAC)
-      if (
-        spki.length === ED25519_SPKI_PREFIX.length + 32 &&
-        ED25519_SPKI_PREFIX.every((value, index) => spki[index] === value)
-      ) {
-        const importedKey = await subtle.importKey(
-          'spki',
-          toArrayBuffer(spki),
-          { name: 'Ed25519' },
-          false,
-          ['verify']
-        );
-        const verified = await subtle.verify(
-          'Ed25519',
-          importedKey,
-          toArrayBuffer(signature),
-          toArrayBuffer(textEncoder.encode(payloadString))
-        );
-        return verified ? { ok: true } : { ok: false, reason: 'Heartbeat signature verification failed against certificate key' };
-      }
-
-      // Try ML-DSA if it matches that length
-      if (signature.length === 3309) {
-        const spkiSeq = readDerElement(spki, 0);
-        const algSeq = readDerElement(spki, spkiSeq.contentStart);
-        const pubKeyBitString = readDerElement(spki, algSeq.end);
-        const pubKeyBytes = spki.slice(pubKeyBitString.contentStart + 1, pubKeyBitString.contentEnd);
-        const verified = ml_dsa65.verify(signature, textEncoder.encode(payloadString), pubKeyBytes);
-        return verified ? { ok: true } : { ok: false, reason: 'Heartbeat ML-DSA signature verification failed' };
-      }
-
-      return { ok: false, reason: 'Unsupported heartbeat public key algorithm' };
-    } catch (error) {
-      return {
-        ok: false,
-        reason: `Heartbeat verification error: ${error instanceof Error ? error.message : String(error)}`
-      };
-    }
-  };
-
-  if (leafSpki) {
-    for (const payloadString of payloadCandidates) {
-      const result = await verifyAgainstSpki(leafSpki, payloadString);
-      if (result.ok) {
-        return result;
-      }
-    }
+  if (!inputs.certificateChain) {
+    return { ok: false, reason: 'Missing SLAC certificate chain' };
   }
-
-  if (authoritySpki && !hasModernHeartbeatBinding) {
-    return verifyAgainstSpki(authoritySpki, `heartbeat:${inputs.id}:${inputs.lastSyncUtc}`);
+  const chainResult = await validateCertificateChain({
+    certificateChain: inputs.certificateChain,
+    created: inputs.created,
+    trustProfile: inputs.trustProfile,
+    testOnlyTrustedRootsPem: inputs.testOnlyTrustedRootsPem
+  }, revocationManager);
+  if (!chainResult.ok) {
+    return { ok: false, reason: chainResult.reason ?? 'Chain processing error', algUnsupported: chainResult.algUnsupported };
   }
-
-  return { ok: false, reason: 'Heartbeat verification failed: no leaf public key' };
+  if (!chainResult.leafPublicKey || !bytesEqual(chainResult.leafPublicKey, devicePublicKey)) {
+    return { ok: false, reason: 'SLAC leaf public key does not match the device public key' };
+  }
+  if (chainResult.leafSerial !== inputs.slacSerial) {
+    return { ok: false, reason: `SLAC serial ${chainResult.leafSerial ?? 'missing'} does not match bound slac_serial ${inputs.slacSerial || '(empty)'}` };
+  }
+  return { ok: true };
 }
 
 const certValidationCache = new Map<string, CertificateChainValidationResult>();
@@ -721,26 +642,26 @@ export async function validateCertificateChain(
   inputs: CertificateChainValidationInputs,
   revocationManager?: RevocationManager
 ): Promise<CertificateChainValidationResult> {
-  const cacheKey = !revocationManager ? `${inputs.certificateChain}|${inputs.created ?? ''}|${inputs.trustProfile ?? ''}|${inputs.validityAnchor ?? ''}` : null;
+  const cacheKey = !revocationManager
+    ? `${inputs.certificateChain}|${inputs.created ?? ''}|${inputs.trustProfile ?? ''}|${inputs.validityAnchor ?? ''}|${(inputs.testOnlyTrustedRootsPem ?? []).join('|')}`
+    : null;
   if (cacheKey) {
     const cached = certValidationCache.get(cacheKey);
     if (cached) {
       return cached;
     }
   }
-
-  const result = await validateCertificateChainInner(inputs, revocationManager);
-
+  const result = validateCertificateChainInner(inputs, revocationManager);
   if (cacheKey) {
     certValidationCache.set(cacheKey, result);
   }
   return result;
 }
 
-async function validateCertificateChainInner(
+function validateCertificateChainInner(
   inputs: CertificateChainValidationInputs,
   revocationManager?: RevocationManager
-): Promise<CertificateChainValidationResult> {
+): CertificateChainValidationResult {
   try {
     const requiredOu = (() => {
       switch (inputs.trustProfile) {
@@ -754,157 +675,35 @@ async function validateCertificateChainInner(
       }
     })();
 
-    const nodeX509Certificate = await getNodeX509CertificateConstructor();
-    if (nodeX509Certificate) {
-      const certPems = inputs.certificateChain.match(/-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----/g) ?? [];
-      const certs = certPems.map((pem) => new nodeX509Certificate(pem));
-      if (certs.length === 0) {
-        return { ok: false, reason: 'Invalid certificate chain PEM' };
-      }
-
-      const certSpkis = certs.map((cert) => new Uint8Array(cert.publicKey.export({ format: 'der', type: 'spki' })));
-      // The environment OU belongs on the root-issued intermediate (the last certificate
-      // that is not self-signed), matched exactly. "Any certificate after the first" missed
-      // it when the intermediate signs directly (the CRL chain).
-      const intermediate = [...certs].reverse().find((cert) => cert.subject !== cert.issuer);
-      const hasValidProfile = !!intermediate && intermediate.subject.split('\n').some((line) => line === `OU=${requiredOu}`);
-      if (!hasValidProfile) {
-        return {
-          ok: false,
-          reason: `Certificate chain does not match the requested trust profile: ${inputs.trustProfile ?? 'prod'}`
-        };
-      }
-
-      const roots = TRUSTED_ROOT_CERTS_PEM.map((pem) => new nodeX509Certificate(pem));
-      for (let i = 0; i < certs.length; i++) {
-        const current = certs[i];
-        let stepVerified = false;
-
-        if (i + 1 < certs.length) {
-          const next = certs[i + 1];
-          try {
-            stepVerified = current.verify(next.publicKey);
-          } catch {
-            stepVerified = false;
-          }
-          if (!stepVerified) {
-            try {
-              const parsed = parseDerCertificate(current.raw);
-              stepVerified = await verifySignatureFallback(
-                parsed.tbsDer,
-                parsed.signatureBits,
-                parsed.signatureAlgorithmOid,
-                certSpkis[i + 1]
-              );
-            } catch {}
-          }
-        } else {
-          for (const root of roots) {
-            try {
-              stepVerified = current.verify(root.publicKey) || root.fingerprint === current.fingerprint;
-            } catch {
-              stepVerified = false;
-            }
-            if (!stepVerified) {
-              try {
-                const parsed = parseDerCertificate(current.raw);
-                const rootParsed = parseDerCertificate(root.raw);
-                stepVerified = await verifySignatureFallback(
-                  parsed.tbsDer,
-                  parsed.signatureBits,
-                  parsed.signatureAlgorithmOid,
-                  rootParsed.spkiDer
-                );
-              } catch {}
-            }
-            if (stepVerified) break;
-          }
-        }
-
-        if (!stepVerified) {
-          return { ok: false, reason: `Certificate chain verification failed at level ${i}` };
-        }
-      }
-
-      if (revocationManager) {
-        if (!revocationManager.hasVerifiedSnapshot()) return { ok: false, reason: 'No verified CRL available' };
-        for (const cert of certPems) {
-          const forgeCert = forge.pki.certificateFromPem(cert);
-          if (revocationManager.isRevoked(forgeCert)) {
-            return { ok: false, reason: 'Certificate is revoked' };
-          }
-        }
-      }
-
-      const temporalReference = inputs.validityAnchor === 'dac_not_before_plus_grace'
-        ? Date.parse(certs[0].validFrom) / 1000 + DAC_VALIDITY_ANCHOR_GRACE_SECONDS
-        : inputs.created;
-      if (temporalReference !== undefined) {
-        if (!Number.isFinite(temporalReference)) {
-          return { ok: false, reason: 'Temporal DAC provisioning check failed: invalid DAC validity start' };
-        }
-        for (const cert of certs) {
-          const validFrom = Date.parse(cert.validFrom) / 1000;
-          const validTo = Date.parse(cert.validTo) / 1000;
-          if (temporalReference < validFrom || temporalReference > validTo) {
-            return { ok: false, reason: `Temporal birth check failed: created (${temporalReference}) is outside cert window [${validFrom} - ${validTo}]` };
-          }
-        }
-      }
-
-      const leafSubject = certs[0].subject;
-      const vendorMatch = /O=([^,]+)/.exec(leafSubject);
-
-      return { ok: true, certSpkis, leafVendor: vendorMatch ? vendorMatch[1] : undefined };
-    }
-
     const certs = parsePemChain(inputs.certificateChain);
     if (certs.length === 0) {
       return { ok: false, reason: 'Invalid certificate chain PEM' };
     }
+    const nonMlDsa = certs.findIndex((cert) => !isMlDsa65Certificate(cert));
+    if (nonMlDsa >= 0) {
+      return { ok: false, algUnsupported: true, reason: `certificate at level ${nonMlDsa} is not an ${ML_DSA_65} certificate` };
+    }
 
-    // Same rule as above: exact OU on the root-issued intermediate.
-    const isSelfIssued = (cert: ParsedCertificate): boolean =>
-      cert.subjectDer.length === cert.issuerDer.length && cert.subjectDer.every((byte, i) => byte === cert.issuerDer[i]);
+    // The environment OU belongs on the root-issued intermediate (the last certificate that is
+    // not self-issued), matched exactly.
+    const isSelfIssued = (cert: ParsedCertificate): boolean => bytesEqual(cert.subjectDer, cert.issuerDer);
     const intermediate = [...certs].reverse().find((cert) => !isSelfIssued(cert));
-    const hasValidProfile = !!intermediate && intermediate.subjectOrganizationalUnits.includes(requiredOu);
-    if (!hasValidProfile) {
+    if (!intermediate || !intermediate.subjectOrganizationalUnits.includes(requiredOu)) {
       return {
         ok: false,
         reason: `Certificate chain does not match the requested trust profile: ${inputs.trustProfile ?? 'prod'}`
       };
     }
 
-    const roots = TRUSTED_ROOT_CERTS_PEM.map((pem) => parseDerCertificate(decodePemCertificate(pem)));
+    const roots = trustedRoots(inputs.testOnlyTrustedRootsPem);
     for (let i = 0; i < certs.length; i++) {
       const current = certs[i];
       let stepVerified = false;
-
       if (i + 1 < certs.length) {
-        const next = certs[i + 1];
-        stepVerified = await verifySignatureFallback(
-          current.tbsDer,
-          current.signatureBits,
-          current.signatureAlgorithmOid,
-          next.spkiDer
-        );
+        stepVerified = certificateSignedBy(current, certs[i + 1].spkiDer);
       } else {
-        for (const root of roots) {
-          const matchesFingerprint = root.certDer.length === current.certDer.length && root.certDer.every((val, index) => val === current.certDer[index]);
-          if (matchesFingerprint) {
-            stepVerified = true;
-            break;
-          }
-          stepVerified = await verifySignatureFallback(
-            current.tbsDer,
-            current.signatureBits,
-            current.signatureAlgorithmOid,
-            root.spkiDer
-          );
-          if (stepVerified) break;
-        }
+        stepVerified = roots.some((root) => bytesEqual(root.certDer, current.certDer) || certificateSignedBy(current, root.spkiDer));
       }
-
       if (!stepVerified) {
         return { ok: false, reason: `Certificate chain verification failed at level ${i}` };
       }
@@ -912,10 +711,8 @@ async function validateCertificateChainInner(
 
     if (revocationManager) {
       if (!revocationManager.hasVerifiedSnapshot()) return { ok: false, reason: 'No verified CRL available' };
-      const pems = inputs.certificateChain.match(/-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----/g) ?? [];
-      for (const cert of pems) {
-        const forgeCert = forge.pki.certificateFromPem(cert);
-        if (revocationManager.isRevoked(forgeCert)) {
+      for (const cert of certs) {
+        if (revocationManager.isRevoked(cert.spkiDer)) {
           return { ok: false, reason: 'Certificate is revoked' };
         }
       }
@@ -925,6 +722,9 @@ async function validateCertificateChainInner(
       ? certs[0].validFrom + DAC_VALIDITY_ANCHOR_GRACE_SECONDS
       : inputs.created;
     if (temporalReference !== undefined) {
+      if (!Number.isFinite(temporalReference)) {
+        return { ok: false, reason: 'Temporal DAC provisioning check failed: invalid DAC validity start' };
+      }
       for (const cert of certs) {
         if (temporalReference < cert.validFrom || temporalReference > cert.validTo) {
           return { ok: false, reason: `Temporal birth check failed: created (${temporalReference}) is outside cert window [${cert.validFrom} - ${cert.validTo}]` };
@@ -932,266 +732,141 @@ async function validateCertificateChainInner(
       }
     }
 
-    return { 
-      ok: true, 
+    return {
+      ok: true,
       certSpkis: certs.map((cert) => cert.spkiDer),
-      leafVendor: certs[0].subjectOrganization
+      leafVendor: certs[0].subjectOrganization,
+      leafPublicKey: mlDsa65PublicKeyFromSpki(certs[0].spkiDer) ?? undefined,
+      leafSerial: certs[0].serialHex
     };
   } catch (error) {
     return { ok: false, reason: `Chain processing error: ${error instanceof Error ? error.message : String(error)}` };
   }
 }
 
-export function spkiMatchesEd25519PublicKey(spkiDer: Uint8Array, publicKeyBase64: string): boolean {
-  const expected = decodeBase64(publicKeyBase64);
-  if (!expected || expected.length !== 32) {
-    return false;
-  }
-  if (spkiDer.length !== ED25519_SPKI_PREFIX.length + expected.length) {
-    return false;
-  }
-  for (let index = 0; index < ED25519_SPKI_PREFIX.length; index += 1) {
-    if (spkiDer[index] !== ED25519_SPKI_PREFIX[index]) {
-      return false;
-    }
-  }
-  for (let index = 0; index < expected.length; index += 1) {
-    if (spkiDer[ED25519_SPKI_PREFIX.length + index] !== expected[index]) {
-      return false;
-    }
-  }
-  return true;
+/** True when `spkiDer` is an ML-DSA-65 SPKI carrying exactly the raw key in `publicKeyBase64`. */
+export function spkiMatchesMlDsa65PublicKey(spkiDer: Uint8Array, publicKeyBase64: string): boolean {
+  const expected = decodeMlDsa65PublicKey(publicKeyBase64);
+  const actual = mlDsa65PublicKeyFromSpki(spkiDer);
+  return Boolean(expected && actual && bytesEqual(expected, actual));
 }
 
+/**
+ * Verifies a LukuID authority signature (e.g. the signed CRL): raw 3309-byte ML-DSA-65 over
+ * the UTF-8 payload, by the ML-DSA-65 key in `spkiDer`. Any other key algorithm is rejected.
+ */
 export async function verifyPayloadSignatureWithSpki(
   spkiDer: Uint8Array,
   signatureBase64: string,
   payloadString: string
 ): Promise<DeviceAttestationResult> {
-  const signature = decodeBase64(signatureBase64);
+  const publicKey = mlDsa65PublicKeyFromSpki(spkiDer);
+  if (!publicKey) {
+    return { ok: false, reason: `RECORD_ALG_UNSUPPORTED: authority certificate key is not ${ML_DSA_65}` };
+  }
+  const signature = decodeMlDsa65Signature(signatureBase64);
   if (!signature) {
-    return { ok: false, reason: 'Invalid signature base64' };
+    return { ok: false, reason: 'Signature is not a 3309-byte ML-DSA-65 signature' };
   }
-
-  const subtle = getSubtleCrypto();
-  const payloadBytes = textEncoder.encode(payloadString);
-
-  try {
-    if (spkiDer.length === ED25519_SPKI_PREFIX.length + 32 && ED25519_SPKI_PREFIX.every((value, index) => spkiDer[index] === value)) {
-      const importedKey = await subtle.importKey('spki', toArrayBuffer(spkiDer), { name: 'Ed25519' }, false, ['verify']);
-      const verified = await subtle.verify('Ed25519', importedKey, toArrayBuffer(signature), toArrayBuffer(payloadBytes));
-      return verified ? { ok: true } : { ok: false, reason: 'Signature verification failed against authority certificate' };
-    }
-
-    if (spkiDer.length === P256_SPKI_PREFIX.length + 65 && P256_SPKI_PREFIX.every((value, index) => spkiDer[index] === value)) {
-      const importedKey = await subtle.importKey('spki', toArrayBuffer(spkiDer), { name: 'ECDSA', namedCurve: 'P-256' }, false, ['verify']);
-      const rawSignature = derToRawEcSignature(signature, 32);
-      const verified = await subtle.verify({ name: 'ECDSA', hash: 'SHA-256' }, importedKey, toArrayBuffer(rawSignature), toArrayBuffer(payloadBytes));
-      return verified ? { ok: true } : { ok: false, reason: 'Signature verification failed against authority certificate' };
-    }
-  } catch (error) {
-    return { ok: false, reason: `Leaf verification error: ${error instanceof Error ? error.message : String(error)}` };
-  }
-
-  return { ok: false, reason: 'Unsupported certificate public key algorithm' };
+  return verifyMlDsa65Raw(publicKey, signature, payloadString)
+    ? { ok: true }
+    : { ok: false, reason: 'Signature verification failed against authority certificate' };
 }
 
+/**
+ * Verifies an `external_identity` endorsement. A chain under the pinned LukuID root (the
+ * Lukuroot exception) must be ML-DSA-65 end to end and is verified link by link. A
+ * third-party root keeps its issuer's algorithm (dotluku "Out of scope"): it must be in
+ * `trustedFingerprints`, and the leaf signature is verified with the leaf key (Ed25519 or
+ * ML-DSA-65).
+ */
 export async function verifyExternalIdentity(
   inputs: ExternalIdentityInputs,
   revocationManager?: RevocationManager
 ): Promise<DeviceAttestationResult> {
-  const signatureBytes = decodeBase64(inputs.signature);
+  const signatureBytes = decodeBase64Strict(inputs.signature.replace(/\s+/g, ''));
   if (!signatureBytes) {
     return { ok: false, reason: 'Invalid signature base64' };
   }
-
   if (inputs.certChainDer.length === 0) {
     return { ok: false, reason: 'Certificate chain is empty' };
   }
 
-  // Revocation Check: Check every certificate in the chain
-  if (revocationManager) {
-    if (!revocationManager.hasVerifiedSnapshot()) return { ok: false, reason: 'No verified CRL available' };
-    for (const derBase64 of inputs.certChainDer) {
-       const der = decodeBase64(derBase64);
-       if (der) {
-          const f = forge as any;
-          const forgeCert = f.pki.certificateFromAsn1(f.asn1.fromDer(f.util.createBuffer(der)));
-          if (revocationManager.isRevoked(forgeCert)) {
-             return { ok: false, reason: 'External identity certificate is revoked' };
-          }
-       }
-    }
-  }
-
-  let leafSpki: Uint8Array | null = null;
-  let lastCertDer: Uint8Array | null = null;
-
+  let certs: ParsedCertificate[];
   try {
-    const nodeX509Certificate = await getNodeX509CertificateConstructor();
-    if (nodeX509Certificate) {
-      const certs = inputs.certChainDer.map((der) => {
-        const bytes = decodeBase64(der);
-        if (!bytes) throw new Error('Invalid base64 in cert_chain_der');
-        return new nodeX509Certificate(bytes);
-      });
-
-      const exportedSpki = certs[0].publicKey.export({ format: 'der', type: 'spki' });
-      leafSpki = exportedSpki instanceof Uint8Array ? exportedSpki : new Uint8Array(exportedSpki);
-      
-      const lastCertBytes = decodeBase64(inputs.certChainDer[inputs.certChainDer.length - 1]);
-      if (lastCertBytes) {
-        lastCertDer = lastCertBytes;
-      }
-    } else {
-      const certs = inputs.certChainDer.map((der) => {
-        const bytes = decodeBase64(der);
-        if (!bytes) throw new Error('Invalid base64 in cert_chain_der');
-        return parseDerCertificate(bytes);
-      });
-
-      leafSpki = certs[0].spkiDer;
-      lastCertDer = decodeBase64(inputs.certChainDer[inputs.certChainDer.length - 1]);
-    }
+    certs = inputs.certChainDer.map((der) => {
+      const bytes = decodeBase64Strict(der.replace(/\s+/g, ''));
+      if (!bytes) throw new Error('Invalid base64 in cert_chain_der');
+      return parseDerCertificate(bytes);
+    });
   } catch (error) {
     return { ok: false, reason: `Certificate processing error: ${error instanceof Error ? error.message : String(error)}` };
   }
 
-  if (!lastCertDer) {
-    return { ok: false, reason: 'Failed to process root certificate' };
-  }
-
-  const actualRootFingerprint = await sha256Hex(lastCertDer);
-  if (actualRootFingerprint.toLowerCase() !== inputs.rootFingerprint.toLowerCase()) {
-    return { ok: false, reason: `Root fingerprint mismatch: expected ${inputs.rootFingerprint}, got ${actualRootFingerprint}` };
-  }
-
-  let isTrusted = inputs.trustedFingerprints.map((f) => f.toLowerCase()).includes(actualRootFingerprint.toLowerCase());
-
-  if (!isTrusted) {
-    for (const rootPem of TRUSTED_ROOT_CERTS_PEM) {
-      try {
-        const rootDer = decodePemCertificate(rootPem);
-        const rootFingerprint = await sha256Hex(rootDer);
-        if (rootFingerprint === actualRootFingerprint.toLowerCase()) {
-          // Check for OID 1.3.6.1.4.1.65432.1.4 in the leaf certificate
-          const leafBytes = decodeBase64(inputs.certChainDer[0]);
-          if (leafBytes) {
-            const f = forge as any;
-            const cert = f.pki.certificateFromAsn1(f.asn1.fromDer(f.util.createBuffer(leafBytes)));
-            const ext = cert.getExtension('1.3.6.1.4.1.65432.1.4');
-            if (ext) {
-              isTrusted = true;
-              break;
-            }
-          }
-        }
-      } catch {
-        continue;
+  if (revocationManager) {
+    if (!revocationManager.hasVerifiedSnapshot()) return { ok: false, reason: 'No verified CRL available' };
+    for (const cert of certs) {
+      if (revocationManager.isRevoked(cert.spkiDer)) {
+        return { ok: false, reason: 'External identity certificate is revoked' };
       }
     }
   }
 
-  if (!isTrusted) {
+  const leaf = certs[0];
+  const last = certs[certs.length - 1];
+  const actualRootFingerprint = await sha256Hex(last.certDer);
+  if (actualRootFingerprint !== inputs.rootFingerprint.toLowerCase()) {
+    return { ok: false, reason: `Root fingerprint mismatch: expected ${inputs.rootFingerprint}, got ${actualRootFingerprint}` };
+  }
+
+  let lukuRooted = false;
+  for (const root of trustedRoots(inputs.testOnlyTrustedRootsPem)) {
+    if (await sha256Hex(root.certDer) === actualRootFingerprint) {
+      lukuRooted = true;
+      break;
+    }
+  }
+
+  const explicitlyTrusted = inputs.trustedFingerprints.map((f) => f.toLowerCase()).includes(actualRootFingerprint);
+  const carriesLukurootOid = leaf.extensionOids.includes(LUKUROOT_EXTERNAL_IDENTITY_OID) || leaf.policyOids.includes(LUKUROOT_EXTERNAL_IDENTITY_OID);
+  if (!explicitlyTrusted && !(lukuRooted && carriesLukurootOid)) {
     return { ok: false, reason: `Root fingerprint ${actualRootFingerprint} is not in the trusted list` };
   }
 
+  if (lukuRooted) {
+    // LukuID-issued identity: ML-DSA-65 only, every link verified up to the pinned root.
+    for (let i = 0; i + 1 < certs.length; i += 1) {
+      if (!certificateSignedBy(certs[i], certs[i + 1].spkiDer)) {
+        return { ok: false, reason: `LukuID external identity chain verification failed at level ${i}` };
+      }
+    }
+    const leafKey = mlDsa65PublicKeyFromSpki(leaf.spkiDer);
+    if (!leafKey || !isMlDsa65Certificate(leaf)) {
+      return { ok: false, reason: `RECORD_ALG_UNSUPPORTED: LukuID external identity leaf is not ${ML_DSA_65}` };
+    }
+    return verifyMlDsa65Raw(leafKey, signatureBytes, inputs.expectedPayload)
+      ? { ok: true }
+      : { ok: false, reason: 'External identity signature verification failed' };
+  }
+
+  // Third-party root: the issuer's own algorithm.
+  const leafMlDsaKey = mlDsa65PublicKeyFromSpki(leaf.spkiDer);
+  if (leafMlDsaKey) {
+    return verifyMlDsa65Raw(leafMlDsaKey, signatureBytes, inputs.expectedPayload)
+      ? { ok: true }
+      : { ok: false, reason: 'External identity signature verification failed' };
+  }
+  if (leaf.spkiAlgorithm.oid !== ED25519_OID) {
+    return { ok: false, reason: `Unsupported external identity key algorithm ${leaf.spkiAlgorithm.oid}` };
+  }
   try {
     const subtle = getSubtleCrypto();
-    const importedKey = await subtle.importKey('spki', toArrayBuffer(leafSpki!), { name: 'Ed25519' }, false, ['verify']);
+    const importedKey = await subtle.importKey('spki', toArrayBuffer(leaf.spkiDer), { name: 'Ed25519' }, false, ['verify']);
     const verified = await subtle.verify('Ed25519', importedKey, toArrayBuffer(signatureBytes), toArrayBuffer(textEncoder.encode(inputs.expectedPayload)));
     return verified
       ? { ok: true }
       : { ok: false, reason: 'External identity signature verification failed' };
   } catch (error) {
     return { ok: false, reason: `External identity verification error: ${error instanceof Error ? error.message : String(error)}` };
-  }
-}
-
-async function sha256Hex(data: Uint8Array): Promise<string> {
-  const digest = await getSubtleCrypto().digest('SHA-256', toArrayBuffer(data));
-  return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('');
-}
-
-function encodeBase64(bytes: Uint8Array): string {
-  if (typeof globalThis !== 'undefined' && 'Buffer' in globalThis) {
-    return (globalThis as any).Buffer.from(bytes).toString('base64');
-  }
-  let binary = '';
-  for (let i = 0; i < bytes.byteLength; i++) {
-    binary += String.fromCharCode(bytes[i]);
-  }
-  return btoa(binary);
-}
-
-
-function derToRawEcSignature(der: Uint8Array, curveBytes: number): Uint8Array {
-  const seq = readDerElement(der, 0);
-  if (seq.tag !== 0x30) throw new Error('Invalid signature format');
-  let cursor = seq.contentStart;
-  const rElement = readDerElement(der, cursor);
-  cursor = rElement.end;
-  const sElement = readDerElement(der, cursor);
-  
-  const raw = new Uint8Array(curveBytes * 2);
-  
-  let r = der.slice(rElement.contentStart, rElement.contentEnd);
-  if (r.length > curveBytes && r[0] === 0x00) r = r.slice(1);
-  raw.set(r.length < curveBytes ? r : r.slice(0, curveBytes), curveBytes - Math.min(r.length, curveBytes));
-  
-  let s = der.slice(sElement.contentStart, sElement.contentEnd);
-  if (s.length > curveBytes && s[0] === 0x00) s = s.slice(1);
-  raw.set(s.length < curveBytes ? s : s.slice(0, curveBytes), curveBytes * 2 - Math.min(s.length, curveBytes));
-  
-  return raw;
-}
-
-async function verifySignatureFallback(
-  tbsDer: Uint8Array,
-  signatureBits: Uint8Array,
-  signatureAlgorithmOid: string,
-  issuerSpkiDer: Uint8Array
-): Promise<boolean> {
-  if (signatureAlgorithmOid === '2.16.840.1.101.3.4.3.18') {
-    try {
-      const spkiSeq = readDerElement(issuerSpkiDer, 0);
-      const algSeq = readDerElement(issuerSpkiDer, spkiSeq.contentStart);
-      const pubKeyBitString = readDerElement(issuerSpkiDer, algSeq.end);
-      const pubKeyBytes = issuerSpkiDer.slice(pubKeyBitString.contentStart + 1, pubKeyBitString.contentEnd);
-      return ml_dsa65.verify(signatureBits, tbsDer, pubKeyBytes);
-    } catch {
-      return false;
-    }
-  }
-
-  const subtle = getSubtleCrypto();
-  let importParams: AlgorithmIdentifier | RsaHashedImportParams | EcKeyImportParams;
-  let verifyParams: AlgorithmIdentifier | RsaHashedImportParams | EcdsaParams;
-
-  if (signatureAlgorithmOid === '1.2.840.10045.4.3.2') {
-    importParams = { name: 'ECDSA', namedCurve: 'P-256' };
-    verifyParams = { name: 'ECDSA', hash: 'SHA-256' };
-  } else if (signatureAlgorithmOid === '1.3.101.112') {
-    importParams = { name: 'Ed25519' };
-    verifyParams = { name: 'Ed25519' };
-  } else {
-    throw new Error(`Unsupported signature algorithm OID: ${signatureAlgorithmOid}`);
-  }
-
-  try {
-    const importedKey = await subtle.importKey(
-      'spki',
-      toArrayBuffer(issuerSpkiDer),
-      importParams,
-      false,
-      ['verify']
-    );
-    let verifySignatureBytes = signatureBits;
-    if (signatureAlgorithmOid === '1.2.840.10045.4.3.2') {
-      verifySignatureBytes = derToRawEcSignature(signatureBits, 32); // P-256 is 32 bytes
-    }
-    return await subtle.verify(verifyParams, importedKey, toArrayBuffer(verifySignatureBytes), toArrayBuffer(tbsDer));
-  } catch {
-    return false;
   }
 }

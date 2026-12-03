@@ -1177,6 +1177,7 @@ function decodeEnvironmentRecord(payload: Uint8Array): JsonRecord {
         if (message) out.identity = decodeIdentity(message);
         break;
       }
+      case 10: assignString(payload, cursor, wireType, out, 'alg'); break;
       default: skipField(payload, cursor, wireType); break;
     }
   }
@@ -1547,6 +1548,7 @@ function decodeScanRecord(payload: Uint8Array): JsonRecord {
         if (message) out.identity = decodeIdentity(message);
         break;
       }
+      case 11: assignString(payload, cursor, wireType, out, 'alg'); break;
       default: skipField(payload, cursor, wireType); break;
     }
   }

@@ -1,38 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
+// Environment (GuardCard) envelope parity: the DAC/SLAC identity a record was made under is
+// bound by the Identity Binding Suffix of its ML-DSA-65 signature, not by detached signatures.
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { existsSync } from 'node:fs';
-import { readFile } from 'node:fs/promises';
-import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { webcrypto } from 'node:crypto';
 import {
   LukuFile,
   type JsonObject
 } from '../src/index.js';
+import { createTestDevice, createTestPki, environmentEnvelope } from './helpers/mldsa-pki.js';
 
 if (!globalThis.crypto) {
   globalThis.crypto = webcrypto as Crypto;
-}
-
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
-
-function resolveSample(): string {
-  let current = __dirname;
-  while (true) {
-    const candidate = path.join(current, 'samples', 'envelopes', 'dev', '1.0.0', 'valid_envelope.json');
-    if (existsSync(candidate)) return candidate;
-    const parent = path.dirname(current);
-    if (parent === current) break;
-    current = parent;
-  }
-  return path.join(__dirname, '..', '..', '..', '..', 'samples', 'envelopes', 'dev', '1.0.0', 'valid_envelope.json');
-}
-
-async function getValidEnvelope(): Promise<JsonObject> {
-  const content = await readFile(resolveSample(), 'utf-8');
-  return JSON.parse(content);
 }
 
 async function runWithBrowserCrypto<T>(fn: () => Promise<T>): Promise<T> {
@@ -53,76 +32,47 @@ async function runWithBrowserCrypto<T>(fn: () => Promise<T>): Promise<T> {
   }
 }
 
+const pki = createTestPki('lukuid-dev');
+const verify = (envelope: JsonObject) => runWithBrowserCrypto(() => LukuFile.verifyEnvelope(envelope, {
+  allowUntrustedRoots: false,
+  skipCertificateTemporalChecks: true,
+  trustProfile: 'dev',
+  testOnlyTrustedRootsPem: pki.roots
+}));
+
 describe('LukuID Environment Envelope Parity', () => {
-  it('fails when DAC detached attestation signature fields are missing', async () => {
-    const envelope = await getValidEnvelope();
-    const identity = envelope.identity as JsonObject;
-    delete envelope.attestation_dac_signature;
-    delete envelope.attestation_signature;
-    delete identity.dac_signature;
-    delete identity.signature;
-
-    const issues = await runWithBrowserCrypto(() => LukuFile.verifyEnvelope(envelope, {
-      allowUntrustedRoots: false,
-      skipCertificateTemporalChecks: true,
-      trustProfile: 'dev'
-    }));
-
+  it('fails when the record binds no DAC serial', async () => {
+    const envelope = environmentEnvelope(createTestDevice(pki), (record) => { delete (record.identity as JsonObject).dac_serial; });
+    const issues = await verify(envelope);
     assert.ok(
-      issues.some((issue) => issue.code === 'ATTESTATION_FAILED' && issue.message.includes('attestationSig missing')),
-      `Expected attestationSig missing failure, got: ${JSON.stringify(issues)}`
+      issues.some((issue) => issue.code === 'ATTESTATION_FAILED' && issue.message.includes('dac_serial')),
+      `Expected unbound dac_serial failure, got: ${JSON.stringify(issues)}`
     );
   });
 
-  it('fails when a heartbeat signature is present without a trusted heartbeat timestamp', async () => {
-    const envelope = await getValidEnvelope();
-    const identity = envelope.identity as JsonObject;
-    // envelope.heartbeat_signature is already present in the valid envelope
-    delete identity.last_sync_utc;
-    delete envelope.last_sync_utc;
-
-    const issues = await runWithBrowserCrypto(() => LukuFile.verifyEnvelope(envelope, {
-      allowUntrustedRoots: false,
-      skipCertificateTemporalChecks: true,
-      trustProfile: 'dev'
-    }));
-
+  it('fails when a SLAC serial is bound without a trusted heartbeat timestamp', async () => {
+    const envelope = environmentEnvelope(createTestDevice(pki), (record) => { delete (record.identity as JsonObject).last_sync_utc; });
+    const issues = await verify(envelope);
     assert.ok(
-      issues.some((issue) => issue.code === 'ATTESTATION_FAILED' && issue.message.includes('Missing trusted heartbeat timestamp')),
+      issues.some((issue) => issue.code === 'HEARTBEAT_VERIFICATION_FAILED' && issue.message.includes('Missing trusted heartbeat timestamp')),
       `Expected missing heartbeat timestamp failure, got: ${JSON.stringify(issues)}`
     );
   });
 
-  it('fails when a heartbeat signature reuses the DAC payload signature even with a timestamp', async () => {
-    const envelope = await getValidEnvelope();
-    const identity = envelope.identity as JsonObject;
-    envelope.heartbeat_signature = (identity.dac_signature ?? identity.signature) as string;
-    identity.last_sync_utc = 1777286310;
-
-    const issues = await runWithBrowserCrypto(() => LukuFile.verifyEnvelope(envelope, {
-      allowUntrustedRoots: false,
-      skipCertificateTemporalChecks: true,
-      trustProfile: 'dev'
-    }));
-
+  it('fails when the bound SLAC serial is the DAC serial even with a timestamp', async () => {
+    const device = createTestDevice(pki);
+    const envelope = environmentEnvelope(device, (record) => { (record.identity as JsonObject).slac_serial = device.dac.serialHex; });
+    const issues = await verify(envelope);
     assert.ok(
-      issues.some((issue) => issue.code === 'ATTESTATION_FAILED' && issue.message.includes('SLAC (heartbeat)')),
-      `Expected heartbeat signature verification failure, got: ${JSON.stringify(issues)}`
+      issues.some((issue) => issue.code === 'HEARTBEAT_VERIFICATION_FAILED' && issue.message.includes('slac_serial')),
+      `Expected heartbeat binding failure, got: ${JSON.stringify(issues)}`
     );
   });
 
   it('fails when trusted heartbeat time is later than the record timestamp', async () => {
-    const envelope = await getValidEnvelope();
-    const identity = envelope.identity as JsonObject;
-    // envelope.heartbeat_signature is already present in the valid envelope
-    identity.last_sync_utc = 1781119207; // record timestamp is 1781119206 in valid_envelope.json
-
-    const issues = await runWithBrowserCrypto(() => LukuFile.verifyEnvelope(envelope, {
-      allowUntrustedRoots: false,
-      skipCertificateTemporalChecks: true,
-      trustProfile: 'dev'
-    }));
-
+    // record timestamp is 1793774874
+    const envelope = environmentEnvelope(createTestDevice(pki, { lastSyncUtc: 1793774875 }));
+    const issues = await verify(envelope);
     assert.ok(
       issues.some((issue) => issue.code === 'LAST_SYNC_AFTER_RECORD'),
       `Expected LAST_SYNC_AFTER_RECORD, got: ${JSON.stringify(issues)}`

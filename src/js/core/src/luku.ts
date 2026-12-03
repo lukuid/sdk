@@ -5,10 +5,20 @@ import { ml_dsa65 } from '@noble/post-quantum/ml-dsa.js';
 import {
   verifyDeviceAttestation,
   verifyHeartbeatAttestation,
-  verifyExternalIdentity,
-  validateCertificateChain,
-  spkiMatchesEd25519PublicKey
+  verifyExternalIdentity
 } from './attestation.js';
+import {
+  ML_DSA_65,
+  ML_DSA_65_PUBLIC_KEY_BYTES,
+  ML_DSA_65_SECRET_KEY_BYTES,
+  ML_DSA_65_SIGNATURE_BYTES,
+  decodeMlDsa65PublicKey,
+  genesisLinkForPublicKey,
+  signMlDsa65,
+  signatureDigestLink,
+  verifyMlDsa65,
+  verifyMlDsa65Raw
+} from './mldsa.js';
 import type { SelfTestResult } from './types.js';
 import type { RevocationManager } from './revocation.js';
 
@@ -49,8 +59,6 @@ export interface LukuBlock {
   heartbeat_der?: string | null;
   heartbeat_intermediate_der?: string | null;
   heartbeat_root_fingerprint?: string | null;
-  attestation_dac_signature?: string | null;
-  heartbeat_signature?: string | null;
   batch: JsonObject[];
   batch_hash: string;
   block_canonical_string: string;
@@ -74,6 +82,12 @@ export interface LukuVerifyOptions {
   require_continuity?: boolean;
   attachments?: Map<string, Uint8Array>;
   revocationManager?: RevocationManager;
+  /**
+   * TEST ONLY. Extra self-signed ML-DSA-65 root certificates (PEM) accepted next to the pinned
+   * LukuID root for DAC/SLAC chains and Lukuroot external identities, so tests can build a
+   * throwaway PKI. Never set in production; the default (unset) trusts only the pinned root.
+   */
+  testOnlyTrustedRootsPem?: string[];
 }
 
 export interface LukuPolicy {
@@ -85,10 +99,46 @@ export interface LukuExportOptions {
   policy?: LukuPolicy;
 }
 
+/**
+ * The exporter's ML-DSA-65 signing key for `manifest.sig` (dotluku "manifest.sig"). Its public
+ * key is published as `manifest.exporter_public_key` with `exporter_alg: "ML-DSA-65"`.
+ */
 export interface LukuExporterSigner {
-  privateKey: CryptoKey;
-  publicKey?: CryptoKey;
-  publicKeyBase64?: string;
+  /** Raw 4032-byte ML-DSA-65 secret key (FIPS 204 encoding). */
+  secretKey: Uint8Array;
+  /** Raw 1952-byte ML-DSA-65 public key. */
+  publicKey: Uint8Array;
+}
+
+/**
+ * Creates an ML-DSA-65 exporter key. With a 32-byte `seed` (e.g. the seed held in an ML-DSA-65
+ * PKCS#8/JWK private key) the key is derived deterministically (FIPS 204 ML-DSA.KeyGen_internal).
+ */
+export function generateExporterSigner(seed?: Uint8Array): LukuExporterSigner {
+  if (seed !== undefined && seed.length !== 32) {
+    throw new Error('ML-DSA-65 exporter seed must be 32 bytes');
+  }
+  const pair = ml_dsa65.keygen(seed);
+  return { secretKey: pair.secretKey, publicKey: pair.publicKey };
+}
+
+/** The exporter's `exporter_public_key` value; throws unless `signer` is an ML-DSA-65 key pair. */
+function exporterPublicKeyBase64(signer: LukuExporterSigner): string {
+  if (!(signer?.secretKey instanceof Uint8Array) || signer.secretKey.length !== ML_DSA_65_SECRET_KEY_BYTES
+      || !(signer.publicKey instanceof Uint8Array) || signer.publicKey.length !== ML_DSA_65_PUBLIC_KEY_BYTES) {
+    throw new Error('The exporter signer must be an ML-DSA-65 key pair (4032-byte secretKey, 1952-byte publicKey)');
+  }
+  return encodeBase64(signer.publicKey);
+}
+
+/** Signs `manifestRaw` with the exporter key and checks the result before it is published. */
+function signManifest(signer: LukuExporterSigner, manifestRaw: string): string {
+  exporterPublicKeyBase64(signer);
+  const signature = signMlDsa65(signer.secretKey, manifestRaw);
+  if (!verifyMlDsa65Raw(signer.publicKey, signature, manifestRaw)) {
+    throw new Error('The exporter secretKey does not match its publicKey');
+  }
+  return encodeBase64(signature);
 }
 
 interface StoredArchive {
@@ -194,6 +244,12 @@ function decodeBase64(value: string): Uint8Array | null {
   } catch {
     return null;
   }
+}
+
+/** Decoded length of base64 text, or null when it is not base64 at all (never an algorithm hint). */
+function base64DecodedLength(value: string): number | null {
+  if (!/^[A-Za-z0-9+/=\s]+$/.test(value)) return null;
+  return decodeBase64(value)?.length ?? null;
 }
 
 function encodeBase64(bytes: Uint8Array): string {
@@ -321,50 +377,54 @@ async function verifySelfSeals(sealsRaw: string | undefined, manifestRaw: string
   }
 }
 
-async function exportPublicKeyBase64(publicKey: CryptoKey): Promise<string> {
-  const raw = await getSubtleCrypto().exportKey('raw', publicKey);
-  return encodeBase64(new Uint8Array(raw));
+/**
+ * Verifies a record's ML-DSA-65 `signature` (raw 3309 bytes, standard base64) over the exact
+ * UTF-8 bytes of its stored canonical string with the device's raw 1952-byte public key.
+ * Any other key or signature length is rejected.
+ */
+export async function verifyRecordSignature(publicKeyBase64: string, signatureBase64: string, canonicalString: string): Promise<boolean> {
+  return verifyMlDsa65(publicKeyBase64, signatureBase64, canonicalString);
 }
 
-async function signDetachedBase64(privateKey: CryptoKey, payload: string): Promise<string> {
-  const signature = await getSubtleCrypto().sign('Ed25519', privateKey, toArrayBuffer(utf8(payload)));
-  return encodeBase64(new Uint8Array(signature));
-}
-
-async function verifyDetachedSignature(
-  publicKeyBase64: string,
-  payload: string,
-  signatureBase64: string
-): Promise<boolean> {
-  const normalizedPublicKey = publicKeyBase64.replace(/\s+/g, '');
-  const normalizedSignature = signatureBase64.replace(/\s+/g, '');
-  const publicKeyBytes = decodeBase64(publicKeyBase64);
-  const signatureBytes = decodeBase64(signatureBase64);
-  if (!publicKeyBytes || !signatureBytes || publicKeyBytes.length < 32) {
-    return false;
+/**
+ * dotluku "Signature Algorithm Profile (ML-DSA-65)": a device-signed record (or envelope) must
+ * be ML-DSA-65 throughout. Returns RECORD_ALG_UNSUPPORTED for a declared `alg` other than
+ * ML-DSA-65, a key or signature of another algorithm's size (e.g. legacy Ed25519), or a
+ * record that still carries the removed detached `dac_signature`/`heartbeat_signature`.
+ */
+function recordAlgIssue(record: JsonObject, publicKey: string | undefined, signature: string, where: string): VerificationIssue | null {
+  const reasons: string[] = [];
+  const identity = asJsonObject(record.identity);
+  // The spec requires every device-signed record to declare alg ML-DSA-65; a
+  // missing alg fails closed like a wrong one.
+  if (record.alg !== ML_DSA_65) {
+    reasons.push(record.alg === undefined ? 'alg is missing' : `alg ${JSON.stringify(record.alg)} is not ${ML_DSA_65}`);
   }
-  if (encodeBase64(publicKeyBytes) !== normalizedPublicKey || encodeBase64(signatureBytes) !== normalizedSignature) {
-    return false;
+  if (identity?.alg !== undefined && identity.alg !== ML_DSA_65) {
+    reasons.push(`identity.alg ${JSON.stringify(identity.alg)} is not ${ML_DSA_65}`);
   }
-  try {
-    const key = await getSubtleCrypto().importKey('raw', toArrayBuffer(publicKeyBytes.slice(0, 32)), 'Ed25519', false, ['verify']);
-    return await getSubtleCrypto().verify('Ed25519', key, toArrayBuffer(signatureBytes), toArrayBuffer(utf8(payload)));
-  } catch {
-    return false;
+  for (const [holder, field, label] of [
+    [identity, 'dac_signature', 'identity.dac_signature'],
+    [identity, 'heartbeat_signature', 'identity.heartbeat_signature'],
+    [record, 'attestation_dac_signature', 'attestation_dac_signature'],
+    [record, 'heartbeat_signature', 'heartbeat_signature']
+  ] as const) {
+    if (holder && holder[field] !== undefined && holder[field] !== null) {
+      reasons.push(`it carries the removed detached ${label}`);
+    }
   }
-}
-
-/** Verifies a record's Ed25519 `signature` over its canonical string with the device key. */
-export async function verifyRecordEd25519Signature(publicKeyBase64: string, signatureBase64: string, canonicalString: string): Promise<boolean> {
-  return verifyDetachedSignature(publicKeyBase64, canonicalString, signatureBase64);
-}
-
-async function verifyRecordSignature(
-  publicKeyBase64: string,
-  signatureBase64: string,
-  canonicalString: string
-): Promise<boolean> {
-  return verifyDetachedSignature(publicKeyBase64, canonicalString, signatureBase64);
+  const keyLength = publicKey ? base64DecodedLength(publicKey) : null;
+  if (publicKey && keyLength !== ML_DSA_65_PUBLIC_KEY_BYTES) {
+    reasons.push(keyLength === null
+      ? 'its public key is not base64'
+      : `its public key is ${keyLength} bytes, not a ${ML_DSA_65_PUBLIC_KEY_BYTES}-byte ${ML_DSA_65} key`);
+  }
+  const signatureLength = signature.length > 0 ? base64DecodedLength(signature) : null;
+  if (signatureLength !== null && signatureLength !== ML_DSA_65_SIGNATURE_BYTES) {
+    reasons.push(`its signature is ${signatureLength} bytes, not a ${ML_DSA_65_SIGNATURE_BYTES}-byte ${ML_DSA_65} signature`);
+  }
+  if (reasons.length === 0) return null;
+  return issue('RECORD_ALG_UNSUPPORTED', `Record${where} is not ${ML_DSA_65} evidence: ${reasons.join('; ')}.`, 'critical');
 }
 
 function normalizeRecordBatch(records: JsonObject[]): JsonObject[] {
@@ -476,35 +536,33 @@ function issue(code: string, message: string, criticality: Criticality): Verific
   return { code, message, criticality };
 }
 
-// Genesis record (dotluku spec "Genesis Anchoring"): a native record whose
-// previous_signature is the canonical base64 of exactly 32 bytes carries
-// SHA-256 of the device's raw Ed25519 public key instead of a 64-byte
-// predecessor signature. That value must match the record's public key, and
-// genesis_hash when present. The key survives DAC reissue.
+// Genesis record (dotluku "Genesis Anchoring"): a native record is the Genesis Record iff its
+// previous_signature equals base64(SHA-256(raw 1952-byte ML-DSA-65 public key)); every link is
+// 32 bytes, so a Genesis Record is identified by this equality, never by length. genesis_hash,
+// when present on it, must be that same value. The anchor survives DAC reissue.
+// `firstForDevice`: the first native record for the device in this archive (or an envelope),
+// which cannot be evaluated at all without a valid key.
 async function genesisRecordIssue(
   previousSignature: string,
   genesisHash: string,
   publicKeyBase64: string | null | undefined,
-  deviceId: string
+  deviceId: string,
+  firstForDevice: boolean
 ): Promise<VerificationIssue | null> {
-  const previous = decodeBase64(previousSignature);
-  if (!previous || previous.length !== 32 || encodeBase64(previous) !== previousSignature) {
+  const anchor = publicKeyBase64 ? await genesisLinkForPublicKey(publicKeyBase64) : null;
+  if (!anchor) {
+    return firstForDevice
+      ? issue('GENESIS_HASH_MISMATCH', `First record for device ${deviceId} cannot be anchored: device public key missing or not a 1952-byte ML-DSA-65 key.`, 'critical')
+      : null;
+  }
+  if (previousSignature !== anchor) {
     return null;
-  }
-  const publicKey = publicKeyBase64 ? decodeBase64(publicKeyBase64) : null;
-  if (!publicKey || publicKey.length !== 32) {
-    return issue('GENESIS_HASH_MISMATCH', `Genesis record for device ${deviceId} cannot be anchored: device public key missing or invalid.`, 'critical');
-  }
-  const digest = new Uint8Array(await getSubtleCrypto().digest('SHA-256', toArrayBuffer(publicKey)));
-  if (encodeBase64(digest) !== previousSignature) {
-    return issue('GENESIS_HASH_MISMATCH', `Genesis record for device ${deviceId} has previous_signature that does not match the SHA-256 of its public key.`, 'critical');
   }
   if (genesisHash.length > 0 && genesisHash !== previousSignature) {
     return issue('GENESIS_HASH_MISMATCH', `Genesis record for device ${deviceId} has genesis_hash that does not match previous_signature.`, 'critical');
   }
   return null;
 }
-
 
 function isAuxRecordType(recordType: string | undefined): boolean {
   return recordType === 'attachment' || recordType === 'location' || recordType === 'custody';
@@ -818,6 +876,20 @@ function firmwareMissingIssue(record: JsonObject, recordType: string, where: str
   return issue('RECORD_FIRMWARE_MISSING', `Record type ${recordType}${where} does not carry a signed firmware version.`, 'warning');
 }
 
+/**
+ * dotluku "Identity Binding Suffix": every device-signed canonical string ends with
+ * `:{identity.dac_serial}:{identity.slac_serial}:{identity.last_sync_utc}` (empty component
+ * when absent), so the single record signature binds the DAC/SLAC identity it was made under.
+ */
+function identityBindingSuffix(record: JsonObject): string[] {
+  const identity = asJsonObject(record.identity) ?? {};
+  return [
+    asString(identity.dac_serial) ?? '',
+    asString(identity.slac_serial) ?? '',
+    formatCanonicalField(identity.last_sync_utc, 'int')
+  ];
+}
+
 function recomputeScanCanonicalString(record: JsonObject, deviceId: string, publicKey: string): string | null {
   const payload = asJsonObject(record.payload) ?? {};
   const profile = asString(payload.profile);
@@ -834,7 +906,7 @@ function recomputeScanCanonicalString(record: JsonObject, deviceId: string, publ
   const content = buildSortedContentString(payload, contentFields);
   const metrics = formatCanonicalField(payload.metrics, 'floatArray');
   const previousSignature = asString(record.previous_signature) ?? '';
-  return [deviceId, publicKey, 'scan', id, ctr, timestampUtc, uptimeUs, profile, nonce, firmware, content, metrics, previousSignature].join(
+  return [deviceId, publicKey, 'scan', id, ctr, timestampUtc, uptimeUs, profile, nonce, firmware, content, metrics, previousSignature, ...identityBindingSuffix(record)].join(
     ':'
   );
 }
@@ -858,7 +930,7 @@ function recomputeEnvironmentCanonicalString(record: JsonObject, deviceId: strin
   if (nonce) fieldKinds.nonce = 'string';
   const content = buildSortedContentString(contentSource, fieldKinds);
   const previousSignature = asString(record.previous_signature) ?? '';
-  return [deviceId, publicKey, 'environment', id, ctr, timestampUtc, uptimeUs, ...firmwareSlot(payload), content, previousSignature].join(':');
+  return [deviceId, publicKey, 'environment', id, ctr, timestampUtc, uptimeUs, ...firmwareSlot(payload), content, previousSignature, ...identityBindingSuffix(record)].join(':');
 }
 
 function recomputeBiometricCanonicalString(record: JsonObject, deviceId: string, publicKey: string): string {
@@ -874,7 +946,7 @@ function recomputeBiometricCanonicalString(record: JsonObject, deviceId: string,
   const firmware = asString(payload.firmware) ?? '';
   const content = buildSortedContentString(payload, BIOMETRIC_CONTENT_FIELDS);
   const previousSignature = asString(record.previous_signature) ?? '';
-  return [deviceId, publicKey, 'biometric', eventId, ctr, timestampUtc, uptimeUs, firmware, content, previousSignature].join(':');
+  return [deviceId, publicKey, 'biometric', eventId, ctr, timestampUtc, uptimeUs, firmware, content, previousSignature, ...identityBindingSuffix(record)].join(':');
 }
 
 function recomputeAttachmentCanonicalString(record: JsonObject, deviceId: string, publicKey: string): string {
@@ -884,7 +956,7 @@ function recomputeAttachmentCanonicalString(record: JsonObject, deviceId: string
   const timestampUtc = formatCanonicalField(record.timestamp_utc, 'int');
   const content = buildSortedContentString(record, ATTACHMENT_CONTENT_FIELDS);
   const externalSignature = asString(asJsonObject(record.external_identity)?.signature) ?? '';
-  return [parentSignature, deviceId, publicKey, 'attachment', id, parentId, timestampUtc, ...firmwareSlot(record), content, externalSignature].join(':');
+  return [parentSignature, deviceId, publicKey, 'attachment', id, parentId, timestampUtc, ...firmwareSlot(record), content, externalSignature, ...identityBindingSuffix(record)].join(':');
 }
 
 function recomputeLocationCanonicalString(record: JsonObject, deviceId: string, publicKey: string): string {
@@ -893,7 +965,7 @@ function recomputeLocationCanonicalString(record: JsonObject, deviceId: string, 
   const timestampUtc = formatCanonicalField(record.timestamp_utc, 'int');
   const content = buildSortedContentString(record, LOCATION_CONTENT_FIELDS);
   const externalSignature = asString(asJsonObject(record.external_identity)?.signature) ?? '';
-  return [parentSignature, deviceId, publicKey, 'location', parentId, timestampUtc, ...firmwareSlot(record), content, externalSignature].join(':');
+  return [parentSignature, deviceId, publicKey, 'location', parentId, timestampUtc, ...firmwareSlot(record), content, externalSignature, ...identityBindingSuffix(record)].join(':');
 }
 
 function recomputeCustodyCanonicalString(record: JsonObject, deviceId: string, publicKey: string): string {
@@ -904,7 +976,7 @@ function recomputeCustodyCanonicalString(record: JsonObject, deviceId: string, p
   const payload = asJsonObject(record.payload) ?? {};
   const content = buildSortedContentString(payload, CUSTODY_CONTENT_FIELDS);
   const externalSignature = asString(asJsonObject(record.external_identity)?.signature) ?? '';
-  return [parentSignature, deviceId, publicKey, 'custody', id, parentId, timestampUtc, ...firmwareSlot(record), content, externalSignature].join(':');
+  return [parentSignature, deviceId, publicKey, 'custody', id, parentId, timestampUtc, ...firmwareSlot(record), content, externalSignature, ...identityBindingSuffix(record)].join(':');
 }
 
 /**
@@ -1086,9 +1158,9 @@ interface JwsVerifyResult {
 /**
  * Native verification for JWS compact serialization (`header.payload.signature`,
  * base64url, 3 dot-separated parts), supporting `alg: "EdDSA"` (Ed25519) and
- * `alg: "ES256"` (ECDSA P-256 / SHA-256). Reuses exactly the WebCrypto
- * `Ed25519`/`ECDSA P-256` primitives already used throughout this file and
- * `attestation.ts` — no new crypto dependency.
+ * `alg: "ES256"` (ECDSA P-256 / SHA-256) via WebCrypto. These are the
+ * provider's own algorithms for a third-party artifact (dotluku "Out of
+ * scope"), never a LukuID signature.
  *
  * Operates on the preserved original bytes directly, per LUKU.md's "Signed or
  * opaque provider formats" rule — never on `response.data`. The verification
@@ -1331,7 +1403,7 @@ async function evaluateVerificationRecord(
         'critical'
       ));
     }
-    if (caAlg !== 'ED25519') {
+    if (caAlg !== ML_DSA_65) {
       collectorAttestationVerified = false;
       issues.push(issue(
         'RECORD_VERIFICATION_COLLECTOR_ATTESTATION_ALG_UNSUPPORTED',
@@ -1585,6 +1657,116 @@ function applyExportOptionsToManifestExtra(
   return extra;
 }
 
+interface IdentityBindingContext {
+  record: JsonObject;
+  deviceId: string;
+  publicKey: string;
+  vendor: string | undefined;
+  /** PEM DAC chain (record-level identity certificates override the block/envelope ones). */
+  dacChain: string;
+  /** PEM SLAC chain (record-level identity certificates override the block/envelope ones). */
+  slacChain: string;
+  /** Record time for LAST_SYNC_AFTER_RECORD. */
+  timestamp: number | undefined;
+  /** Record time for the SLAC chain validity window, or undefined to skip that window. */
+  slacCreated: number | undefined;
+  /**
+   * Native records and collector-attested `verification` records must be DAC/SLAC bound;
+   * auxiliary records are checked only when they bind a serial.
+   */
+  requiresBinding: boolean;
+  trustProfile: string;
+  revocationManager: RevocationManager | undefined;
+  testOnlyTrustedRootsPem: string[] | undefined;
+}
+
+/**
+ * dotluku "Identity Binding Suffix": the record signature binds `identity.dac_serial`,
+ * `identity.slac_serial` and `identity.last_sync_utc`; this checks that those bound values
+ * belong to this device. DAC: chain valid (ML-DSA-65, pinned root, profile OU, DAC anchor
+ * time), leaf key == record key, leaf serial == dac_serial, else ATTESTATION_FAILED. SLAC:
+ * chain valid, leaf key == record key, leaf serial == slac_serial, trusted time present and
+ * not after the record, else HEARTBEAT_VERIFICATION_FAILED. A bound serial without its chain
+ * is *_CHAIN_MISSING. There are no detached DAC/heartbeat signatures any more.
+ */
+async function identityBindingIssues(context: IdentityBindingContext): Promise<VerificationIssue[]> {
+  const issues: VerificationIssue[] = [];
+  const { deviceId, requiresBinding } = context;
+  const identity = asJsonObject(context.record.identity);
+  const dacSerial = asString(identity?.dac_serial) ?? '';
+  const slacSerial = asString(identity?.slac_serial) ?? '';
+  const lastSyncUtc = asNumber(identity?.last_sync_utc);
+
+  if (context.dacChain.length === 0) {
+    issues.push(issue('ATTESTATION_CHAIN_MISSING', `Missing DAC attestation chain for device ${deviceId}.`, 'warning'));
+    if (requiresBinding && dacSerial.length === 0) {
+      issues.push(issue('ATTESTATION_FAILED', `Device ${deviceId} failed DAC attestation: record binds no dac_serial and carries no DAC chain`, 'critical'));
+    }
+  } else if (requiresBinding || dacSerial.length > 0) {
+    if (dacSerial.length === 0) {
+      issues.push(issue('ATTESTATION_FAILED', `Device ${deviceId} failed DAC attestation: record binds no identity.dac_serial`, 'critical'));
+    } else {
+      const result = await verifyDeviceAttestation({
+        id: deviceId,
+        key: context.publicKey,
+        dacSerial,
+        vendor: context.vendor,
+        certificateChain: context.dacChain,
+        trustProfile: context.trustProfile,
+        testOnlyTrustedRootsPem: context.testOnlyTrustedRootsPem
+      }, context.revocationManager);
+      if (!result.ok) {
+        if (result.algUnsupported) {
+          issues.push(issue('RECORD_ALG_UNSUPPORTED', `Device ${deviceId} DAC chain is not ${ML_DSA_65}: ${result.reason ?? 'unknown error'}`, 'critical'));
+        }
+        issues.push(issue('ATTESTATION_FAILED', `Device ${deviceId} failed DAC attestation: ${result.reason ?? 'unknown error'}`, 'critical'));
+      }
+    }
+  }
+
+  const slacBound = slacSerial.length > 0 || lastSyncUtc !== undefined;
+  if (context.slacChain.length === 0) {
+    if (slacBound) {
+      issues.push(issue('HEARTBEAT_CHAIN_MISSING', `Missing SLAC heartbeat chain for device ${deviceId}.`, 'warning'));
+    }
+  } else if (requiresBinding || slacBound) {
+    if (slacSerial.length === 0) {
+      issues.push(issue('HEARTBEAT_VERIFICATION_FAILED', `Device ${deviceId} failed SLAC heartbeat verification: record binds no identity.slac_serial`, 'critical'));
+    } else if (lastSyncUtc === undefined || lastSyncUtc <= 0) {
+      issues.push(issue('HEARTBEAT_VERIFICATION_FAILED', `Device ${deviceId} failed SLAC heartbeat verification: Missing trusted heartbeat timestamp`, 'critical'));
+    } else if (context.timestamp !== undefined && lastSyncUtc > context.timestamp) {
+      issues.push(issue('LAST_SYNC_AFTER_RECORD', `Device ${deviceId} reports last_sync_utc ${lastSyncUtc} after record timestamp ${context.timestamp}.`, 'critical'));
+    } else {
+      const result = await verifyHeartbeatAttestation({
+        id: deviceId,
+        key: context.publicKey,
+        slacSerial,
+        lastSyncUtc,
+        certificateChain: context.slacChain,
+        created: context.slacCreated,
+        trustProfile: context.trustProfile,
+        testOnlyTrustedRootsPem: context.testOnlyTrustedRootsPem
+      }, context.revocationManager);
+      if (!result.ok) {
+        if (result.algUnsupported) {
+          issues.push(issue('RECORD_ALG_UNSUPPORTED', `Device ${deviceId} SLAC chain is not ${ML_DSA_65}: ${result.reason ?? 'unknown error'}`, 'critical'));
+        }
+        issues.push(issue('HEARTBEAT_VERIFICATION_FAILED', `Device ${deviceId} failed SLAC heartbeat verification: ${result.reason ?? 'unknown error'}`, 'critical'));
+      }
+    }
+  }
+  return issues;
+}
+
+/** PEM chain from base64 DER certificates, leaf first; empty when there is no leaf. */
+function pemChain(leaf: string | null | undefined, ...issuers: Array<string | null | undefined>): string {
+  if (!pemFromDerBase64(leaf)) return '';
+  return [leaf, ...issuers]
+    .map((value) => pemFromDerBase64(value))
+    .filter((value): value is string => Boolean(value))
+    .join('');
+}
+
 function hasCriticalIssues(issues: VerificationIssue[]): boolean {
   return issues.some((entry) => entry.criticality === 'critical');
 }
@@ -1774,108 +1956,37 @@ export class LukuFile {
       issues.push(issue('GENESIS_HASH_MISMATCH', `Genesis record (ctr=0) for device ${deviceId ?? 'unknown'} has previous_signature that does not match genesis_hash.`, 'critical'));
     }
     if (!isNonChainAdvancing) {
-      const genesisIssue = await genesisRecordIssue(previousSignature, genesisHash, publicKey, deviceId ?? 'unknown');
+      const genesisIssue = await genesisRecordIssue(previousSignature, genesisHash, publicKey, deviceId ?? 'unknown', true);
       if (genesisIssue) issues.push(genesisIssue);
     }
 
+    const algIssue = verificationSkipsDeviceSignature ? null : recordAlgIssue(envelope, publicKey, signature, '');
+    if (algIssue) issues.push(algIssue);
+
     if (!allowUntrustedRoots && !verificationSkipsDeviceSignature) {
       const identity = asJsonObject(envelope.identity);
-      let attestationChain = '';
-      
-      const dac = asString(envelope.attestation_dac_der) ?? asString(identity?.dac_der) ?? asString(identity?.attestation_dac_der);
-      const man = asString(envelope.attestation_manufacturer_der) ?? asString(identity?.attestation_manufacturer_der);
-      const int = asString(envelope.attestation_intermediate_der) ?? asString(identity?.attestation_intermediate_der);
-
-      if (dac) {
-        attestationChain = [
-          pemFromDerBase64(dac),
-          pemFromDerBase64(man),
-          pemFromDerBase64(int)
-        ]
-          .filter((value): value is string => Boolean(value))
-          .join('');
-      }
-
-      const attestationSignature =
-        asString(envelope.attestation_dac_signature) ??
-        asString(identity?.dac_signature) ??
-        '';
-
-      if (attestationChain.length === 0) {
-        issues.push(issue('ATTESTATION_CHAIN_MISSING', `Missing DAC attestation chain for device ${deviceId ?? 'unknown'}.`, 'warning'));
-        if (attestationSignature.length === 0) {
-          issues.push(issue('ATTESTATION_FAILED', `Device ${deviceId ?? 'unknown'} failed DAC attestation: attestationSig missing`, 'critical'));
-        }
-      } else if (attestationSignature.length === 0) {
-        issues.push(issue('ATTESTATION_FAILED', `Device ${deviceId ?? 'unknown'} failed DAC attestation: attestationSig missing`, 'critical'));
-      } else {
-        const attestationResult = await verifyDeviceAttestation({
-          id: deviceId ?? 'unknown',
-          key: publicKey ?? '',
-          attestationSig: attestationSignature,
-          ctr: counter,
-          vendor: vendor,
-          recordId: attestationRecordId,
-          certificateChain: attestationChain,
-          trustProfile
-        }, revocationManager);
-        if (!attestationResult.ok) {
-          issues.push(issue('ATTESTATION_FAILED', `Device ${deviceId ?? 'unknown'} failed DAC attestation: ${attestationResult.reason ?? 'unknown error'}`, 'critical'));
-        }
-      }
-
-      // Check Heartbeat (SLAC)
-      const slac = asString(envelope.heartbeat_slac_der) ?? asString(identity?.hb_slac_der) ?? asString(identity?.heartbeat_slac_der);
-      const hbMan = asString(envelope.heartbeat_der) ?? asString(identity?.hb_der) ?? asString(identity?.heartbeat_der);
-      const hbInt = asString(envelope.heartbeat_intermediate_der) ?? asString(identity?.hb_intermediate_der) ?? asString(identity?.heartbeat_intermediate_der);
-
-      if (slac) {
-        const slacChain = [
-          pemFromDerBase64(slac),
-          pemFromDerBase64(hbMan),
-          pemFromDerBase64(hbInt)
-        ]
-          .filter((value): value is string => Boolean(value))
-          .join('');
-
-        if (slacChain.length > 0) {
-          const chainResult = await validateCertificateChain({
-            certificateChain: slacChain,
-            created: skipCertificateTemporalChecks ? undefined : timestamp,
-            trustProfile
-          }, revocationManager);
-          if (!chainResult.ok) {
-            issues.push(issue('ATTESTATION_FAILED', `Device ${deviceId ?? 'unknown'} failed SLAC (heartbeat) attestation: ${chainResult.reason ?? 'unknown error'}`, 'critical'));
-          } else if (publicKey && chainResult.certSpkis?.[0] && !spkiMatchesEd25519PublicKey(chainResult.certSpkis[0], publicKey)) {
-            issues.push(issue('ATTESTATION_FAILED', `Device ${deviceId ?? 'unknown'} failed SLAC (heartbeat) attestation: SLAC leaf public key does not match envelope public_key`, 'critical'));
-          } else {
-            const slacSignature = asString(envelope.heartbeat_signature) ?? asString(identity?.heartbeat_signature) ?? '';
-            if (slacSignature.length > 0) {
-              const lastSyncUtc = asNumber(identity?.last_sync_utc) ?? asNumber(envelope.last_sync_utc);
-              if (lastSyncUtc === undefined || lastSyncUtc <= 0) {
-                issues.push(issue('ATTESTATION_FAILED', `Device ${deviceId ?? 'unknown'} failed SLAC (heartbeat) attestation: Missing trusted heartbeat timestamp`, 'critical'));
-              } else if (timestamp !== undefined && lastSyncUtc > timestamp) {
-                issues.push(issue('LAST_SYNC_AFTER_RECORD', `Device ${deviceId ?? 'unknown'} reports last_sync_utc ${lastSyncUtc} after record timestamp ${timestamp}.`, 'critical'));
-              } else {
-                const slacResult = await verifyHeartbeatAttestation({
-                  id: deviceId ?? 'unknown',
-                  heartbeatSig: slacSignature,
-                  lastSyncUtc,
-                  ctr: counter,
-                  recordId: attestationRecordId,
-                  certificateChain: slacChain,
-                  trustProfile
-                }, revocationManager);
-                if (!slacResult.ok) {
-                  issues.push(issue('ATTESTATION_FAILED', `Device ${deviceId ?? 'unknown'} failed SLAC (heartbeat) attestation: ${slacResult.reason ?? 'unknown error'}`, 'critical'));
-                }
-              }
-            } else {
-              issues.push(issue('ATTESTATION_FAILED', `Device ${deviceId ?? 'unknown'} failed SLAC (heartbeat) attestation: heartbeatSig missing`, 'critical'));
-            }
-          }
-        }
-      }
+      issues.push(...await identityBindingIssues({
+        record: envelope,
+        deviceId: deviceId ?? 'unknown',
+        publicKey: publicKey ?? '',
+        vendor,
+        dacChain: pemChain(
+          asString(envelope.attestation_dac_der) ?? asString(identity?.dac_der) ?? asString(identity?.attestation_dac_der),
+          asString(envelope.attestation_manufacturer_der) ?? asString(identity?.attestation_manufacturer_der),
+          asString(envelope.attestation_intermediate_der) ?? asString(identity?.attestation_intermediate_der)
+        ),
+        slacChain: pemChain(
+          asString(envelope.heartbeat_slac_der) ?? asString(identity?.hb_slac_der) ?? asString(identity?.heartbeat_slac_der) ?? asString(identity?.slac_der),
+          asString(envelope.heartbeat_der) ?? asString(identity?.hb_der) ?? asString(identity?.heartbeat_der),
+          asString(envelope.heartbeat_intermediate_der) ?? asString(identity?.hb_intermediate_der) ?? asString(identity?.heartbeat_intermediate_der)
+        ),
+        timestamp,
+        slacCreated: skipCertificateTemporalChecks ? undefined : timestamp,
+        requiresBinding: !isAuxRecord,
+        trustProfile,
+        revocationManager,
+        testOnlyTrustedRootsPem: options.testOnlyTrustedRootsPem
+      }));
     }
 
     const recomputedCanonical = publicKey && deviceId ? recomputeRecordCanonicalString(envelope, recordType, deviceId, publicKey) : null;
@@ -1904,7 +2015,7 @@ export class LukuFile {
       issues.push(issue('RECORD_CANONICAL_MISSING', `Record type ${recordType} does not include a canonical_string.`, 'critical'));
     } else if (signature.length === 0) {
       issues.push(issue('RECORD_SIGNATURE_MISSING', `Record type ${recordType} is missing a signature.`, 'critical'));
-    } else if (publicKey) {
+    } else if (publicKey && !algIssue) {
       const verified = await verifyRecordSignature(publicKey, signature, canonicalForSignature);
       if (!verified) {
         issues.push(issue('RECORD_SIGNATURE_INVALID', `Invalid signature for record type ${recordType}.`, 'critical'));
@@ -2024,7 +2135,8 @@ export class LukuFile {
     const blocks: LukuBlock[] = [];
     let previousBlockHash: string | null = null;
     let currentBatch: JsonObject[] = [];
-    let lastSignature: string | undefined;
+    // Signature Digest Link of the last native record in the current block.
+    let lastLink: string | undefined;
     let lastNativeTimestampUtc: number | undefined;
 
     const flushCurrentBatch = async (): Promise<void> => {
@@ -2045,7 +2157,7 @@ export class LukuFile {
       previousBlockHash = block.block_hash;
       blocks.push(block);
       currentBatch = [];
-      lastSignature = undefined;
+      lastLink = undefined;
       lastNativeTimestampUtc = undefined;
     };
 
@@ -2058,7 +2170,7 @@ export class LukuFile {
 
       let shouldSplit = false;
       if (!isNonChainAdvancing) {
-        if (lastSignature && previousSignature && previousSignature.length > 0 && previousSignature !== lastSignature) {
+        if (lastLink && previousSignature && previousSignature.length > 0 && previousSignature !== lastLink) {
           shouldSplit = true;
         }
 
@@ -2080,7 +2192,7 @@ export class LukuFile {
 
       if (!isNonChainAdvancing) {
         if (signature && signature.length > 0) {
-          lastSignature = signature;
+          lastLink = (await signatureDigestLink(signature)) ?? undefined;
         }
         if (timestampUtc !== undefined) {
           lastNativeTimestampUtc = timestampUtc;
@@ -2129,8 +2241,6 @@ export class LukuFile {
     }
 
     const blocksRaw = `${normalizedBlocks.map((block) => JSON.stringify(block)).join('\n')}\n`;
-    const exporterPublicKey = signer.publicKeyBase64
-      ?? (signer.publicKey ? await exportPublicKeyBase64(signer.publicKey) : undefined);
 
     const manifest: LukuManifest = {
       type: 'LukuArchive',
@@ -2141,15 +2251,12 @@ export class LukuFile {
       ...applyExportOptionsToManifestExtra(manifestExtra, options)
     };
 
-    if (!manifest.exporter_public_key && exporterPublicKey) {
-      manifest.exporter_public_key = exporterPublicKey;
-    }
-    if (!manifest.exporter_alg) {
-      manifest.exporter_alg = 'ED25519';
-    }
+    // The exporter key always describes itself, so any third party can check manifest.sig.
+    manifest.exporter_public_key = exporterPublicKeyBase64(signer);
+    manifest.exporter_alg = ML_DSA_65;
 
     const manifestRaw = JSON.stringify(manifest, null, 2);
-    const manifestSig = await signDetachedBase64(signer.privateKey, manifestRaw);
+    const manifestSig = signManifest(signer, manifestRaw);
     const sealsRaw = await createSelfSealFile(manifestRaw);
     return new LukuFile({
       manifest,
@@ -2269,9 +2376,11 @@ export class LukuFile {
     const blocksRaw = `${this.blocks.map((block) => JSON.stringify(block)).join('\n')}\n`;
     this.manifest.blocks_hash = await sha256Hex(utf8(blocksRaw));
     this.manifest.created_at_utc = timestampUtc;
+    this.manifest.exporter_public_key = exporterPublicKeyBase64(signer);
+    this.manifest.exporter_alg = ML_DSA_65;
     this.manifestRaw = JSON.stringify(this.manifest, null, 2);
     this.blocksRaw = blocksRaw;
-    this.manifestSig = await signDetachedBase64(signer.privateKey, this.manifestRaw);
+    this.manifestSig = signManifest(signer, this.manifestRaw);
     this.sealsRaw = await createSelfSealFile(this.manifestRaw);
   }
 
@@ -2328,9 +2437,11 @@ export class LukuFile {
     const blocksRaw = `${this.blocks.map((block) => JSON.stringify(block)).join('\n')}\n`;
     this.manifest.blocks_hash = await sha256Hex(utf8(blocksRaw));
     this.manifest.created_at_utc = timestampUtc;
+    this.manifest.exporter_public_key = exporterPublicKeyBase64(signer);
+    this.manifest.exporter_alg = ML_DSA_65;
     this.manifestRaw = JSON.stringify(this.manifest, null, 2);
     this.blocksRaw = blocksRaw;
-    this.manifestSig = await signDetachedBase64(signer.privateKey, this.manifestRaw);
+    this.manifestSig = signManifest(signer, this.manifestRaw);
     this.sealsRaw = await createSelfSealFile(this.manifestRaw);
   }
 
@@ -2382,13 +2493,15 @@ export class LukuFile {
       issues.push(issue('MANIFEST_SIGNATURE_MISSING', 'The manifest.sig file is empty or missing.', 'critical'));
     } else {
       const exporterPublicKey = asString(this.manifest.exporter_public_key);
-      if (!exporterPublicKey) {
+      const exporterAlg = this.manifest.exporter_alg;
+      if (exporterAlg !== undefined && exporterAlg !== ML_DSA_65) {
+        issues.push(issue('RECORD_ALG_UNSUPPORTED', `manifest.json exporter_alg ${JSON.stringify(exporterAlg)} is not ${ML_DSA_65}; manifest.sig cannot be verified.`, 'critical'));
+      } else if (!exporterPublicKey) {
         issues.push(issue('EXPORTER_KEY_MISSING', 'Archive does not publish an exporter_public_key; manifest/block signatures cannot be checked offline.', 'warning'));
-      } else {
-        const valid = await verifyDetachedSignature(exporterPublicKey, this.manifestRaw, this.manifestSig);
-        if (!valid) {
-          issues.push(issue('MANIFEST_SIGNATURE_INVALID', 'The manifest signature does not verify against the exporter key.', 'critical'));
-        }
+      } else if (!decodeMlDsa65PublicKey(exporterPublicKey)) {
+        issues.push(issue('RECORD_ALG_UNSUPPORTED', `manifest.json exporter_public_key is not a raw ${ML_DSA_65_PUBLIC_KEY_BYTES}-byte ${ML_DSA_65} key; manifest.sig cannot be verified.`, 'critical'));
+      } else if (!verifyMlDsa65(exporterPublicKey, this.manifestSig, this.manifestRaw)) {
+        issues.push(issue('MANIFEST_SIGNATURE_INVALID', 'The manifest signature does not verify against the exporter key.', 'critical'));
       }
     }
 
@@ -2446,14 +2559,14 @@ export class LukuFile {
     const continuityTypes = ['environment'];
 
     for (const block of this.blocks) {
-      const lastSignatures = new Map<string, string>();
-      const blockDacChain = [
-        pemFromDerBase64(block.attestation_dac_der),
-        pemFromDerBase64(block.attestation_manufacturer_der),
-        pemFromDerBase64(block.attestation_intermediate_der)
-      ]
-        .filter((value): value is string => Boolean(value))
-        .join('');
+      // Signature Digest Link of the last native record per device in this block.
+      const lastLinks = new Map<string, string>();
+      const blockDacChain = pemChain(block.attestation_dac_der, block.attestation_manufacturer_der, block.attestation_intermediate_der);
+      const blockSlacChain = pemChain(block.heartbeat_slac_der, block.heartbeat_der, block.heartbeat_intermediate_der);
+      const legacyBlock = block as unknown as JsonObject;
+      if ((legacyBlock.attestation_dac_signature ?? null) !== null || (legacyBlock.heartbeat_signature ?? null) !== null) {
+        issues.push(issue('RECORD_ALG_UNSUPPORTED', `Block ${block.block_id} carries a removed detached attestation_dac_signature/heartbeat_signature; ${ML_DSA_65} records bind their identity in the record signature.`, 'critical'));
+      }
 
       for (const record of block.batch) {
         const recordType = asString(record.type) ?? 'unknown';
@@ -2482,20 +2595,24 @@ export class LukuFile {
         const attestationRecordId = recordAttestationId(record);
         const genesisHash = asString(payload?.genesis_hash) ?? '';
 
+        let firstForDevice = false;
         if (!isNonChainAdvancing && !seenDevices.has(deviceId)) {
           seenDevices.add(deviceId);
+          firstForDevice = true;
           if (counter === 0 && genesisHash.length > 0 && previousSignature !== genesisHash) {
             issues.push(issue('GENESIS_HASH_MISMATCH', `Genesis record (ctr=0) for device ${deviceId} has previous_signature that does not match genesis_hash.`, 'critical'));
           }
         }
         if (!isNonChainAdvancing) {
-          const genesisIssue = await genesisRecordIssue(previousSignature, genesisHash, publicKey, deviceId);
+          const genesisIssue = await genesisRecordIssue(previousSignature, genesisHash, publicKey, deviceId, firstForDevice);
           if (genesisIssue) issues.push(genesisIssue);
         }
 
         if (!isNonChainAdvancing) {
-          const lastSignature = lastSignatures.get(deviceId);
-          if (lastSignature && previousSignature !== lastSignature) {
+          // Signature Digest Link: previous_signature must be base64(SHA-256(raw signature))
+          // of the preceding native record, never the signature text itself.
+          const lastLink = lastLinks.get(deviceId);
+          if (lastLink !== undefined && previousSignature !== lastLink) {
             issues.push(issue('RECORD_CHAIN_BROKEN', `Record chain broken for device ${deviceId} at record type ${recordType}.`, 'critical'));
           }
           const lastCounter = lastCounters.get(deviceId);
@@ -2526,91 +2643,27 @@ export class LukuFile {
           }
         }
 
-        if (!allowUntrustedRoots) {
+        const algIssue = verificationSkipsDeviceSignature ? null : recordAlgIssue(record, publicKey, signature, ` on device ${deviceId}`);
+        if (algIssue) issues.push(algIssue);
+
+        if (!allowUntrustedRoots && !verificationSkipsDeviceSignature) {
           const identity = asJsonObject(record.identity);
-          let attestationChain = blockDacChain;
-          if (identity) {
-            const recordLevelDac = pemFromDerBase64(asString(identity.dac_der));
-            if (recordLevelDac) {
-              attestationChain = [
-                recordLevelDac,
-                pemFromDerBase64(asString(identity.attestation_manufacturer_der)),
-                pemFromDerBase64(asString(identity.attestation_intermediate_der))
-              ]
-                .filter((value): value is string => Boolean(value))
-                .join('');
-            }
-          }
-          const attestationSignature =
-            asString(identity?.dac_signature) ??
-            '';
-
-          if (attestationChain.length === 0) {
-            issues.push(issue('ATTESTATION_CHAIN_MISSING', `Missing DAC attestation chain for device ${deviceId}.`, 'warning'));
-            if (!isAuxRecord && !verificationSkipsDeviceSignature && attestationSignature.length === 0) {
-              issues.push(issue('ATTESTATION_FAILED', `Device ${deviceId} failed DAC attestation: attestationSig missing`, 'critical'));
-            }
-          } else if ((!isAuxRecord && !verificationSkipsDeviceSignature) || attestationSignature.length > 0) {
-            const result = await verifyDeviceAttestation({
-              id: deviceId,
-              key: publicKey,
-              attestationSig: attestationSignature,
-              ctr: counter,
-              vendor: vendor,
-              recordId: attestationRecordId,
-              certificateChain: attestationChain,
-              trustProfile
-            }, revocationManager);
-            if (!result.ok) {
-              issues.push(issue('ATTESTATION_FAILED', `Device ${deviceId} failed DAC attestation: ${result.reason ?? 'unknown error'}`, 'critical'));
-            }
-          }
-
-          // Heartbeat (SLAC) Verification
-          let heartbeatChain = [
-            pemFromDerBase64(block.heartbeat_slac_der),
-            pemFromDerBase64(block.heartbeat_der),
-            pemFromDerBase64(block.heartbeat_intermediate_der)
-          ]
-            .filter((value): value is string => Boolean(value))
-            .join('');
-
-          if (identity) {
-            const recordLevelSlac = pemFromDerBase64(asString(identity.slac_der));
-            if (recordLevelSlac) {
-              heartbeatChain = [
-                recordLevelSlac,
-                pemFromDerBase64(asString(identity.heartbeat_der)),
-                pemFromDerBase64(asString(identity.heartbeat_intermediate_der))
-              ]
-                .filter((value): value is string => Boolean(value))
-                .join('');
-            }
-          }
-
-          const heartbeatSignature = asString(identity?.heartbeat_signature) ?? '';
-          const lastSyncUtc = asNumber(identity?.last_sync_utc) ?? 0;
-
-          if (heartbeatChain.length === 0) {
-            if (heartbeatSignature.length > 0) {
-              issues.push(issue('HEARTBEAT_CHAIN_MISSING', `Missing SLAC heartbeat chain for device ${deviceId}.`, 'warning'));
-            }
-          } else if (heartbeatSignature.length > 0) {
-            const result = await verifyHeartbeatAttestation({
-              id: deviceId,
-              heartbeatSig: heartbeatSignature,
-              lastSyncUtc,
-              ctr: counter,
-              recordId: attestationRecordId,
-              certificateChain: heartbeatChain,
-              trustProfile
-            }, revocationManager);
-            if (!result.ok) {
-              issues.push(issue('HEARTBEAT_VERIFICATION_FAILED', `Device ${deviceId} failed SLAC heartbeat verification: ${result.reason ?? 'unknown error'}`, 'critical'));
-            }
-          } else if (!isAuxRecord && !verificationSkipsDeviceSignature) {
-            issues.push(issue('HEARTBEAT_VERIFICATION_FAILED', `Device ${deviceId} failed SLAC heartbeat verification: heartbeatSig missing`, 'critical'));
-          }
+          const recordDacChain = pemChain(asString(identity?.dac_der), asString(identity?.attestation_manufacturer_der), asString(identity?.attestation_intermediate_der));
+          const recordSlacChain = pemChain(asString(identity?.slac_der), asString(identity?.heartbeat_der), asString(identity?.heartbeat_intermediate_der));
+          issues.push(...await identityBindingIssues({
+            record,
+            deviceId,
+            publicKey,
+            vendor,
+            dacChain: recordDacChain || blockDacChain,
+            slacChain: recordSlacChain || blockSlacChain,
+            timestamp,
+            slacCreated: undefined,
+            requiresBinding: !isAuxRecord,
+            trustProfile,
+            revocationManager,
+            testOnlyTrustedRootsPem: options.testOnlyTrustedRootsPem
+          }));
         }
 
         const recomputedCanonical = recomputeRecordCanonicalString(record, recordType, deviceId, publicKey);
@@ -2639,7 +2692,7 @@ export class LukuFile {
           issues.push(issue('RECORD_CANONICAL_MISSING', `Record type ${recordType} on device ${deviceId} does not include a canonical_string.`, isCompatAttachment ? 'warning' : 'critical'));
         } else if (signature.length === 0) {
           issues.push(issue('RECORD_SIGNATURE_MISSING', `Record type ${recordType} on device ${deviceId} is missing a signature.`, isCompatAttachment ? 'warning' : 'critical'));
-        } else {
+        } else if (!algIssue) {
           const verified = await verifyRecordSignature(publicKey, signature, canonicalForSignature);
           if (!verified) {
             issues.push(issue('RECORD_SIGNATURE_INVALID', `Invalid signature for record type ${recordType} on device ${deviceId}.`, 'critical'));
@@ -2647,7 +2700,8 @@ export class LukuFile {
         }
 
         if (!isNonChainAdvancing && signature.length > 0) {
-          lastSignatures.set(deviceId, signature);
+          // A malformed signature can never be a valid link target: the next record breaks.
+          lastLinks.set(deviceId, (await signatureDigestLink(signature)) ?? '\u0000invalid-signature');
         }
         if (!isNonChainAdvancing && counter !== undefined) {
           lastCounters.set(deviceId, counter);
@@ -2781,134 +2835,65 @@ export class LukuFile {
     return issues;
     }
 
+  /**
+   * Power-on style self-test of the only algorithms this verifier relies on: ML-DSA-65
+   * (FIPS 204, pure, empty context) and SHA-256. The ML-DSA-65 known answers were derived
+   * from seed 0x00..0x1f and cross-checked against OpenSSL 3.5: key generation and
+   * deterministic signing must reproduce them, the signature must verify, and a changed
+   * message or a flipped signature bit must be rejected.
+   */
   static async selfTest(): Promise<SelfTestResult[]> {
     const results: SelfTestResult[] = [];
+    const hex = async (bytes: Uint8Array): Promise<string> => sha256Hex(bytes);
 
-    // 1. Ed25519 (Sign and Verify)
+    // 1. ML-DSA-65 known-answer tests.
     try {
-      const pair = await crypto.subtle.generateKey({ name: 'Ed25519' }, true, ['sign', 'verify']);
-      const msg = new TextEncoder().encode('abc');
-      let signPassed = false;
-      let sig: ArrayBuffer | undefined;
-      try {
-        sig = await crypto.subtle.sign('Ed25519', (pair as any).privateKey, msg);
-        signPassed = true;
-      } catch (e) {}
-      results.push({ alg: 'Ed25519', operation: 'SIGN', passed: signPassed, id: 'LUKUID-KAT-ED25519-SIGN-01' });
-      
-      let verifyPassed = false;
-      let rejectPassed = false;
-      if (sig) {
-        try {
-            verifyPassed = await crypto.subtle.verify('Ed25519', (pair as any).publicKey, sig, msg);
-            
-            const badMsg = new TextEncoder().encode('abd');
-            const rejected = await crypto.subtle.verify('Ed25519', (pair as any).publicKey, sig, badMsg);
-            rejectPassed = !rejected;
-        } catch (e) {}
+      const seed = Uint8Array.from({ length: 32 }, (_, index) => index);
+      const message = utf8('LUKUID-KAT-ML-DSA-65');
+      const pair = ml_dsa65.keygen(seed);
+      results.push({
+        alg: 'ML-DSA-65',
+        operation: 'KEYGEN',
+        passed: (await hex(pair.publicKey)) === 'd666806e11cee19a7c989f7445f90dd419cf4d2d51db8c0fdb4c0f0a542238c9'
+          && (await hex(pair.secretKey)) === '9f1e24f47795fe50040384e3d6183988047170fa2d866406b70fe0a3f8216063',
+        id: 'LUKUID-KAT-MLDSA65-KEYGEN-01'
+      });
+      const signature = ml_dsa65.sign(message, pair.secretKey, { extraEntropy: false });
+      results.push({
+        alg: 'ML-DSA-65',
+        operation: 'SIGN',
+        passed: signature.length === ML_DSA_65_SIGNATURE_BYTES
+          && (await hex(signature)) === 'dd5fdf658eb483bc82157c47cdafa0bc4ef69f75dd9e7b385c134bc08629f298',
+        id: 'LUKUID-KAT-MLDSA65-SIGN-01'
+      });
+      results.push({ alg: 'ML-DSA-65', operation: 'VERIFY', passed: verifyMlDsa65Raw(pair.publicKey, signature, message), id: 'LUKUID-KAT-MLDSA65-VERIFY-01' });
+      results.push({ alg: 'ML-DSA-65', operation: 'REJECT', passed: !verifyMlDsa65Raw(pair.publicKey, signature, utf8('LUKUID-KAT-ML-DSA-66')), id: 'LUKUID-KAT-MLDSA65-REJECT-MSG-01' });
+      const tampered = signature.slice();
+      tampered[100] ^= 0x01;
+      results.push({ alg: 'ML-DSA-65', operation: 'REJECT', passed: !verifyMlDsa65Raw(pair.publicKey, tampered, message), id: 'LUKUID-KAT-MLDSA65-REJECT-SIG-01' });
+    } catch {
+      for (const [operation, id] of [
+        ['KEYGEN', 'LUKUID-KAT-MLDSA65-KEYGEN-01'],
+        ['SIGN', 'LUKUID-KAT-MLDSA65-SIGN-01'],
+        ['VERIFY', 'LUKUID-KAT-MLDSA65-VERIFY-01'],
+        ['REJECT', 'LUKUID-KAT-MLDSA65-REJECT-MSG-01'],
+        ['REJECT', 'LUKUID-KAT-MLDSA65-REJECT-SIG-01']
+      ] as const) {
+        results.push({ alg: 'ML-DSA-65', operation, passed: false, id });
       }
-      results.push({ alg: 'Ed25519', operation: 'VERIFY', passed: verifyPassed, id: 'LUKUID-KAT-ED25519-VERIFY-01' });
-      results.push({ alg: 'Ed25519', operation: 'REJECT', passed: rejectPassed, id: 'LUKUID-KAT-ED25519-REJECT-01' });
-    } catch (e) {
-      results.push({ alg: 'Ed25519', operation: 'SIGN', passed: false, id: 'LUKUID-KAT-ED25519-SIGN-01' });
-      results.push({ alg: 'Ed25519', operation: 'VERIFY', passed: false, id: 'LUKUID-KAT-ED25519-VERIFY-01' });
-      results.push({ alg: 'Ed25519', operation: 'REJECT', passed: false, id: 'LUKUID-KAT-ED25519-REJECT-01' });
     }
 
-    // 2. P-256 (Sign, Verify, Reject)
+    // 2. SHA-256 (FIPS 180-4 "abc")
     try {
-      const pair = await crypto.subtle.generateKey(
-        { name: 'ECDSA', namedCurve: 'P-256' },
-        true,
-        ['sign', 'verify']
-      );
-      const msg = new TextEncoder().encode('abc');
-      const badMsg = new TextEncoder().encode('abd');
-      
-      let signPassed = false;
-      let sig: ArrayBuffer | undefined;
-      try {
-        sig = await crypto.subtle.sign(
-          { name: 'ECDSA', hash: { name: 'SHA-256' } },
-          pair.privateKey,
-          msg
-        );
-        signPassed = true;
-      } catch (e) {}
-      results.push({ alg: 'P256', operation: 'SIGN', passed: signPassed, id: 'NIST-KAT-P256-SIGN-01' });
-
-      let verifyPassed = false;
-      let rejectPassed = false;
-      if (sig) {
-        try {
-          verifyPassed = await crypto.subtle.verify(
-            { name: 'ECDSA', hash: { name: 'SHA-256' } },
-            pair.publicKey,
-            sig,
-            msg
-          );
-          
-          const rejected = await crypto.subtle.verify(
-            { name: 'ECDSA', hash: { name: 'SHA-256' } },
-            pair.publicKey,
-            sig,
-            badMsg
-          );
-          rejectPassed = !rejected;
-        } catch (e) {}
-      }
-      results.push({ alg: 'P256', operation: 'VERIFY', passed: verifyPassed, id: 'NIST-KAT-P256-VERIFY-01' });
-      results.push({ alg: 'P256', operation: 'REJECT', passed: rejectPassed, id: 'NIST-KAT-P256-REJECT-01' });
-    } catch (e) {
-      results.push({ alg: 'P256', operation: 'SIGN', passed: false, id: 'NIST-KAT-P256-SIGN-01' });
-      results.push({ alg: 'P256', operation: 'VERIFY', passed: false, id: 'NIST-KAT-P256-VERIFY-01' });
-      results.push({ alg: 'P256', operation: 'REJECT', passed: false, id: 'NIST-KAT-P256-REJECT-01' });
-    }
-
-    // 3. SHA-256 (FIPS 180-4 "abc")
-    try {
-      const msg = new TextEncoder().encode('abc');
-      const hash = await crypto.subtle.digest('SHA-256', msg);
-      const hex_str = Array.from(new Uint8Array(hash)).map(b => b.toString(16).padStart(2, '0')).join('');
-      const passed = hex_str === 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad';
+      const passed = (await sha256Hex(utf8('abc'))) === 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad';
       results.push({ alg: 'SHA-256', operation: 'HASH', passed, id: 'NIST-KAT-SHA256-01' });
     } catch {
       results.push({ alg: 'SHA-256', operation: 'HASH', passed: false, id: 'NIST-KAT-SHA256-01' });
     }
 
-    // 4. ML-DSA-65 (Sign, Verify, Reject)
-    try {
-      const pair = ml_dsa65.keygen();
-      const msg = new TextEncoder().encode('abc');
-      const badMsg = new TextEncoder().encode('abd');
-      
-      let signPassed = false;
-      let sig: Uint8Array | undefined;
-      try {
-        sig = ml_dsa65.sign(msg, pair.secretKey);
-        signPassed = true;
-      } catch (e) {}
-      results.push({ alg: 'ML-DSA-65', operation: 'SIGN', passed: signPassed, id: 'NIST-KAT-MLDSA-SIGN-01' });
-
-      let verifyPassed = false;
-      let rejectPassed = false;
-      if (sig) {
-        try {
-          verifyPassed = ml_dsa65.verify(sig, msg, pair.publicKey);
-          rejectPassed = !ml_dsa65.verify(sig, badMsg, pair.publicKey);
-        } catch (e) {}
-      }
-      results.push({ alg: 'ML-DSA-65', operation: 'VERIFY', passed: verifyPassed, id: 'NIST-KAT-MLDSA-VERIFY-01' });
-      results.push({ alg: 'ML-DSA-65', operation: 'REJECT', passed: rejectPassed, id: 'NIST-KAT-MLDSA-REJECT-01' });
-    } catch (e) {
-      results.push({ alg: 'ML-DSA-65', operation: 'SIGN', passed: false, id: 'NIST-KAT-MLDSA-SIGN-01' });
-      results.push({ alg: 'ML-DSA-65', operation: 'VERIFY', passed: false, id: 'NIST-KAT-MLDSA-VERIFY-01' });
-      results.push({ alg: 'ML-DSA-65', operation: 'REJECT', passed: false, id: 'NIST-KAT-MLDSA-REJECT-01' });
-    }
-
     return results;
   }
-    }
+}
 export interface LukuItemResult {
   type: string;
   verified: boolean;

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-import forge, { pki, asn1 } from 'node-forge';
-import { validateCertificateChain, verifyPayloadSignatureWithSpki } from './attestation.js';
+import forge from 'node-forge';
+import { spkiPublicKeyBits, validateCertificateChain, verifyPayloadSignatureWithSpki } from './attestation.js';
 
 export interface RevocationManagerOptions {
   apiUrl: string;
@@ -23,13 +23,6 @@ interface SignedSnapshot {
 const requests = new Map<string, Promise<SignedSnapshot>>();
 const sharedSnapshots = new Map<string, { snapshot: SignedSnapshot; checkedAt: number }>();
 const CACHE_KEY = 'lukuid_crl_v2';
-
-function certificateSpki(cert: pki.Certificate): asn1.Asn1 {
-  const certificate = forge.pki.certificateToAsn1(cert);
-  const tbs = (certificate.value as asn1.Asn1[])[0];
-  const fields = tbs.value as asn1.Asn1[];
-  return fields[fields[0].tagClass === 128 ? 6 : 5];
-}
 
 export class RevocationManager {
   private revokedFingerprints = new Set<string>();
@@ -77,14 +70,12 @@ export class RevocationManager {
     if (data.version !== 1 || !Number.isFinite(generated) || generated > Date.now() + 300000 || generated < Date.now() - 86400000 || !Array.isArray(data.revoked_fingerprints) || !data.revoked_fingerprints.every(f => typeof f === 'string' && /^[a-f0-9]{64}$/.test(f))) {
       throw new Error('Invalid signed CRL payload');
     }
+    // The CRL is signed (raw ML-DSA-65) by the leaf of an all-ML-DSA-65 chain to the pinned root.
     const chain = await validateCertificateChain({ certificateChain: snapshot.certificate_chain, created: Math.floor(generated / 1000), trustProfile: this.options.trustProfile ?? 'prod' });
     if (!chain.ok) throw new Error(`CRL signing chain rejected: ${chain.reason}`);
-    const leafPem = snapshot.certificate_chain.match(/-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----/)?.[0];
-    if (!leafPem) throw new Error('Missing CRL signing certificate');
-    const leaf = forge.pki.certificateFromPem(leafPem);
-    const spki = forge.asn1.toDer(certificateSpki(leaf)).getBytes();
-    const spkiBytes = Uint8Array.from(spki, ch => ch.charCodeAt(0));
-    const verified = await verifyPayloadSignatureWithSpki(spkiBytes, snapshot.signature, payload);
+    const leafSpki = chain.certSpkis?.[0];
+    if (!leafSpki) throw new Error('Missing CRL signing certificate');
+    const verified = await verifyPayloadSignatureWithSpki(leafSpki, snapshot.signature, payload);
     if (!verified.ok) throw new Error(`CRL signature rejected: ${verified.reason}`);
     this.revokedFingerprints = new Set(data.revoked_fingerprints as string[]);
     this.generatedAt = generated;
@@ -122,12 +113,14 @@ export class RevocationManager {
     }
   }
 
-  public isRevoked(cert: pki.Certificate): boolean {
-    const parsedAsn1 = certificateSpki(cert);
-    const bitString = (parsedAsn1.value as asn1.Asn1[])[1].value as string;
-    if (bitString.charCodeAt(0) !== 0) throw new Error('Invalid certificate public key');
+  /**
+   * Whether the certificate with this SubjectPublicKeyInfo is revoked. The CRL fingerprint is
+   * the lowercase hex SHA-256 of the raw public-key bits (for ML-DSA-65, the raw 1952-byte key).
+   */
+  public isRevoked(spkiDer: Uint8Array): boolean {
+    const bits = spkiPublicKeyBits(spkiDer);
     const digest = forge.md.sha256.create();
-    digest.update(bitString.slice(1));
+    digest.update(String.fromCharCode(...bits));
     return this.revokedFingerprints.has(digest.digest().toHex());
   }
 

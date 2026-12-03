@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
-// Device.getRecord: a stored record is checked like a capture (canonical string, Ed25519
+// Device.getRecord: a stored record is checked like a capture (canonical string, ML-DSA-65
 // signature) and refused when it is older than the caller accepts.
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { webcrypto } from 'node:crypto';
+import { ml_dsa65 } from '@noble/post-quantum/ml-dsa.js';
 import protobuf from 'protobufjs';
 import { fileURLToPath } from 'node:url';
 import {
@@ -54,15 +55,15 @@ interface Signer {
 }
 
 async function signer(): Promise<Signer> {
-  const pair = (await crypto.subtle.generateKey({ name: 'Ed25519' }, true, ['sign', 'verify'])) as CryptoKeyPair;
-  const raw = new Uint8Array(await crypto.subtle.exportKey('raw', pair.publicKey));
+  const pair = ml_dsa65.keygen();
   return {
-    publicKey: b64(raw),
-    sign: async (text) => new Uint8Array(await crypto.subtle.sign('Ed25519', pair.privateKey, new TextEncoder().encode(text)))
+    publicKey: b64(pair.publicKey),
+    sign: async (text) => ml_dsa65.sign(new TextEncoder().encode(text), pair.secretKey)
   };
 }
 
-const PREVIOUS = new Uint8Array(64).fill(3);
+// A Signature Digest Link (SHA-256 of the previous record's signature) is 32 bytes.
+const PREVIOUS = new Uint8Array(32).fill(3);
 
 // A signed animal scan as the reader stores it; `mutate` changes the payload after signing.
 async function scanRecord(key: Signer, nonce: string, mutate?: (payload: Record<string, unknown>) => void, timestamp = 1793769018): Promise<Record<string, unknown>> {

@@ -6,6 +6,7 @@ import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { existsSync } from 'node:fs';
+import { exporterSigner, mldsaKey, signText, type MlDsaKey } from './helpers/mldsa-pki.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -26,30 +27,11 @@ function resolveSamplesDir(): string {
 
 const samplesDir = resolveSamplesDir();
 
-interface TestSigner {
-  signer: { privateKey: CryptoKey; publicKey: CryptoKey };
-  publicKeyBase64: string;
-}
-
-async function createTestSigner(): Promise<TestSigner> {
-  const pair = await crypto.subtle.generateKey({ name: 'Ed25519' }, true, ['sign', 'verify']) as CryptoKeyPair;
-  const exported = await crypto.subtle.exportKey('raw', pair.publicKey);
-  return {
-    signer: { privateKey: pair.privateKey, publicKey: pair.publicKey },
-    publicKeyBase64: Buffer.from(new Uint8Array(exported)).toString('base64')
-  };
-}
-
-async function signCanonical(privateKey: CryptoKey, canonical: string): Promise<string> {
-  const signature = await crypto.subtle.sign('Ed25519', privateKey, new TextEncoder().encode(canonical));
-  return Buffer.from(new Uint8Array(signature)).toString('base64');
-}
-
 async function createValidExport(deviceId: string): Promise<{
   luku: LukuFile;
-  signer: TestSigner;
+  signer: MlDsaKey;
 }> {
-  const signer = await createTestSigner();
+  const signer = mldsaKey();
   const identity = {
     device_id: deviceId,
     public_key: signer.publicKeyBase64
@@ -58,7 +40,8 @@ async function createValidExport(deviceId: string): Promise<{
   const records = [
     {
       type: 'scan',
-      signature: await signCanonical(signer.signer.privateKey, 'can1'),
+      alg: 'ML-DSA-65',
+      signature: signText(signer.secretKey, 'can1'),
       previous_signature: 'genesis_fake',
       canonical_string: 'can1',
       payload: {
@@ -69,7 +52,7 @@ async function createValidExport(deviceId: string): Promise<{
     }
   ];
 
-  const exported = await LukuFile.exportWithIdentity(records, identity, {}, signer.signer);
+  const exported = await LukuFile.exportWithIdentity(records, identity, {}, exporterSigner());
   const reopened = await LukuFile.openBytes(await exported.saveToBytes());
   return { luku: reopened, signer };
 }
@@ -130,7 +113,7 @@ describe('Negative Tests (Tampering)', () => {
     assert.ok(issues.some(i => i.code === 'ATTESTATION_FAILED' || i.code === 'BLOCK_HASH_INVALID'));
   });
 
-  it('fails verification when block hash is tampered', async () => {
+  it('rejects the legacy Ed25519 sample and still detects block hash tampering', async () => {
     const samplePath = path.join(samplesDir, 'first-passable-verification-sample.luku');
     const archive = await LukuFile.openBytes(new Uint8Array(await readFile(samplePath)));
     
@@ -139,13 +122,15 @@ describe('Negative Tests (Tampering)', () => {
     
     const issues = await archive.verify(testOptions());
     assert.ok(issues.some(i => i.code === 'BLOCKS_HASH_MISMATCH'));
+    assert.ok(issues.some(i => i.code === 'RECORD_ALG_UNSUPPORTED'));
   });
 });
 
-  it('fails verification with tampered chain', async () => {
+  it('rejects the legacy Ed25519 tampered-chain sample', async () => {
     const samplePath = path.join(samplesDir, 'chain-tampered.luku');
     if (!existsSync(samplePath)) return;
     const archive = await LukuFile.openBytes(new Uint8Array(await readFile(samplePath)));
     const issues = await archive.verify(testOptions());
+    assert.ok(issues.some(i => i.code === 'RECORD_ALG_UNSUPPORTED'));
     assert.ok(issues.some(i => i.code === 'ATTESTATION_FAILED'));
   });

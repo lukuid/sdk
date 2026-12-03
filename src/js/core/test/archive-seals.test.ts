@@ -5,13 +5,13 @@ import { webcrypto } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { strFromU8, unzipSync, zipSync } from 'fflate';
 import { LukuFile } from '../src/index.js';
+import { exporterSigner, mldsaKey } from './helpers/mldsa-pki.js';
 
 if (!globalThis.crypto) globalThis.crypto = webcrypto as Crypto;
 
 it('exports and verifies a mandatory ML-DSA-65 self seal without a browser platform seal', async () => {
-  const pair = await crypto.subtle.generateKey({ name: 'Ed25519' }, true, ['sign', 'verify']) as CryptoKeyPair;
-  const publicKey = Buffer.from(new Uint8Array(await crypto.subtle.exportKey('raw', pair.publicKey))).toString('base64');
-  const archive = await LukuFile.exportWithIdentity([], { device_id: 'SEAL-TEST', public_key: publicKey }, {}, pair);
+  const publicKey = mldsaKey().publicKeyBase64;
+  const archive = await LukuFile.exportWithIdentity([], { device_id: 'SEAL-TEST', public_key: publicKey }, {}, exporterSigner());
   const bytes = await archive.saveToBytes();
   const entries = unzipSync(bytes);
   assert.ok(entries['seals.json']);

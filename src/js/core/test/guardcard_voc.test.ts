@@ -7,6 +7,10 @@ import {
   LukuFile,
   type JsonObject
 } from '../src/index.js';
+import { link, mldsaKey, signText, type MlDsaKey } from './helpers/mldsa-pki.js';
+
+// A non-genesis 32-byte Signature Digest Link (floating anchor).
+const PREVIOUS = link(Buffer.alloc(3309, 1).toString('base64'));
 
 if (!globalThis.crypto) {
   globalThis.crypto = webcrypto as Crypto;
@@ -67,14 +71,13 @@ function encodeFrame(payload: Uint8Array): Uint8Array {
   return frame;
 }
 
-async function createSignedEnvironmentEnvelope(canonicalTemplate: string, keyPair?: CryptoKeyPair): Promise<JsonObject> {
-  const pair = keyPair ?? (await crypto.subtle.generateKey({ name: 'Ed25519' }, true, ['sign', 'verify']) as CryptoKeyPair);
-  const publicKeyRaw = await crypto.subtle.exportKey('raw', pair.publicKey);
-  const publicKeyBase64 = Buffer.from(new Uint8Array(publicKeyRaw)).toString('base64');
+async function createSignedEnvironmentEnvelope(canonicalTemplate: string, keyPair?: MlDsaKey): Promise<JsonObject> {
+  const pair = keyPair ?? mldsaKey();
+  const publicKeyBase64 = pair.publicKeyBase64;
   const canonicalString = canonicalTemplate.includes('PUBLIC_KEY_PLACEHOLDER')
     ? canonicalTemplate.replace('PUBLIC_KEY_PLACEHOLDER', publicKeyBase64)
     : canonicalTemplate;
-  const signature = await crypto.subtle.sign('Ed25519', pair.privateKey, new TextEncoder().encode(canonicalString));
+  const signature = signText(pair.secretKey, canonicalString);
 
   return {
     type: 'environment',
@@ -87,8 +90,9 @@ async function createSignedEnvironmentEnvelope(canonicalTemplate: string, keyPai
       device_id: 'GC-TEST-1',
       public_key: publicKeyBase64,
     },
-    signature: Buffer.from(new Uint8Array(signature)).toString('base64'),
-    previous_signature: 'genesis_fake',
+    alg: 'ML-DSA-65',
+    signature,
+    previous_signature: PREVIOUS,
     canonical_string: canonicalString,
     payload: {
       ctr: 4502,
@@ -106,8 +110,7 @@ async function createSignedEnvironmentEnvelope(canonicalTemplate: string, keyPai
       accel_g: { x: 0.01, y: 0.02, z: 1.0 },
       accel_g_x: 0.01,
       accel_g_y: 0.02,
-      accel_g_z: 1.0,
-      genesis_hash: 'genesis_fake'
+      accel_g_z: 1.0
     }
   };
 }
@@ -146,7 +149,7 @@ describe('LukuID Environment VOC transport', () => {
 
   it('verifies the new environment canonical string layout and rejects the old one', async () => {
     const unsignedCanonical =
-      'GC-TEST-1:PUBLIC_KEY_PLACEHOLDER:environment:ENV-VOC-1:4502:1770823456:3600000000:v1.0.0:0.01:0.02:1.00:85:::::::::45.20::350.50:::::::::::::1013.20:false:22.40:false:110:30000:genesis_fake';
+      'GC-TEST-1:PUBLIC_KEY_PLACEHOLDER:environment:ENV-VOC-1:4502:1770823456:3600000000:v1.0.0:0.01:0.02:1.00:85:::::::::45.20::350.50:::::::::::::1013.20:false:22.40:false:110:30000:' + PREVIOUS + ':::';
     const envelope = await createSignedEnvironmentEnvelope(unsignedCanonical);
     (envelope.payload as JsonObject).firmware = 'v1.0.0';
 
@@ -159,7 +162,7 @@ describe('LukuID Environment VOC transport', () => {
 
     const oldFormatEnvelope: JsonObject = {
       ...envelope,
-      canonical_string: `GC-TEST-1:${envelope.public_key as string}:environment:ENV-VOC-1:4502:1770823456:3600000000:85:false:350.50:22.40:45.20:1013.20:110:false:0.01:0.02:1.00:genesis_fake`
+      canonical_string: `GC-TEST-1:${envelope.public_key as string}:environment:ENV-VOC-1:4502:1770823456:3600000000:85:false:350.50:22.40:45.20:1013.20:110:false:0.01:0.02:1.00:${PREVIOUS}`
     };
     const invalidIssues = await LukuFile.verifyEnvelope(oldFormatEnvelope, {
       allowUntrustedRoots: true,

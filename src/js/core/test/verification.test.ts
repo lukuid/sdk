@@ -9,29 +9,35 @@ import {
   parseLukuFile,
   type JsonObject,
   type LukuDeviceIdentity,
-  type VerificationRecordResult
+  type VerificationRecordResult,
+  type LukuExporterSigner
 } from '../src/index.js';
+import { exporterSigner, genesisLink, link, mldsaKey, signText, type MlDsaKey } from './helpers/mldsa-pki.js';
 
 if (!globalThis.crypto) {
   globalThis.crypto = webcrypto as Crypto;
 }
 
 interface TestSigner {
-  signer: { privateKey: CryptoKey; publicKey: CryptoKey };
+  /** ML-DSA-65 device key (record and collector_attestation signatures). */
+  key: MlDsaKey;
+  /** ML-DSA-65 exporter key for manifest.sig. */
+  signer: LukuExporterSigner;
   publicKeyBase64: string;
 }
 
 async function createTestSigner(): Promise<TestSigner> {
-  const pair = (await crypto.subtle.generateKey({ name: 'Ed25519' }, true, ['sign', 'verify'])) as CryptoKeyPair;
-  const exported = await crypto.subtle.exportKey('raw', pair.publicKey);
-  return {
-    signer: { privateKey: pair.privateKey, publicKey: pair.publicKey },
-    publicKeyBase64: Buffer.from(new Uint8Array(exported)).toString('base64')
-  };
+  const key = mldsaKey();
+  return { key, signer: exporterSigner(), publicKeyBase64: key.publicKeyBase64 };
 }
 
-async function signCanonical(privateKey: CryptoKey, canonical: string): Promise<string> {
-  const signature = await crypto.subtle.sign('Ed25519', privateKey, new TextEncoder().encode(canonical));
+async function signCanonical(secretKey: Uint8Array, canonical: string): Promise<string> {
+  return signText(secretKey, canonical);
+}
+
+/** Third-party provider (external_identity) signatures keep the provider's own algorithm. */
+async function signThirdPartyEd25519(privateKey: CryptoKey, payload: string): Promise<string> {
+  const signature = await crypto.subtle.sign('Ed25519', privateKey, new TextEncoder().encode(payload));
   return Buffer.from(new Uint8Array(signature)).toString('base64');
 }
 
@@ -65,21 +71,23 @@ async function makeAnimalScanRecord(
   id: string,
   tagId: string
 ): Promise<{ record: JsonObject; signature: string }> {
-  const canonical = `${deviceId}:${signer.publicKeyBase64}:scan:${id}:1:1000::animal:::FDX-B:v1.0:${tagId}:38.50::genesis_fake`;
-  const signature = await signCanonical(signer.signer.privateKey, canonical);
+  const genesis = genesisLink(signer.publicKeyBase64);
+  const canonical = `${deviceId}:${signer.publicKeyBase64}:scan:${id}:1:1000::animal:::FDX-B:v1.0:${tagId}:38.50::${genesis}:::`;
+  const signature = await signCanonical(signer.key.secretKey, canonical);
   return {
     record: {
       type: 'scan',
       id,
       device_id: deviceId,
       public_key: signer.publicKeyBase64,
+      alg: 'ML-DSA-65',
       signature,
-      previous_signature: 'genesis_fake',
+      previous_signature: genesis,
       canonical_string: canonical,
       payload: {
         ctr: 1,
         timestamp_utc: 1000,
-        genesis_hash: 'genesis_fake',
+        genesis_hash: genesis,
         profile: 'animal',
         protocol: 'FDX-B',
         scan_version: 'v1.0',
@@ -261,7 +269,7 @@ describe('verification records', () => {
     const { record: verRecord, attachment } = await buildVerificationRecord({
       id: 'VER-1',
       parentId: 'SCAN-VER-1',
-      parentSignature: scanSig,
+      parentSignature: link(scanSig),
       scheme: 'eu.animal.traceability',
       provider: 'FI-NATIONAL-REGISTRY',
       checkedAtUtc: 1917400000,
@@ -627,7 +635,7 @@ describe('verification records', () => {
     // LUKU.md 1.1.0 detached payload: checksum:scheme:provider:checked_at_utc:status:result_code:
     // subject.type:subject.identifier:subject.commitment:valid_from_utc:valid_until_utc:endorser_id
     const payload = [checksum, 'eu.animal.traceability', 'FI-NATIONAL-REGISTRY', '1917400000', 'verified', '', '', '', '', '', '', endorserId].join(':');
-    const extSignature = await signCanonical(providerCert.privateKey, payload);
+    const extSignature = await signThirdPartyEd25519(providerCert.privateKey, payload);
     const { record: verRecord } = await buildVerificationRecord({
       ...input,
       externalIdentity: {
@@ -669,7 +677,7 @@ describe('verification records', () => {
     const checksum = (verRecord.response as JsonObject).checksum as string;
     const endorserId = 'FI-NATIONAL-REGISTRY-TRUST';
     const payload = `${checksum}:eu.animal.traceability:FI-NATIONAL-REGISTRY:1917400000:verified:${endorserId}`;
-    const extSignature = await signCanonical(providerCert.privateKey, payload);
+    const extSignature = await signThirdPartyEd25519(providerCert.privateKey, payload);
     verRecord.external_identity = {
       endorser_id: endorserId,
       root_fingerprint: rootFingerprint,
@@ -698,10 +706,10 @@ describe('verification records', () => {
     };
     const draft = await buildVerificationRecord(input);
     const payload = verificationCollectorAttestationPayload(draft.record, deviceId);
-    const collectorSignature = await signCanonical(signer.signer.privateKey, payload);
+    const collectorSignature = await signCanonical(signer.key.secretKey, payload);
     const built = await buildVerificationRecord({
       ...input,
-      collectorAttestation: { deviceId, alg: 'ED25519', signature: collectorSignature, attestedAtUtc: 1917400001 }
+      collectorAttestation: { deviceId, alg: 'ML-DSA-65', signature: collectorSignature, attestedAtUtc: 1917400001 }
     });
 
     const luku = await exportSingleBlockArchive(signer, deviceId, [scanRecord, built.record], {
@@ -733,11 +741,11 @@ describe('verification records', () => {
 
     built.record.collector_attestation = {
       device_id: deviceId,
-      alg: 'ED25519',
+      alg: 'ML-DSA-65',
       signature: Buffer.from('not-a-real-signature').toString('base64'),
       attested_at_utc: 1917400001
     };
-    built.record.alg = 'ED25519';
+    built.record.alg = 'ML-DSA-65';
     built.record.signature = Buffer.from('not-a-real-signature').toString('base64');
 
     const luku = await exportSingleBlockArchive(signer, deviceId, [scanRecord, built.record], {
@@ -763,14 +771,14 @@ describe('verification records', () => {
     });
 
     const payload = verificationCollectorAttestationPayload(built.record);
-    const collectorSignature = await signCanonical(signer.signer.privateKey, payload);
+    const collectorSignature = await signCanonical(signer.key.secretKey, payload);
     built.record.collector_attestation = {
       device_id: 'SOME-OTHER-DEVICE',
-      alg: 'ED25519',
+      alg: 'ML-DSA-65',
       signature: collectorSignature,
       attested_at_utc: 1917400001
     };
-    built.record.alg = 'ED25519';
+    built.record.alg = 'ML-DSA-65';
     built.record.signature = collectorSignature;
 
     const luku = await exportSingleBlockArchive(signer, deviceId, [scanRecord, built.record], {
@@ -833,17 +841,17 @@ describe('verification records', () => {
     const signer = await createTestSigner();
     const deviceId = 'LUK-VER-CHAIN';
 
-    const scan1Canonical = `${deviceId}:${signer.publicKeyBase64}:scan:SCAN-CHAIN-1:1:1000::animal:::FDX-B:v1.0:981000000000001:38.50::genesis_fake`;
-    const scan1Sig = await signCanonical(signer.signer.privateKey, scan1Canonical);
+    const scan1Canonical = `${deviceId}:${signer.publicKeyBase64}:scan:SCAN-CHAIN-1:1:1000::animal:::FDX-B:v1.0:981000000000001:38.50::${genesisLink(signer.publicKeyBase64)}:::`;
+    const scan1Sig = await signCanonical(signer.key.secretKey, scan1Canonical);
 
-    const scan2Canonical = `${deviceId}:${signer.publicKeyBase64}:scan:SCAN-CHAIN-2:2:1010::animal:::FDX-B:v1.0:981000000000002:38.60::${scan1Sig}`;
-    const scan2Sig = await signCanonical(signer.signer.privateKey, scan2Canonical);
+    const scan2Canonical = `${deviceId}:${signer.publicKeyBase64}:scan:SCAN-CHAIN-2:2:1010::animal:::FDX-B:v1.0:981000000000002:38.60::${link(scan1Sig)}:::`;
+    const scan2Sig = await signCanonical(signer.key.secretKey, scan2Canonical);
 
     const responseBytes = new TextEncoder().encode('{"status":"ok"}');
     const input = {
       id: 'VER-CHAIN-1',
       parentId: 'SCAN-CHAIN-1',
-      parentSignature: scan1Sig,
+      parentSignature: link(scan1Sig),
       scheme: 'eu.animal.traceability',
       provider: 'FI-NATIONAL-REGISTRY',
       checkedAtUtc: 1005,
@@ -855,10 +863,10 @@ describe('verification records', () => {
     // also excluded from native chain tracking (lastSignatures).
     const draft = await buildVerificationRecord(input);
     const payload = verificationCollectorAttestationPayload(draft.record, deviceId);
-    const collectorSignature = await signCanonical(signer.signer.privateKey, payload);
+    const collectorSignature = await signCanonical(signer.key.secretKey, payload);
     const built = await buildVerificationRecord({
       ...input,
-      collectorAttestation: { deviceId, alg: 'ED25519', signature: collectorSignature, attestedAtUtc: 1006 }
+      collectorAttestation: { deviceId, alg: 'ML-DSA-65', signature: collectorSignature, attestedAtUtc: 1006 }
     });
 
     const batch: JsonObject[] = [
@@ -867,13 +875,14 @@ describe('verification records', () => {
         id: 'SCAN-CHAIN-1',
         device_id: deviceId,
         public_key: signer.publicKeyBase64,
+        alg: 'ML-DSA-65',
         signature: scan1Sig,
-        previous_signature: 'genesis_fake',
+        previous_signature: genesisLink(signer.publicKeyBase64),
         canonical_string: scan1Canonical,
         payload: {
           ctr: 1,
           timestamp_utc: 1000,
-          genesis_hash: 'genesis_fake',
+          genesis_hash: genesisLink(signer.publicKeyBase64),
           profile: 'animal',
           protocol: 'FDX-B',
           scan_version: 'v1.0',
@@ -887,8 +896,9 @@ describe('verification records', () => {
         id: 'SCAN-CHAIN-2',
         device_id: deviceId,
         public_key: signer.publicKeyBase64,
+        alg: 'ML-DSA-65',
         signature: scan2Sig,
-        previous_signature: scan1Sig,
+        previous_signature: link(scan1Sig),
         canonical_string: scan2Canonical,
         payload: {
           ctr: 2,

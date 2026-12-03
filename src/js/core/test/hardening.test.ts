@@ -4,6 +4,7 @@ import { describe, it } from 'node:test';
 import { zipSync, strToU8 } from 'fflate';
 import { webcrypto } from 'node:crypto';
 import { LukuFile, type LukuVerifyOptions } from '../src/index.js';
+import { exporterSigner, mldsaKey } from './helpers/mldsa-pki.js';
 
 if (!globalThis.crypto) {
   (globalThis as any).crypto = webcrypto;
@@ -18,15 +19,6 @@ function buildArchiveBytes(manifest: Record<string, unknown>, extraEntries: Reco
     'blocks.jsonl': strToU8('\n'),
     ...extraEntries
   });
-}
-
-async function createTestSigner(): Promise<{ privateKey: CryptoKey; publicKeyBase64: string }> {
-  const pair = await crypto.subtle.generateKey({ name: 'Ed25519' }, true, ['sign', 'verify']) as CryptoKeyPair;
-  const exported = await crypto.subtle.exportKey('raw', pair.publicKey);
-  return {
-    privateKey: pair.privateKey,
-    publicKeyBase64: Buffer.from(new Uint8Array(exported)).toString('base64')
-  };
 }
 
 function verifyOptions(): LukuVerifyOptions {
@@ -82,7 +74,7 @@ describe('Archive Hardening', () => {
   });
 
   it('rejects external_identity on unsupported native record types', async () => {
-    const signer = await createTestSigner();
+    const device = mldsaKey();
     const exported = await LukuFile.exportWithIdentity(
       [
         {
@@ -99,11 +91,11 @@ describe('Archive Hardening', () => {
       ],
       {
         device_id: 'LUK-JS-HARDEN',
-        public_key: signer.publicKeyBase64,
+        public_key: device.publicKeyBase64,
         vendor: 'LUKUID'
       },
       {},
-      { privateKey: signer.privateKey }
+      exporterSigner()
     );
     const archive = await LukuFile.openBytes(await exported.saveToBytes());
     archive.blocks[0].batch[0].external_identity = { endorser_id: 'ext-1' };

@@ -1,15 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 import { describe, it } from 'node:test';
 import assert from 'node:assert';
-import * as crypto from 'crypto';
 import { LukuFile, LukuVerifyOptions } from '../src/index.js';
+import { mldsaKey, signText } from './helpers/mldsa-pki.js';
 
 describe('Animal Scan Metrics Integrity & Tamper Protection (JS)', () => {
   function generateKeyPair() {
-    const { publicKey, privateKey } = crypto.generateKeyPairSync('ed25519');
-    const pubRaw = publicKey.export({ type: 'spki', format: 'der' }).subarray(-32);
-    const pubB64 = Buffer.from(pubRaw).toString('base64');
-    return { privateKey, pubB64 };
+    const key = mldsaKey();
+    return { privateKey: key.secretKey, pubB64: key.publicKeyBase64 };
   }
 
   function buildValidScanEnvelope(
@@ -36,16 +34,15 @@ describe('Animal Scan Metrics Integrity & Tamper Protection (JS)', () => {
 
     const formattedMetrics = metrics.map((x) => x.toFixed(2)).join(',');
     const contentStr = `FDX-B:${scanVersion}:981098109810981:38.50`;
-    const canonicalStr = `${deviceId}:${pubB64}:scan:SCAN-REC-001:1001:1770823456:120000000:${profile}:test_challenge_nonce:AR-v1.0.0:${contentStr}:${formattedMetrics}:`;
+    const canonicalStr = `${deviceId}:${pubB64}:scan:SCAN-REC-001:1001:1770823456:120000000:${profile}:test_challenge_nonce:AR-v1.0.0:${contentStr}:${formattedMetrics}::::`; // empty previous_signature + empty identity suffix
 
-    const sig = crypto.sign(null, Buffer.from(canonicalStr, 'utf8'), privateKey);
-    const sigB64 = sig.toString('base64');
+    const sigB64 = signText(privateKey, canonicalStr);
 
     return {
       type: 'scan',
       id: 'SCAN-REC-001',
       version: '1.0.0',
-      alg: 'ED25519',
+      alg: 'ML-DSA-65',
       signature: sigB64,
       previous_signature: '',
       canonical_string: canonicalStr,

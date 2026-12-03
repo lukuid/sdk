@@ -8,6 +8,7 @@ import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { LukuFile, type JsonObject } from '../src/index.js';
+import { createTestPki, issueDac, mldsaKey, signText } from './helpers/mldsa-pki.js';
 
 // Polyfill webcrypto for Node test runner if needed (Node 19+ has it globally)
 if (!globalThis.crypto) {
@@ -51,51 +52,68 @@ function pemFromDerBase64(value: unknown): string | undefined {
     return `-----BEGIN CERTIFICATE-----\n${chunkBase64(value.replace(/\s+/g, ''))}-----END CERTIFICATE-----\n`;
 }
 
+const pki = createTestPki('lukuid-dev');
+
+function chainFor(dacPem: string): string {
+    return [dacPem, Buffer.from(pki.manufacturerCert.der).toString('base64'), Buffer.from(pki.intermediateCert.der).toString('base64')]
+        .map((value, index) => index === 0 ? value : pemFromDerBase64(value) as string)
+        .join('');
+}
+
 describe('Device Attestation', () => {
     it('fails with missing signature', async () => {
+        const device = mldsaKey();
         const result = await verifyDeviceAttestation({
             id: 'u1',
-            key: 'pk1',
+            key: device.publicKeyBase64,
             attestationSig: ''
         });
         assert.strictEqual(result.ok, false);
-        assert.strictEqual(result.reason, 'Missing signature');
+        assert.strictEqual(result.reason, 'Missing DAC certificate chain');
     });
 
     it('fails with invalid base64 signature', async () => {
+        const device = mldsaKey();
         const result = await verifyDeviceAttestation({
             id: 'u1',
-            key: 'pk1',
-            attestationSig: 'not-base64!'
+            key: device.publicKeyBase64,
+            attestationSig: 'not-base64!',
+            certificateChain: chainFor(issueDac(pki, device.publicKey).pem),
+            trustProfile: 'dev',
+            testOnlyTrustedRootsPem: pki.roots
         });
         assert.strictEqual(result.ok, false);
     });
 
     it('fails with wrong length signature', async () => {
-        // Base64 for 4 bytes
+        const device = mldsaKey();
         const result = await verifyDeviceAttestation({
             id: 'u1',
-            key: 'pk1',
-            attestationSig: 'AAAAAA=='
+            key: device.publicKeyBase64,
+            attestationSig: 'AAAAAA==',
+            certificateChain: chainFor(issueDac(pki, device.publicKey).pem),
+            trustProfile: 'dev',
+            testOnlyTrustedRootsPem: pki.roots
         });
         assert.strictEqual(result.ok, false);
-        assert.strictEqual(result.reason, 'Attestation verification failed');
+        assert.strictEqual(result.reason, 'Attestation signature is not a 3309-byte ML-DSA-65 signature');
     });
 
     it('fails verification with random signature', async () => {
-        // 64 bytes of zeros
-        const zeros = new Uint8Array(64);
-        const sig = Buffer.from(zeros).toString('base64');
+        const device = mldsaKey();
         const result = await verifyDeviceAttestation({
             id: 'u1',
-            key: 'pk1',
-            attestationSig: sig
+            key: device.publicKeyBase64,
+            attestationSig: Buffer.alloc(3309).toString('base64'),
+            certificateChain: chainFor(issueDac(pki, device.publicKey).pem),
+            trustProfile: 'dev',
+            testOnlyTrustedRootsPem: pki.roots
         });
         assert.strictEqual(result.ok, false);
-        assert.strictEqual(result.reason, 'Attestation verification failed');
+        assert.strictEqual(result.reason, 'Attestation signature verification failed against the device key');
     });
 
-    it('verifies the shipped sample in browser mode with an Ed25519 DAC chain', async () => {
+    it('rejects a legacy Ed25519 key and the shipped Ed25519/ECDSA DAC sample chain', async () => {
         const samplePath = path.join(samplesDir, 'first-passable-verification-sample.luku');
         const archive = await LukuFile.openBytes(new Uint8Array(await readFile(samplePath)));
         const block = archive.blocks[0];
@@ -107,6 +125,31 @@ describe('Device Attestation', () => {
             pemFromDerBase64(block.attestation_intermediate_der)
         ].filter((value): value is string => Boolean(value)).join('');
 
+        const legacy = await verifyDeviceAttestation({
+            id: block.device.device_id,
+            key: block.device.public_key,
+            dacSerial: typeof identity?.dac_serial === 'string' ? identity.dac_serial : '',
+            certificateChain,
+            trustProfile: 'dev'
+        });
+        assert.strictEqual(legacy.ok, false);
+        assert.match(legacy.reason ?? '', /RECORD_ALG_UNSUPPORTED/);
+
+        // The legacy chain itself is rejected even for an ML-DSA-65 key: its DAC is ECDSA.
+        const chainOnly = await verifyDeviceAttestation({
+            id: block.device.device_id,
+            key: mldsaKey().publicKeyBase64,
+            dacSerial: 'ff',
+            certificateChain,
+            trustProfile: 'dev'
+        });
+        assert.strictEqual(chainOnly.ok, false);
+        assert.strictEqual(chainOnly.algUnsupported, true);
+    });
+
+    it('verifies an ML-DSA-65 DAC chain and info signature in browser mode', async () => {
+        const device = mldsaKey();
+        const dac = issueDac(pki, device.publicKey);
         const originalProcess = (globalThis as { process?: unknown }).process;
         try {
             Object.defineProperty(globalThis, 'process', {
@@ -116,14 +159,14 @@ describe('Device Attestation', () => {
             });
 
             const result = await verifyDeviceAttestation({
-                id: typeof record.device_id === 'string' ? record.device_id : block.device.device_id,
-                key: typeof record.public_key === 'string' ? record.public_key : block.device.public_key,
-                attestationSig: (typeof identity?.dac_signature === 'string' ? identity.dac_signature : (typeof identity?.signature === 'string' ? identity.signature : '')),
-                vendor: typeof record.vendor === 'string' ? record.vendor : block.device.vendor,
-                ctr: typeof record.payload === 'object' && record.payload !== null ? (record.payload as any).ctr : undefined,
-                recordId: record.id as string,
-                certificateChain,
-                trustProfile: 'dev'
+                id: 'DEV-1',
+                key: device.publicKeyBase64,
+                attestationSig: signText(device.secretKey, `DEV-1:${device.publicKeyBase64}`),
+                dacSerial: dac.serialHex,
+                vendor: 'LUKUID',
+                certificateChain: chainFor(dac.pem),
+                trustProfile: 'dev',
+                testOnlyTrustedRootsPem: pki.roots
             });
             assert.strictEqual(result.ok, true, result.reason);
         } finally {
@@ -135,29 +178,34 @@ describe('Device Attestation', () => {
         }
     });
 
-    it('accepts DAC attestation when the record timestamp is after DAC expiry', async () => {
-        const samplePath = path.join(samplesDir, 'first-passable-verification-sample.luku');
-        const archive = await LukuFile.openBytes(new Uint8Array(await readFile(samplePath)));
-        const block = archive.blocks[0];
-        const record = block.batch[0];
-        const identity = record.identity as JsonObject | undefined;
-        const certificateChain = [
-            pemFromDerBase64(block.attestation_dac_der),
-            pemFromDerBase64(block.attestation_manufacturer_der),
-            pemFromDerBase64(block.attestation_intermediate_der)
-        ].filter((value): value is string => Boolean(value)).join('');
-
+    it('accepts DAC attestation when the DAC has since expired (DAC anchor rule)', async () => {
+        const device = mldsaKey();
+        // Valid for two hours from 2021: the anchor notBefore + 60 min is inside, today is not.
+        const dac = issueDac(pki, device.publicKey, 'LUKUID', { notBefore: '20210101000000Z', notAfter: '20210101020000Z' });
         const result = await verifyDeviceAttestation({
-            id: typeof record.device_id === 'string' ? record.device_id : block.device.device_id,
-            key: typeof record.public_key === 'string' ? record.public_key : block.device.public_key,
-            attestationSig: (typeof identity?.dac_signature === 'string' ? identity.dac_signature : (typeof identity?.signature === 'string' ? identity.signature : '')),
-            vendor: typeof record.vendor === 'string' ? record.vendor : block.device.vendor,
-            ctr: typeof record.payload === 'object' && record.payload !== null ? (record.payload as any).ctr : undefined,
-            recordId: record.id as string,
-            certificateChain,
-            created: 4102444800,
-            trustProfile: 'dev'
+            id: 'DEV-1',
+            key: device.publicKeyBase64,
+            dacSerial: dac.serialHex,
+            vendor: 'LUKUID',
+            certificateChain: chainFor(dac.pem),
+            trustProfile: 'dev',
+            testOnlyTrustedRootsPem: pki.roots
         });
         assert.strictEqual(result.ok, true, result.reason);
+    });
+
+    it('rejects a DAC whose serial is not the bound dac_serial', async () => {
+        const device = mldsaKey();
+        const dac = issueDac(pki, device.publicKey);
+        const result = await verifyDeviceAttestation({
+            id: 'DEV-1',
+            key: device.publicKeyBase64,
+            dacSerial: `${dac.serialHex}00`,
+            certificateChain: chainFor(dac.pem),
+            trustProfile: 'dev',
+            testOnlyTrustedRootsPem: pki.roots
+        });
+        assert.strictEqual(result.ok, false);
+        assert.match(result.reason ?? '', /does not match bound dac_serial/);
     });
 });

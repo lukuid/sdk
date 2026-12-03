@@ -411,8 +411,7 @@ class LukuidDevice implements Device {
         key: normalized.attestation.key,
         attestationSig: normalized.attestation.attestationSig,
         attestationAlg: normalized.attestation.attestationAlg,
-        attestationPayloadVersion: normalized.attestation.attestationPayloadVersion,
-        certificateChain: assembleCertificateChain(normalized.attestation as unknown as Record<string, unknown>)
+        certificateChain: normalized.attestation.certificateChain
       }, this.context.options?.revocationManager)
       : { ok: false, reason: 'INFO response missing attestation' };
 
@@ -777,8 +776,8 @@ export function parseInfoPayload(
   // C code does not send capabilities or alg, assume defaults
   const capabilities: string[] = []; 
   
-  const attestationAlg = 'ed25519'; // Implied by C code using Ed25519 keys
-  const attestationPayloadVersion = 1;
+  // The device key and INFO signature are ML-DSA-65 (dotluku "Signature Algorithm Profile").
+  const attestationAlg = 'ML-DSA-65';
 
   const slac = record.slac as Record<string, unknown> | undefined;
   const lastSync = typeof slac?.valid_from === 'number' ? slac.valid_from : undefined;
@@ -849,8 +848,7 @@ export function parseInfoPayload(
         key,
         attestationSig,
         certificateChain,
-        attestationAlg,
-        attestationPayloadVersion
+        attestationAlg
       }
     : undefined;
 

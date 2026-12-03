@@ -8,8 +8,10 @@ import { fileURLToPath } from 'node:url';
 import { webcrypto } from 'node:crypto';
 import {
   LukuFile,
-  type JsonObject
+  type JsonObject,
+  type LukuVerifyOptions
 } from '../src/index.js';
+import { createTestDevice, createTestPki, environmentEnvelope, mldsaKey, signRecord, signText } from './helpers/mldsa-pki.js';
 
 if (!globalThis.crypto) {
   globalThis.crypto = webcrypto as Crypto;
@@ -18,34 +20,17 @@ if (!globalThis.crypto) {
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-function resolveSample(): string {
+/** The committed sample envelopes are legacy Ed25519/ECDSA evidence. */
+async function readSampleEnvelope(...segments: string[]): Promise<JsonObject> {
   let current = __dirname;
   while (true) {
-    const candidate = path.join(current, 'samples', 'envelopes', 'dev', '1.0.0', 'valid_envelope.json');
-    if (existsSync(candidate)) return candidate;
-    const parent = path.dirname(current);
-    if (parent === current) break;
-    current = parent;
-  }
-  return path.join(__dirname, '..', '..', '..', '..', 'samples', 'envelopes', 'dev', '1.0.0', 'valid_envelope.json');
-}
-
-/** A current-format real record envelope under the test PKI (samples/dotluku/test/1.1.0/README.md). */
-async function getCurrentValidEnvelope(): Promise<JsonObject> {
-  let current = __dirname;
-  while (true) {
-    const candidate = path.join(current, 'samples', 'envelopes', 'test', '1.1.0', 'valid_envelope.json');
+    const candidate = path.join(current, 'samples', 'envelopes', ...segments);
     if (existsSync(candidate)) return JSON.parse(await readFile(candidate, 'utf-8'));
     const parent = path.dirname(current);
     if (parent === current) break;
     current = parent;
   }
-  throw new Error('Missing samples/envelopes/test/1.1.0/valid_envelope.json');
-}
-
-async function getValidEnvelope(): Promise<JsonObject> {
-  const content = await readFile(resolveSample(), 'utf-8');
-  return JSON.parse(content);
+  throw new Error(`Missing samples/envelopes/${segments.join('/')}`);
 }
 
 async function runWithBrowserCrypto<T>(fn: () => Promise<T>): Promise<T> {
@@ -66,126 +51,96 @@ async function runWithBrowserCrypto<T>(fn: () => Promise<T>): Promise<T> {
   }
 }
 
+const pki = createTestPki('lukuid-dev');
+const options: LukuVerifyOptions = {
+  allowUntrustedRoots: false,
+  skipCertificateTemporalChecks: true,
+  trustProfile: 'dev',
+  testOnlyTrustedRootsPem: pki.roots
+};
+const verify = (envelope: JsonObject, extra: Partial<LukuVerifyOptions> = {}) =>
+  runWithBrowserCrypto(() => LukuFile.verifyEnvelope(envelope, { ...options, ...extra }));
+
 describe('LukuFile.verifyEnvelope', () => {
   it('should verify a valid environment envelope with cert chains', async () => {
-    const envelope = await getCurrentValidEnvelope();
+    // allowUntrustedRoots: false means it WILL verify the cert chains against the trustProfile.
+    const issues = await verify(environmentEnvelope(createTestDevice(pki)));
+    assert.deepEqual(issues.map((i) => `${i.criticality}:${i.code}`), [], JSON.stringify(issues));
+  });
 
-    // allowUntrustedRoots: false means it WILL verify the cert chain against the trustProfile.
-    // The sample uses 'test' trust profile roots.
-    const issues = await runWithBrowserCrypto(() => LukuFile.verifyEnvelope(envelope, { 
-      allowUntrustedRoots: false,
-      skipCertificateTemporalChecks: true,
-      trustProfile: 'test'
-    }));
-    // The sample was signed before firmware binding, so its only issue is that warning.
-    assert.deepEqual(issues.map((i) => `${i.criticality}:${i.code}`), ['warning:RECORD_FIRMWARE_MISSING'], JSON.stringify(issues));
+  it('rejects the committed legacy Ed25519 sample envelopes with RECORD_ALG_UNSUPPORTED', async () => {
+    for (const segments of [['test', '1.1.0', 'valid_envelope.json'], ['dev', '1.0.0', 'valid_envelope.json']]) {
+      const issues = await verify(await readSampleEnvelope(...segments), { trustProfile: segments[0], testOnlyTrustedRootsPem: undefined });
+      assert.ok(issues.some((i) => i.code === 'RECORD_ALG_UNSUPPORTED' && i.criticality === 'critical'), JSON.stringify(issues));
+      assert.ok(!issues.some((i) => i.code === 'RECORD_SIGNATURE_INVALID'), 'a legacy record is never verified through a fallback');
+    }
   });
 
   it('should fail if public key does not match attestation certificate', async () => {
-    const envelope = await getValidEnvelope();
-    
-    // Generate new keypair
-    const pair = await crypto.subtle.generateKey({ name: 'Ed25519' }, true, ['sign', 'verify']) as CryptoKeyPair;
-    const exported = await crypto.subtle.exportKey('raw', pair.publicKey);
-    const newPubKeyBase64 = Buffer.from(new Uint8Array(exported)).toString('base64');
-    
-    // Replace public key in envelope
-    (envelope.device as JsonObject).public_key = newPubKeyBase64;
-    
-    // Re-sign canonical string with new key so signature is valid for this key,
-    // ensuring the failure explicitly comes from the certificate chain mismatch
-    const signature = await crypto.subtle.sign('Ed25519', pair.privateKey, new TextEncoder().encode(envelope.canonical_string as string));
-    envelope.signature = Buffer.from(new Uint8Array(signature)).toString('base64');
-
-    const issues = await runWithBrowserCrypto(() => LukuFile.verifyEnvelope(envelope, { 
-      allowUntrustedRoots: false,
-      skipCertificateTemporalChecks: true,
-      trustProfile: 'dev'
-    }));
-    assert.ok(issues.some(i => i.code === 'ATTESTATION_FAILED'), 'Expected ATTESTATION_FAILED');
+    const device = createTestDevice(pki);
+    const envelope = environmentEnvelope(device);
+    // Re-sign with a new key so the signature is valid for that key, ensuring the failure
+    // explicitly comes from the certificate binding.
+    const key = mldsaKey();
+    (envelope.device as JsonObject).public_key = key.publicKeyBase64;
+    signRecord(envelope, { deviceId: device.deviceId, key });
+    const issues = await verify(envelope);
+    assert.ok(issues.some((i) => i.code === 'ATTESTATION_FAILED'), 'Expected ATTESTATION_FAILED');
+    assert.ok(issues.some((i) => i.code === 'HEARTBEAT_VERIFICATION_FAILED'), 'Expected HEARTBEAT_VERIFICATION_FAILED');
   });
 
   it('should fail if signature is tampered', async () => {
-    const envelope = await getValidEnvelope();
-    envelope.signature = Buffer.from(new Uint8Array(64)).toString('base64'); // invalid sig
-
-    const issues = await runWithBrowserCrypto(() => LukuFile.verifyEnvelope(envelope, { 
-      allowUntrustedRoots: false,
-      skipCertificateTemporalChecks: true,
-      trustProfile: 'dev'
-    }));
-    assert.ok(issues.some(i => i.code === 'RECORD_SIGNATURE_INVALID'), 'Expected RECORD_SIGNATURE_INVALID');
+    const envelope = environmentEnvelope(createTestDevice(pki));
+    envelope.signature = Buffer.alloc(3309).toString('base64'); // well-formed but invalid
+    const issues = await verify(envelope);
+    assert.ok(issues.some((i) => i.code === 'RECORD_SIGNATURE_INVALID'), 'Expected RECORD_SIGNATURE_INVALID');
   });
 
   it('should fail if device identity is missing', async () => {
-    const envelope = await getValidEnvelope();
+    const envelope = environmentEnvelope(createTestDevice(pki));
     delete envelope.device;
-
-    const issues = await runWithBrowserCrypto(() => LukuFile.verifyEnvelope(envelope, { 
-      allowUntrustedRoots: false,
-      skipCertificateTemporalChecks: true,
-      trustProfile: 'dev'
-    }));
-    assert.ok(issues.some(i => i.code === 'DEVICE_IDENTITY_MISSING'), 'Expected DEVICE_IDENTITY_MISSING');
+    const issues = await verify(envelope);
+    assert.ok(issues.some((i) => i.code === 'DEVICE_IDENTITY_MISSING'), 'Expected DEVICE_IDENTITY_MISSING');
   });
 
   it('should fail if DAC attestation is tampered', async () => {
-    const envelope = await getValidEnvelope();
+    const envelope = environmentEnvelope(createTestDevice(pki));
     envelope.attestation_intermediate_der = Buffer.from('bad_cert').toString('base64');
-
-    const issues = await runWithBrowserCrypto(() => LukuFile.verifyEnvelope(envelope, { 
-      allowUntrustedRoots: false,
-      skipCertificateTemporalChecks: true,
-      trustProfile: 'dev'
-    }));
-    assert.ok(issues.some(i => i.code === 'ATTESTATION_FAILED'), 'Expected ATTESTATION_FAILED');
+    const issues = await verify(envelope);
+    assert.ok(issues.some((i) => i.code === 'ATTESTATION_FAILED'), 'Expected ATTESTATION_FAILED');
   });
 
-  it('should fail when DAC detached signature is absent even if the cert chain still binds the device key', async () => {
-    const envelope = await getValidEnvelope();
-    delete (envelope.identity as JsonObject).dac_signature;
-    delete (envelope.identity as JsonObject).signature;
-    delete envelope.attestation_dac_signature;
-    delete envelope.attestation_signature;
-
-    const issues = await runWithBrowserCrypto(() => LukuFile.verifyEnvelope(envelope, {
-      allowUntrustedRoots: false,
-      skipCertificateTemporalChecks: true,
-      trustProfile: 'dev'
-    }));
+  it('should fail when the record binds no DAC serial even if the cert chain still binds the device key', async () => {
+    const device = createTestDevice(pki);
+    const envelope = environmentEnvelope(device, (record) => { delete (record.identity as JsonObject).dac_serial; });
+    const issues = await verify(envelope);
     assert.ok(
-      issues.some(i => i.code === 'ATTESTATION_FAILED' && i.message.includes('attestationSig missing')),
-      `Expected attestationSig missing failure, got: ${JSON.stringify(issues)}`
+      issues.some((i) => i.code === 'ATTESTATION_FAILED' && i.message.includes('dac_serial')),
+      `Expected unbound dac_serial failure, got: ${JSON.stringify(issues)}`
     );
   });
 
-  it('should fail if a heartbeat signature is present without a trusted heartbeat timestamp', async () => {
-    const envelope = await getValidEnvelope();
-    const identity = envelope.identity as JsonObject;
-    // envelope.heartbeat_signature is already present in the valid envelope
-    delete identity.last_sync_utc;
-    delete envelope.last_sync_utc;
+  it('rejects an envelope that still carries the removed detached DAC signature', async () => {
+    const device = createTestDevice(pki);
+    const envelope = environmentEnvelope(device);
+    envelope.attestation_dac_signature = signText(device.key.secretKey, 'attestation:legacy');
+    const issues = await verify(envelope);
+    assert.deepEqual(issues.filter((i) => i.criticality === 'critical').map((i) => i.code), ['RECORD_ALG_UNSUPPORTED']);
+  });
 
-    const issues = await runWithBrowserCrypto(() => LukuFile.verifyEnvelope(envelope, {
-      allowUntrustedRoots: false,
-      skipCertificateTemporalChecks: true,
-      trustProfile: 'dev'
-    }));
+  it('should fail if a SLAC serial is bound without a trusted heartbeat timestamp', async () => {
+    const envelope = environmentEnvelope(createTestDevice(pki), (record) => { delete (record.identity as JsonObject).last_sync_utc; });
+    const issues = await verify(envelope);
     assert.ok(
-      issues.some(i => i.code === 'ATTESTATION_FAILED' && i.message.includes('Missing trusted heartbeat timestamp')),
+      issues.some((i) => i.code === 'HEARTBEAT_VERIFICATION_FAILED' && i.message.includes('Missing trusted heartbeat timestamp')),
       `Expected heartbeat timestamp failure, got: ${JSON.stringify(issues)}`
     );
   });
 
   it('should fail if canonical string is tampered', async () => {
-    const envelope = await getValidEnvelope();
+    const envelope = environmentEnvelope(createTestDevice(pki));
     envelope.canonical_string = 'tampered:canonical:string';
-
-    const issues = await runWithBrowserCrypto(() => LukuFile.verifyEnvelope(envelope, { 
-      allowUntrustedRoots: false,
-      skipCertificateTemporalChecks: true,
-      trustProfile: 'dev'
-    }));
-    assert.ok(issues.some(i => i.code === 'RECORD_SIGNATURE_INVALID'), 'Expected RECORD_SIGNATURE_INVALID');
+    const issues = await verify(envelope);
+    assert.ok(issues.some((i) => i.code === 'RECORD_SIGNATURE_INVALID'), 'Expected RECORD_SIGNATURE_INVALID');
   });
 });

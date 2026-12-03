@@ -3,29 +3,36 @@
 // against the stored canonical_string the device signed (sdk/ERRORS.md).
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { readFileSync } from 'node:fs';
-import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { webcrypto } from 'node:crypto';
 import { LukuFile, type JsonObject } from '../src/index.js';
+import { createTestDevice, createTestPki, environmentEnvelope, exporterSigner } from './helpers/mldsa-pki.js';
 
 if (!globalThis.crypto) {
   globalThis.crypto = webcrypto as Crypto;
 }
 
-const samples = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', '..', '..', '..', 'samples');
-const envelope = JSON.parse(readFileSync(path.join(samples, 'envelopes', 'test', '1.1.0', 'valid_envelope.json'), 'utf8')) as JsonObject;
-const archive = readFileSync(path.join(samples, 'dotluku', 'test', '1.1.0', 'first-passable-verification-sample.luku'));
+const pki = createTestPki('lukuid-test');
+const device = createTestDevice(pki);
+const envelope = environmentEnvelope(device);
+const testOptions = { trustProfile: 'test', testOnlyTrustedRootsPem: pki.roots };
+
+async function archiveBytes (): Promise<Uint8Array> {
+  const { device: _device, ...record } = structuredClone(envelope);
+  for (const field of Object.keys(device.certFields)) delete record[field];
+  const block = await LukuFile.buildBlockFromRecords(0, 1793774874, null,
+    { device_id: device.deviceId, public_key: device.key.publicKeyBase64, vendor: device.vendor }, [record], device.commonCerts);
+  return (await LukuFile.exportBlocksWithManifest([block], {}, 'tamper codes', {}, exporterSigner())).saveToBytes();
+}
 
 function clone (): JsonObject { return structuredClone(envelope); }
 function payload (e: JsonObject): JsonObject { return e.payload as JsonObject; }
 async function codes (e: JsonObject): Promise<string[]> {
-  const issues = await LukuFile.verifyEnvelope(e, { trustProfile: 'test' });
+  const issues = await LukuFile.verifyEnvelope(e, testOptions);
   return issues.filter((i) => i.criticality === 'critical').map((i) => i.code);
 }
 
 describe('tamper issue codes', () => {
-  it('the untouched test envelope verifies', async () => {
+  it('the untouched ML-DSA-65 test envelope verifies', async () => {
     assert.deepEqual(await codes(clone()), []);
   });
 
@@ -52,10 +59,10 @@ describe('tamper issue codes', () => {
   });
 
   it('a payload change inside an archive reports the same codes as Rust and Python', async () => {
-    const luku = await LukuFile.openBytes(new Uint8Array(archive));
+    const luku = await LukuFile.openBytes(await archiveBytes());
     const record = (luku.blocks[0].batch as JsonObject[]).find((r) => r.type === 'environment') as JsonObject;
     payload(record).battery_percent = Number(payload(record).battery_percent) + 1;
-    const found = (await luku.verify({ trustProfile: 'test' })).filter((i) => i.criticality === 'critical').map((i) => i.code);
+    const found = (await luku.verify(testOptions)).filter((i) => i.criticality === 'critical').map((i) => i.code);
     assert.ok(found.includes('RECORD_CANONICAL_MISMATCH'), found.join(','));
     assert.ok(!found.includes('RECORD_SIGNATURE_INVALID'), found.join(','));
   });
