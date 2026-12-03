@@ -1699,7 +1699,11 @@ async function identityBindingIssues(context: IdentityBindingContext): Promise<V
   const lastSyncUtc = asNumber(identity?.last_sync_utc);
 
   if (context.dacChain.length === 0) {
-    issues.push(issue('ATTESTATION_CHAIN_MISSING', `Missing DAC attestation chain for device ${deviceId}.`, 'warning'));
+    // Only a record that must be DAC bound, or binds a dac_serial, needs the chain
+    // (sdk/ERRORS.md ATTESTATION_CHAIN_MISSING); an auxiliary record binding none does not.
+    if (requiresBinding || dacSerial.length > 0) {
+      issues.push(issue('ATTESTATION_CHAIN_MISSING', `Missing DAC attestation chain for device ${deviceId}.`, 'warning'));
+    }
     if (requiresBinding && dacSerial.length === 0) {
       issues.push(issue('ATTESTATION_FAILED', `Device ${deviceId} failed DAC attestation: record binds no dac_serial and carries no DAC chain`, 'critical'));
     }
