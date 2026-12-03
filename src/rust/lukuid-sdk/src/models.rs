@@ -72,6 +72,13 @@ pub struct LukuidSdkOptions {
      * skipped. Default: none.
      */
     pub extra_headers: Vec<(String, String)>,
+    /**
+     * Caller-pinned extra ML-DSA-65 root certificates (DER) trusted for device
+     * attestation in addition to the built-in LukuID root. Empty by default; chains to
+     * these roots get exactly the same checks as chains to the built-in root. Intended
+     * for development PKIs and tests only.
+     */
+    pub additional_trusted_roots_der: Vec<Vec<u8>>,
 }
 
 impl LukuidSdkOptions {
@@ -119,6 +126,7 @@ impl Default for LukuidSdkOptions {
             crl_cache_path: None,
             crl_refresh_interval_hours: 4,
             extra_headers: Vec::new(),
+            additional_trusted_roots_der: Vec::new(),
         }
     }
 }

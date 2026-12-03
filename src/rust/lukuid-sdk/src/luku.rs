@@ -475,7 +475,13 @@ impl LukuFile {
         [
             Self::format_canonical_field(identity.and_then(|i| i.get("dac_serial")), CanonKind::Str),
             Self::format_canonical_field(identity.and_then(|i| i.get("slac_serial")), CanonKind::Str),
-            Self::format_canonical_field(identity.and_then(|i| i.get("last_sync_utc")), CanonKind::IntRaw),
+            // last_sync_utc 0 means "never synced" (protobuf default) and is an empty component.
+            Self::format_canonical_field(
+                identity
+                    .and_then(|i| i.get("last_sync_utc"))
+                    .filter(|v| v.as_i64() != Some(0) && v.as_str() != Some("0")),
+                CanonKind::IntRaw,
+            ),
         ]
     }
 

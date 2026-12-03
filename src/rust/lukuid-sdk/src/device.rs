@@ -542,7 +542,7 @@ impl Device {
                 .and_then(|v| v.as_u64())
                 .map(|u| u as u32),
             trust_profile: options.trust_profile.clone(),
-            additional_trusted_roots_der: Vec::new(),
+            additional_trusted_roots_der: options.additional_trusted_roots_der.clone(),
         };
 
         let verification = verify_device_attestation(&inputs, self.revocation_manager.as_deref());

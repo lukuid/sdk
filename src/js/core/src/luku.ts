@@ -886,7 +886,8 @@ function identityBindingSuffix(record: JsonObject): string[] {
   return [
     asString(identity.dac_serial) ?? '',
     asString(identity.slac_serial) ?? '',
-    formatCanonicalField(identity.last_sync_utc, 'int')
+    // last_sync_utc 0 means "never synced" (protobuf default) and is an empty component.
+    identity.last_sync_utc === 0 || identity.last_sync_utc === '0' ? '' : formatCanonicalField(identity.last_sync_utc, 'int')
   ];
 }
 

@@ -1427,7 +1427,8 @@ def _identity_binding_suffix(record: dict[str, Any]) -> list[str]:
     return [
         dac_serial if isinstance(dac_serial, str) else "",
         slac_serial if isinstance(slac_serial, str) else "",
-        _canonical_uint(identity.get("last_sync_utc")),
+        # last_sync_utc 0 means "never synced" (protobuf default) and is an empty component.
+        _canonical_uint(identity.get("last_sync_utc")) if identity.get("last_sync_utc") not in (0, "0") else "",
     ]
 
 
