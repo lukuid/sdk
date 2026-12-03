@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
-// Genesis record rule: a native record whose previous_signature is the base64 of
-// exactly 32 bytes must carry SHA-256 of the device's raw Ed25519 public key,
-// and match genesis_hash if present. Independent of the (reissuable) DAC.
+// Genesis record rule: a native record is the Genesis Record iff its previous_signature
+// equals base64(SHA-256(raw 1952-byte ML-DSA-65 public key)), whatever its ctr; genesis_hash,
+// when present, must match. Independent of the (reissuable) DAC. Every link is 32 bytes, so
+// genesis is never detected by length.
+mod common;
+
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
-use ed25519_dalek::{Signer, SigningKey};
-use lukuid_sdk::luku::{LukuDeviceIdentity, LukuExportOptions, LukuFile, LukuVerifyOptions, VerificationIssue};
+use common::*;
+use lukuid_sdk::luku::{LukuExportOptions, LukuFile, LukuVerifyOptions, VerificationIssue};
 use rand_core::{OsRng, RngCore};
 use serde_json::json;
-use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 
 fn random_b64(len: usize) -> String {
@@ -25,15 +27,9 @@ fn genesis_issues(
     genesis_hash: Option<fn(&str) -> String>,
     dac_b64: Option<String>,
 ) -> Vec<VerificationIssue> {
-    let signing_key = SigningKey::generate(&mut OsRng);
-    let raw_key = signing_key.verifying_key().to_bytes();
-    let key_hash = BASE64.encode(Sha256::digest(raw_key));
-    let device_id = format!("LUK-GENESIS-{}", OsRng.next_u32());
-    let device = LukuDeviceIdentity {
-        device_id: device_id.clone(),
-        public_key: BASE64.encode(raw_key),
-        vendor: Some("LUKUID".to_string()),
-    };
+    let pki = TestPki::new("dev");
+    let device = TestDevice::new(&pki);
+    let key_hash = device.genesis();
     let mut payload = json!({ "ctr": 7, "timestamp_utc": 1000 });
     if let Some(hash) = genesis_hash {
         payload["genesis_hash"] = json!(hash(&key_hash));
@@ -41,13 +37,14 @@ fn genesis_issues(
     let records = vec![json!({
         "type": "scan",
         "vendor": "LUKUID",
-        "signature": BASE64.encode(signing_key.sign(b"can1").to_bytes()),
+        "alg": "ML-DSA-65",
+        "signature": device.sign(b"can1"),
         "previous_signature": previous(&key_hash),
         "canonical_string": "can1",
         "payload": payload
     })];
-    let path = std::env::temp_dir().join(format!("{}.luku", device_id));
-    LukuFile::export_with_identity(records, &path, device, HashMap::new(), &signing_key, LukuExportOptions::default()).unwrap();
+    let path = std::env::temp_dir().join(format!("{}-{}.luku", device.device_id, OsRng.next_u32()));
+    LukuFile::export_with_identity(records, &path, device.identity(), HashMap::new(), &exporter_key(), LukuExportOptions::default()).unwrap();
     let data = std::fs::read(&path).unwrap();
     let _ = std::fs::remove_file(&path);
     let mut archive = LukuFile::open_bytes(&data).unwrap();
@@ -77,9 +74,11 @@ fn does_not_depend_on_the_dac() {
 }
 
 #[test]
-fn rejects_32_byte_previous_signature_not_matching_public_key() {
-    let issues = genesis_issues(|_: &str| random_b64(32), None, None);
-    assert!(issues.iter().any(|i| i.message.contains("SHA-256 of its public key")));
+fn rejects_genesis_hash_not_matching_public_key() {
+    // Converted: a 32-byte previous_signature is now an ordinary digest link, so the
+    // mismatch is caught through a genesis_hash that is not the SHA-256 of the key.
+    let issues = genesis_issues(|_: &str| random_b64(32), Some(|_: &str| random_b64(32)), None);
+    assert!(issues.iter().any(|i| i.message.contains("SHA-256 of its public key")), "{issues:?}");
 }
 
 #[test]
@@ -89,6 +88,8 @@ fn rejects_genesis_hash_differing_from_previous_signature() {
 }
 
 #[test]
-fn sixty_four_byte_previous_signature_is_not_genesis() {
-    assert!(genesis_issues(|_: &str| random_b64(64), Some(|_: &str| "genesis_fake".to_string()), None).is_empty());
+fn thirty_two_byte_link_that_is_not_the_anchor_is_not_genesis() {
+    // Converted from "64-byte previous_signature is not genesis": every link is now 32 bytes,
+    // and only equality with the anchor makes a record genesis.
+    assert!(genesis_issues(|_: &str| random_b64(32), None, None).is_empty());
 }

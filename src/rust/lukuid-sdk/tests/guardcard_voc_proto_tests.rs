@@ -1,7 +1,8 @@
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
-use ed25519_dalek::{Signer, SigningKey};
+use lukuid_sdk::mldsa;
 use lukuid_sdk::{framing::LukuDecoder, LukuFile, LukuVerifyOptions};
 use serde_json::json;
+use sha2::{Digest, Sha256};
 
 const MAGIC: [u8; 8] = [0x4C, 0x55, 0x4B, 0x55, 0x49, 0x44, 0x01, 0x7E];
 
@@ -93,15 +94,18 @@ fn test_decoder_maps_voc_raw_and_voc_index_from_environment_frames() {
 
 #[test]
 fn test_verify_envelope_accepts_new_voc_canonical_and_rejects_old_format() {
-    let signing_key = SigningKey::from_bytes(&rand::random::<[u8; 32]>());
-    let public_key = BASE64.encode(signing_key.verifying_key().as_bytes());
+    let signing_key = mldsa::signing_key_from_seed(&rand::random::<[u8; 32]>());
+    let public_key = mldsa::public_key_b64(&signing_key);
+    // A 32-byte Signature Digest Link to a non-genesis predecessor, and the real genesis anchor.
+    let prev = BASE64.encode(Sha256::digest(b"predecessor signature"));
+    let genesis_hash = mldsa::genesis_anchor(&public_key).unwrap();
     // Content fields alphabetical per LUKU.md: accel_g_x, accel_g_y, accel_g_z,
     // battery_percent, gps_*(absent), humidity_pct, lux, mobile_*(absent),
     // pressure_hpa, tamper, temp_c, vbus_present, voc_index, voc_raw.
     let canonical = format!(
-        "GC-TEST-1:{public_key}:environment:ENV-VOC-1:4502:1770823456:3600000000:v1.0.0:0.01:0.02:1.00:85:::::::::45.20:350.50:::::::::::::1013.20:false:22.40:false:110:30000:genesis_fake"
+        "GC-TEST-1:{public_key}:environment:ENV-VOC-1:4502:1770823456:3600000000:v1.0.0:0.01:0.02:1.00:85:::::::::45.20:350.50:::::::::::::1013.20:false:22.40:false:110:30000:{prev}:::"
     );
-    let signature = BASE64.encode(signing_key.sign(canonical.as_bytes()).to_bytes());
+    let signature = mldsa::sign_b64(&signing_key, canonical.as_bytes());
 
     let envelope = json!({
         "type": "environment",
@@ -114,8 +118,9 @@ fn test_verify_envelope_accepts_new_voc_canonical_and_rejects_old_format() {
             "device_id": "GC-TEST-1",
             "public_key": public_key
         },
+        "alg": "ML-DSA-65",
         "signature": signature,
-        "previous_signature": "genesis_fake",
+        "previous_signature": prev,
         "canonical_string": canonical,
         "payload": {
             "ctr": 4502,
@@ -132,7 +137,7 @@ fn test_verify_envelope_accepts_new_voc_canonical_and_rejects_old_format() {
             "voc_index": 110,
             "tamper": false,
             "accel_g": { "x": 0.01, "y": 0.02, "z": 1.0 },
-            "genesis_hash": "genesis_fake"
+            "genesis_hash": genesis_hash
         }
     });
 
@@ -147,7 +152,7 @@ fn test_verify_envelope_accepts_new_voc_canonical_and_rejects_old_format() {
     // Same field order, but voc_raw omitted — regression guard against the
     // pre-VOC-raw wire format being silently accepted.
     let old_canonical = format!(
-        "GC-TEST-1:{public_key}:environment:ENV-VOC-1:4502:1770823456:3600000000:v1.0.0:0.01:0.02:1.00:85:::::::::45.20:350.50:::::::::::::1013.20:false:22.40:false:110::genesis_fake"
+        "GC-TEST-1:{public_key}:environment:ENV-VOC-1:4502:1770823456:3600000000:v1.0.0:0.01:0.02:1.00:85:::::::::45.20:350.50:::::::::::::1013.20:false:22.40:false:110::{prev}:::"
     );
     let mut invalid_envelope = envelope.clone();
     invalid_envelope["canonical_string"] = json!(old_canonical);

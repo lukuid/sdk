@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
-use ed25519_dalek::{Signature, Signer, Verifier, VerifyingKey};
+use crate::mldsa;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -13,45 +13,95 @@ use std::sync::Arc;
 use zip::write::FileOptions;
 use zip::{ZipArchive, ZipWriter};
 
-/// Genesis record (dotluku spec "Genesis Anchoring"): a native record whose
-/// previous_signature is the canonical base64 of exactly 32 bytes carries
-/// SHA-256 of the device's raw Ed25519 public key instead of a 64-byte
-/// predecessor signature. That value must match the record's public key, and
-/// genesis_hash when present. The key survives DAC reissue.
+/// Genesis record (dotluku "Genesis Anchoring"): a native record is the Genesis Record iff
+/// its previous_signature equals base64(SHA-256(raw 1952-byte ML-DSA-65 public_key)),
+/// whatever its ctr. Every link is the base64 of 32 bytes, so genesis is never detected by
+/// length. genesis_hash, when present, must equal that anchor. The key survives DAC reissue.
 fn genesis_record_issue(
     previous_signature: &str,
     genesis_hash: &str,
     public_key_b64: &str,
     device_id: &str,
 ) -> Option<VerificationIssue> {
-    let previous = BASE64.decode(previous_signature).ok()?;
-    if previous.len() != 32 || BASE64.encode(&previous) != previous_signature {
-        return None;
-    }
     let mismatch = |message: String| VerificationIssue {
         code: "GENESIS_HASH_MISMATCH".to_string(),
         message,
         criticality: Criticality::Critical,
     };
-    let Some(public_key) = BASE64.decode(public_key_b64).ok().filter(|bytes| bytes.len() == 32) else {
+    let Some(anchor) = mldsa::genesis_anchor(public_key_b64) else {
+        if genesis_hash.is_empty() {
+            return None;
+        }
         return Some(mismatch(format!(
-            "Genesis record for device {} cannot be anchored: device public key missing or invalid.",
+            "Genesis record for device {} cannot be anchored: device public key missing or not a 1952-byte ML-DSA-65 key.",
             device_id
         )));
     };
-    if Sha256::digest(&public_key).as_slice() != previous.as_slice() {
-        return Some(mismatch(format!(
-            "Genesis record for device {} has previous_signature that does not match the SHA-256 of its public key.",
-            device_id
-        )));
+    if previous_signature == anchor {
+        if !genesis_hash.is_empty() && genesis_hash != previous_signature {
+            return Some(mismatch(format!(
+                "Genesis record for device {} has genesis_hash that does not match previous_signature.",
+                device_id
+            )));
+        }
+        return None;
     }
-    if !genesis_hash.is_empty() && genesis_hash != previous_signature {
+    if !genesis_hash.is_empty() && genesis_hash != anchor {
         return Some(mismatch(format!(
-            "Genesis record for device {} has genesis_hash that does not match previous_signature.",
+            "Record for device {} carries a genesis_hash that does not match the SHA-256 of its public key.",
             device_id
         )));
     }
     None
+}
+
+/// dotluku "Signature Algorithm Profile": a device-signed record (or envelope) that is not
+/// ML-DSA-65 — a legacy Ed25519/ECDSA record, a wrong-length key or signature, or one that
+/// still carries the removed detached dac_signature/heartbeat_signature — is rejected.
+fn record_alg_issues(record: &Value, public_key_b64: &str, context: &str) -> Vec<VerificationIssue> {
+    let mut reasons = Vec::new();
+    // The spec requires every device-signed record to declare alg ML-DSA-65;
+    // a missing alg fails closed like a wrong one.
+    match record.get("alg").and_then(Value::as_str) {
+        Some(alg) if alg == mldsa::ALG => {}
+        Some(alg) => reasons.push(format!("record alg {alg}")),
+        None => reasons.push("record alg missing".to_string()),
+    }
+    let identity = record.get("identity");
+    if let Some(alg) = identity.and_then(|i| i.get("alg")).and_then(Value::as_str) {
+        if alg != mldsa::ALG {
+            reasons.push(format!("identity alg {alg}"));
+        }
+    }
+    if mldsa::decode_public_key_b64(public_key_b64).is_none() {
+        reasons.push("public_key is not a 1952-byte ML-DSA-65 key".to_string());
+    }
+    if let Some(sig) = record.get("signature").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+        if mldsa::decode_signature_b64(sig).is_none() {
+            reasons.push("signature is not a 3309-byte ML-DSA-65 signature".to_string());
+        }
+    }
+    for field in ["dac_signature", "heartbeat_signature"] {
+        if identity.and_then(|i| i.get(field)).is_some() || record.get(field).is_some() {
+            reasons.push(format!("carries removed detached {field}"));
+        }
+    }
+    if record.get("attestation_dac_signature").is_some() {
+        reasons.push("carries removed detached attestation_dac_signature".to_string());
+    }
+    if reasons.is_empty() {
+        return Vec::new();
+    }
+    vec![VerificationIssue {
+        code: "RECORD_ALG_UNSUPPORTED".to_string(),
+        message: format!(
+            "Record{} is not {} evidence: {}.",
+            context,
+            mldsa::ALG,
+            reasons.join("; ")
+        ),
+        criticality: Criticality::Critical,
+    }]
 }
 
 pub const LUKU_MIMETYPE: &str = "application/vnd.lukuid.package+zip";
@@ -93,8 +143,11 @@ pub struct LukuBlock {
     pub heartbeat_intermediate_der: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub heartbeat_root_fingerprint: Option<String>,
+    /// Removed from the format: records bind DAC/SLAC through the Identity Binding Suffix.
+    /// Never emitted; a legacy block that carries it is rejected (`RECORD_ALG_UNSUPPORTED`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub attestation_dac_signature: Option<String>,
+    /// Removed from the format; see `attestation_dac_signature`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub heartbeat_signature: Option<String>,
     pub batch: Vec<Value>,
@@ -159,6 +212,10 @@ pub struct LukuVerifyOptions {
     pub require_continuity: bool,
     pub attachments: Option<HashMap<String, Vec<u8>>>,
     pub revocation_manager: Option<Arc<crate::revocation::RevocationManager>>,
+    /// Caller-pinned extra ML-DSA-65 root certificates (DER) trusted in addition to the
+    /// built-in LukuID root, e.g. a throwaway test PKI. Empty by default; chains to these
+    /// roots are verified exactly like chains to the built-in root.
+    pub additional_trusted_roots_der: Vec<Vec<u8>>,
 }
 
 impl Default for LukuVerifyOptions {
@@ -173,6 +230,7 @@ impl Default for LukuVerifyOptions {
             require_continuity: false,
             attachments: None,
             revocation_manager: None,
+            additional_trusted_roots_der: Vec::new(),
         }
     }
 }
@@ -396,27 +454,29 @@ impl LukuFile {
             .filter(|value| !value.is_empty())
     }
 
+    fn exporter_alg(&self) -> Option<&str> {
+        self.manifest.extra.get("exporter_alg").and_then(Value::as_str)
+    }
+
+    /// Pure ML-DSA-65 verification of a base64 signature with a base64 raw public key.
     fn verify_detached_signature(
         public_key_b64: &str,
         payload: &[u8],
         signature_b64: &str,
     ) -> bool {
-        let Ok(pubkey_bytes) = BASE64.decode(public_key_b64) else {
-            return false;
-        };
-        let Ok(sig_bytes) = BASE64.decode(signature_b64) else {
-            return false;
-        };
-        let Ok(public_key) =
-            VerifyingKey::from_bytes(pubkey_bytes[..32].try_into().unwrap_or(&[0u8; 32]))
-        else {
-            return false;
-        };
-        let Ok(signature) = Signature::from_slice(&sig_bytes) else {
-            return false;
-        };
+        mldsa::verify_b64(public_key_b64, payload, signature_b64)
+    }
 
-        public_key.verify(payload, &signature).is_ok()
+    /// Identity Binding Suffix (dotluku "Signature Algorithm Profile"):
+    /// `{identity.dac_serial}:{identity.slac_serial}:{identity.last_sync_utc}`, each absent
+    /// value an empty component.
+    fn identity_binding_suffix(record: &Value) -> [String; 3] {
+        let identity = record.get("identity");
+        [
+            Self::format_canonical_field(identity.and_then(|i| i.get("dac_serial")), CanonKind::Str),
+            Self::format_canonical_field(identity.and_then(|i| i.get("slac_serial")), CanonKind::Str),
+            Self::format_canonical_field(identity.and_then(|i| i.get("last_sync_utc")), CanonKind::IntRaw),
+        ]
     }
 
     /// Formats one field's JSON value per its CanonKind. Returns the empty
@@ -870,6 +930,7 @@ impl LukuFile {
             _ => return None,
         }
 
+        parts.extend(Self::identity_binding_suffix(record));
         Some(parts.join(":"))
     }
 
@@ -976,13 +1037,13 @@ impl LukuFile {
             let alg = ca.get("alg").and_then(Value::as_str).unwrap_or("");
             let signer = ca.get("device_id").and_then(Value::as_str).unwrap_or("");
             let canonical = Self::verification_payload(record, signer);
-            let parsed = BASE64.decode(block_public_key).ok().filter(|b| b.len() == 32)
-                .and_then(|b| VerifyingKey::from_bytes(b.as_slice().try_into().ok()?).ok());
+            if alg != mldsa::ALG {
+                issues.push(VerificationIssue { code: "RECORD_ALG_UNSUPPORTED".into(), message: format!("verification record {record_id} collector_attestation uses {alg}, only {} is accepted.", mldsa::ALG), criticality: Criticality::Critical });
+            }
             let verified = sig == record.get("signature").and_then(Value::as_str).unwrap_or("")
                 && alg == record.get("alg").and_then(Value::as_str).unwrap_or("")
-                && alg == "ED25519" && signer == block_device_id
-                && parsed.zip(BASE64.decode(sig).ok().and_then(|b| Signature::from_slice(&b).ok()))
-                    .map(|(key, signature)| key.verify(canonical.as_bytes(), &signature).is_ok()).unwrap_or(false);
+                && alg == mldsa::ALG && signer == block_device_id
+                && mldsa::verify_b64(block_public_key, canonical.as_bytes(), sig);
             collector_verified = Some(verified);
             if !verified {
                 issues.push(VerificationIssue { code: "RECORD_VERIFICATION_COLLECTOR_ATTESTATION_INVALID".into(), message: format!("verification record {record_id} collector signature could not be authenticated."), criticality: Criticality::Critical });
@@ -1096,7 +1157,10 @@ impl LukuFile {
                     last_signature.as_deref(),
                     Self::record_previous_signature(&record),
                 ) {
-                    if !previous_signature.is_empty() && previous_signature != last_sig {
+                    // Signature Digest Link: the link is base64(SHA-256(raw previous signature)).
+                    if !previous_signature.is_empty()
+                        && mldsa::signature_digest_link(last_sig).as_deref() != Some(previous_signature)
+                    {
                         should_split = true;
                     }
                 }
@@ -1388,10 +1452,6 @@ impl LukuFile {
         let is_aux_record = matches!(r#type, "attachment" | "location" | "custody");
         let payload = envelope.get("payload");
         let ctr = payload.and_then(|p| p.get("ctr")).and_then(|v| v.as_u64());
-        let attestation_record_id = envelope
-            .get("id")
-            .and_then(|v| v.as_str())
-            ;
         let timestamp = payload
             .and_then(|p| p.get("timestamp_utc"))
             .and_then(|v| v.as_u64())
@@ -1460,8 +1520,19 @@ impl LukuFile {
             Some(pem)
         }
 
+        for issue in record_alg_issues(envelope, public_key, "") {
+            Self::push_issue(&mut issues, debug_logging, None, issue);
+        }
         if !options.allow_untrusted_roots {
             let identity = envelope.get("identity");
+            let dac_serial = identity
+                .and_then(|i| i.get("dac_serial"))
+                .and_then(|v| v.as_str())
+                .filter(|v| !v.is_empty());
+            let slac_serial = identity
+                .and_then(|i| i.get("slac_serial"))
+                .and_then(|v| v.as_str())
+                .filter(|v| !v.is_empty());
 
             let dac_der = envelope
                 .get("attestation_dac_der")
@@ -1506,12 +1577,6 @@ impl LukuFile {
                 attestation_chain.push_str(&pem);
             }
 
-            let attestation_sig = envelope
-                .get("attestation_dac_signature")
-                .and_then(|v| v.as_str())
-                .or_else(|| identity.and_then(|i| i.get("dac_signature")).and_then(|v| v.as_str()))
-                .unwrap_or("");
-
             if attestation_chain.is_empty() {
                 Self::push_issue(
                     &mut issues,
@@ -1523,7 +1588,7 @@ impl LukuFile {
                         criticality: Criticality::Warning,
                     },
                 );
-                if attestation_sig.is_empty() {
+                if dac_serial.is_none() {
                     Self::push_issue(
                         &mut issues,
                         debug_logging,
@@ -1531,41 +1596,23 @@ impl LukuFile {
                         VerificationIssue {
                             code: "ATTESTATION_FAILED".to_string(),
                             message: format!(
-                                "Device {} failed DAC attestation: attestationSig missing",
+                                "Device {} failed DAC attestation: identity.dac_serial missing",
                                 device_id
                             ),
                             criticality: Criticality::Critical,
                         },
                     );
                 }
-            } else if attestation_sig.is_empty() {
-                Self::push_issue(
-                    &mut issues,
-                    debug_logging,
-                    None,
-                    VerificationIssue {
-                        code: "ATTESTATION_FAILED".to_string(),
-                        message: format!(
-                            "Device {} failed DAC attestation: attestationSig missing",
-                            device_id
-                        ),
-                        criticality: Criticality::Critical,
-                    },
-                );
             } else {
-                let result = crate::attestation::verify_device_attestation(
-                    &crate::attestation::DeviceAttestationInputs {
-                        id: device_id.to_string(),
-                        key: public_key.to_string(),
-                        attestation_sig: attestation_sig.to_string(),
-                        ctr,
+                let result = crate::attestation::verify_dac_binding(
+                    &crate::attestation::IdentityBindingInputs {
+                        public_key: public_key.to_string(),
+                        bound_serial: dac_serial.map(String::from),
                         vendor: vendor.clone(),
-                        record_id: attestation_record_id.map(|value| value.to_string()),
-                        certificate_chain: Some(attestation_chain.clone()),
+                        certificate_chain: attestation_chain.clone(),
                         created: None,
-                        attestation_alg: None,
-                        attestation_payload_version: None,
                         trust_profile: options.trust_profile.clone(),
+                        additional_trusted_roots_der: options.additional_trusted_roots_der.clone(),
                     },
                     options.revocation_manager.as_deref(),
                 );
@@ -1623,160 +1670,83 @@ impl LukuFile {
                         .and_then(|v| v.as_str())
                 });
 
-            if let Some(slac_der) = slac_der {
-                let mut slac_chain = String::new();
-                if let Some(pem) = pem_from_der_string(Some(slac_der)) {
-                    slac_chain.push_str(&pem);
-                }
+            let mut slac_chain = String::new();
+            if let Some(pem) = pem_from_der_string(slac_der) {
+                slac_chain.push_str(&pem);
+            }
+            if !slac_chain.is_empty() {
                 if let Some(pem) = pem_from_der_string(hb_man_der) {
                     slac_chain.push_str(&pem);
                 }
                 if let Some(pem) = pem_from_der_string(hb_int_der) {
                     slac_chain.push_str(&pem);
                 }
+            }
 
-                if !slac_chain.is_empty() {
-                    let result = crate::attestation::validate_certificate_chain(
-                        &slac_chain,
-                        if options.skip_certificate_temporal_checks {
+            let heartbeat_failure = |reason: String| VerificationIssue {
+                code: "HEARTBEAT_VERIFICATION_FAILED".to_string(),
+                message: format!("Device {} failed SLAC (heartbeat) verification: {}", device_id, reason),
+                criticality: Criticality::Critical,
+            };
+
+            if slac_chain.is_empty() {
+                if slac_serial.is_some() {
+                    Self::push_issue(
+                        &mut issues,
+                        debug_logging,
+                        None,
+                        VerificationIssue {
+                            code: "HEARTBEAT_CHAIN_MISSING".to_string(),
+                            message: format!("Missing SLAC heartbeat chain for device {}.", device_id),
+                            criticality: Criticality::Warning,
+                        },
+                    );
+                }
+            } else {
+                let last_sync_utc = identity
+                    .and_then(|i| i.get("last_sync_utc"))
+                    .and_then(|v| v.as_i64())
+                    .or_else(|| envelope.get("last_sync_utc").and_then(|v| v.as_i64()));
+                let result = crate::attestation::verify_slac_binding(
+                    &crate::attestation::IdentityBindingInputs {
+                        public_key: public_key.to_string(),
+                        bound_serial: slac_serial.map(String::from),
+                        vendor: None,
+                        certificate_chain: slac_chain.clone(),
+                        created: if options.skip_certificate_temporal_checks {
                             None
                         } else {
                             timestamp.map(|t| t as i64)
                         },
-                        &options.trust_profile,
-                        options.revocation_manager.as_deref(),
+                        trust_profile: options.trust_profile.clone(),
+                        additional_trusted_roots_der: options.additional_trusted_roots_der.clone(),
+                    },
+                    options.revocation_manager.as_deref(),
+                );
+                if !result.ok {
+                    Self::push_issue(&mut issues, debug_logging, None, heartbeat_failure(result.reason.unwrap_or_default()));
+                } else if last_sync_utc.unwrap_or_default() <= 0 {
+                    Self::push_issue(
+                        &mut issues,
+                        debug_logging,
+                        None,
+                        heartbeat_failure("Missing trusted heartbeat timestamp".to_string()),
                     );
-                    if !result.ok {
+                } else if let (Some(record_ts), Some(last_sync_utc)) = (timestamp, last_sync_utc) {
+                    if last_sync_utc as u64 > record_ts {
                         Self::push_issue(
                             &mut issues,
                             debug_logging,
                             None,
                             VerificationIssue {
-                                code: "ATTESTATION_FAILED".to_string(),
+                                code: "LAST_SYNC_AFTER_RECORD".to_string(),
                                 message: format!(
-                                    "Device {} failed SLAC (heartbeat) attestation: {}",
-                                    device_id,
-                                    result.reason.unwrap_or_default()
+                                    "Device {} reports last_sync_utc {} after record timestamp {}.",
+                                    device_id, last_sync_utc, record_ts
                                 ),
                                 criticality: Criticality::Critical,
                             },
                         );
-                    } else if !public_key.is_empty() {
-                        if let Some(cert_public_keys) = &result.cert_public_keys {
-                            if let Some(leaf_public_key) = cert_public_keys.first() {
-                                if !crate::attestation::public_key_matches_ed25519_certificate_leaf(
-                                    leaf_public_key,
-                                    public_key,
-                                ) {
-                                    Self::push_issue(
-                                        &mut issues,
-                                        debug_logging,
-                                        None,
-                                        VerificationIssue {
-                                            code: "ATTESTATION_FAILED".to_string(),
-                                            message: format!(
-                                                "Device {} failed SLAC (heartbeat) attestation: SLAC leaf public key does not match envelope public_key",
-                                                device_id
-                                            ),
-                                            criticality: Criticality::Critical,
-                                        },
-                                    );
-                                } else {
-                                    let slac_signature = envelope
-                                        .get("heartbeat_signature")
-                                        .and_then(|v| v.as_str())
-                                        .or_else(|| {
-                                            identity
-                                                .and_then(|i| i.get("heartbeat_signature"))
-                                                .and_then(|v| v.as_str())
-                                        })
-                                        .unwrap_or("");
-                                    if !slac_signature.is_empty() {
-                                        let last_sync_utc = identity
-                                            .and_then(|i| i.get("last_sync_utc"))
-                                            .and_then(|v| v.as_i64())
-                                            .or_else(|| envelope.get("last_sync_utc").and_then(|v| v.as_i64()));
-                                        if last_sync_utc.is_none() || last_sync_utc.unwrap_or_default() <= 0 {
-                                            Self::push_issue(
-                                                &mut issues,
-                                                debug_logging,
-                                                None,
-                                                VerificationIssue {
-                                                    code: "ATTESTATION_FAILED".to_string(),
-                                                    message: format!(
-                                                        "Device {} failed SLAC (heartbeat) attestation: Missing trusted heartbeat timestamp",
-                                                        device_id
-                                                    ),
-                                                    criticality: Criticality::Critical,
-                                                },
-                                            );
-                                        } else if let (Some(record_ts), Some(last_sync_utc)) =
-                                            (timestamp, last_sync_utc)
-                                        {
-                                            if last_sync_utc > 0 && last_sync_utc as u64 > record_ts {
-                                                Self::push_issue(
-                                                    &mut issues,
-                                                    debug_logging,
-                                                    None,
-                                                    VerificationIssue {
-                                                        code: "LAST_SYNC_AFTER_RECORD".to_string(),
-                                                        message: format!(
-                                                            "Device {} reports last_sync_utc {} after record timestamp {}.",
-                                                            device_id, last_sync_utc, record_ts
-                                                        ),
-                                                        criticality: Criticality::Critical,
-                                                    },
-                                                );
-                                            } else {
-                                                let heartbeat_result =
-                                                    crate::attestation::verify_heartbeat_attestation(
-                                                        &crate::attestation::HeartbeatAttestationInputs {
-                                                            id: device_id.to_string(),
-                                                            heartbeat_sig: slac_signature.to_string(),
-                                                            last_sync_utc,
-                                                            ctr,
-                                                            record_id: attestation_record_id.map(|value| value.to_string()),
-                                                            certificate_chain: Some(slac_chain.clone()),
-                                                            trust_profile: options.trust_profile.clone(),
-                                                        },
-                                                        options.revocation_manager.as_deref(),
-                                                    );
-                                                if !heartbeat_result.ok {
-                                                    Self::push_issue(
-                                                        &mut issues,
-                                                        debug_logging,
-                                                        None,
-                                                        VerificationIssue {
-                                                            code: "ATTESTATION_FAILED".to_string(),
-                                                            message: format!(
-                                                                "Device {} failed SLAC (heartbeat) attestation: {}",
-                                                                device_id,
-                                                                heartbeat_result.reason.unwrap_or_default()
-                                                            ),
-                                                            criticality: Criticality::Critical,
-                                                        },
-                                                    );
-                                                }
-                                            }
-                                        }
-                                    } else {
-                                        Self::push_issue(
-                                            &mut issues,
-                                            debug_logging,
-                                            None,
-                                            VerificationIssue {
-                                                code: "ATTESTATION_FAILED".to_string(),
-                                                message: format!(
-                                                    "Device {} failed SLAC (heartbeat) attestation: heartbeatSig missing",
-                                                    device_id
-                                                ),
-                                                criticality: Criticality::Critical,
-                                            },
-                                        );
-                                    }
-                                }
-                            }
-                        }
                     }
                 }
             }
@@ -2065,6 +2035,18 @@ impl LukuFile {
                     criticality: Criticality::Critical,
                 },
             );
+        } else if self.exporter_alg().is_some_and(|alg| alg != mldsa::ALG)
+            || self.exporter_public_key().is_some_and(|key| mldsa::decode_public_key_b64(key).is_none())
+        {
+            Self::push_issue(&mut issues, debug_logging, Some("archive"), VerificationIssue {
+                code: "RECORD_ALG_UNSUPPORTED".to_string(),
+                message: format!(
+                    "The manifest exporter key is not {} (exporter_alg {:?}); manifest.sig cannot be accepted.",
+                    mldsa::ALG,
+                    self.exporter_alg()
+                ),
+                criticality: Criticality::Critical,
+            });
         } else if let Some(public_key) = self.exporter_public_key() {
             if let Some(manifest_raw) = &self.manifest_raw {
                 if !Self::verify_detached_signature(
@@ -2277,6 +2259,23 @@ impl LukuFile {
                 );
             }
 
+            if block.attestation_dac_signature.is_some() || block.heartbeat_signature.is_some() {
+                Self::push_issue(
+                    &mut issues,
+                    debug_logging,
+                    Some(block_context.as_str()),
+                    VerificationIssue {
+                        code: "RECORD_ALG_UNSUPPORTED".to_string(),
+                        message: format!(
+                            "Block {} carries the removed detached attestation_dac_signature/heartbeat_signature (legacy, not {} evidence).",
+                            i,
+                            mldsa::ALG
+                        ),
+                        criticality: Criticality::Critical,
+                    },
+                );
+            }
+
             prev_hash = Some(block.block_hash.clone());
         }
 
@@ -2430,6 +2429,12 @@ impl LukuFile {
                     ));
                 }
 
+                if !skips_device_signature {
+                    for issue in record_alg_issues(record, public_key, &format!(" type {} on device {}", r#type, device_id)) {
+                        Self::push_issue(&mut issues, debug_logging, Some(record_context.as_str()), issue);
+                    }
+                }
+
                 if !device_id.is_empty() {
                     // Check if this is the first time we see this device
                     let is_first = !is_non_chain_advancing && !has_seen_device.contains_key(device_id);
@@ -2462,7 +2467,9 @@ impl LukuFile {
                     // Chain verification
                     if !is_non_chain_advancing {
                         if let Some(last_sig) = last_sigs.get(device_id) {
-                            if prev_record_sig != last_sig {
+                            // Signature Digest Link: previous_signature must equal
+                            // base64(SHA-256(raw decoded signature of the preceding record)).
+                            if mldsa::signature_digest_link(last_sig).as_deref() != Some(prev_record_sig) {
                                 if debug_logging {
                                     Self::debug_log(format!(
                                         "{record_context} previous_signature expected={} actual={}",
@@ -2558,9 +2565,7 @@ impl LukuFile {
 
                     // Attestation Verification
                     if !options.allow_untrusted_roots {
-                        use crate::attestation::{
-                            verify_device_attestation, DeviceAttestationInputs,
-                        };
+                        use crate::attestation::{verify_dac_binding, IdentityBindingInputs};
 
                         let mut dac_chain = block_dac_chain.clone();
                         // Support record-level certificates if they exist (identity.dac_der, etc)
@@ -2592,11 +2597,11 @@ impl LukuFile {
                             }
                         }
 
-                        let attestation_sig = record
+                        let dac_serial = record
                             .get("identity")
-                            .and_then(|i| i.get("dac_signature"))
+                            .and_then(|i| i.get("dac_serial"))
                             .and_then(|v| v.as_str())
-                            .unwrap_or("");
+                            .filter(|v| !v.is_empty());
 
                         if dac_chain.is_empty() {
                             Self::push_issue(
@@ -2612,7 +2617,7 @@ impl LukuFile {
                                     criticality: Criticality::Warning,
                                 },
                             );
-                            if !is_aux_record && !is_verification_record && attestation_sig.is_empty() {
+                            if !is_aux_record && !is_verification_record && dac_serial.is_none() {
                                 Self::push_issue(
                                     &mut issues,
                                     debug_logging,
@@ -2620,47 +2625,30 @@ impl LukuFile {
                                     VerificationIssue {
                                         code: "ATTESTATION_FAILED".to_string(),
                                         message: format!(
-                                            "Device {} failed DAC attestation: attestationSig missing",
+                                            "Device {} failed DAC attestation: identity.dac_serial missing",
                                             device_id
                                         ),
                                         criticality: Criticality::Critical,
                                     },
                                 );
                             }
-                        } else if (!is_aux_record && !is_verification_record) || !attestation_sig.is_empty() {
-                            let record_attestation_id = record
-                                .get("id")
-                                .and_then(|v| v.as_str())
-                                .or_else(|| record.get("event_id").and_then(|v| v.as_str()))
-                                .or_else(|| record.get("scan_id").and_then(|v| v.as_str()))
-                                .or_else(|| record.get("attachment_id").and_then(|v| v.as_str()))
-                                .or_else(|| record.get("record_id").and_then(|v| v.as_str()));
-                            let inputs = DeviceAttestationInputs {
-                                id: device_id.to_string(),
-                                key: public_key.to_string(),
-                                attestation_sig: attestation_sig.to_string(),
-                                ctr,
+                        } else if (!is_aux_record && !is_verification_record) || dac_serial.is_some() {
+                            let inputs = IdentityBindingInputs {
+                                public_key: public_key.to_string(),
+                                bound_serial: dac_serial.map(String::from),
                                 vendor: vendor.clone(),
-                                record_id: record_attestation_id.map(|value| value.to_string()),
-                                certificate_chain: Some(dac_chain),
+                                certificate_chain: dac_chain,
                                 created: None,
-                                attestation_alg: None,
-                                attestation_payload_version: None,
                                 trust_profile: options.trust_profile.clone(),
+                                additional_trusted_roots_der: options.additional_trusted_roots_der.clone(),
                             };
 
-                            let result = verify_device_attestation(&inputs, options.revocation_manager.as_deref());
+                            let result = verify_dac_binding(&inputs, options.revocation_manager.as_deref());
                             if !result.ok {
                                 if debug_logging {
                                     Self::debug_log(format!(
-                                        "{record_context} attestation_check certs={} attestation_sig_len={} created={:?} reason={}",
-                                        inputs
-                                            .certificate_chain
-                                            .as_ref()
-                                            .map(|chain| chain.matches("BEGIN CERTIFICATE").count())
-                                            .unwrap_or(0),
-                                        attestation_sig.len(),
-                                        inputs.created,
+                                        "{record_context} attestation_check certs={} reason={}",
+                                        inputs.certificate_chain.matches("BEGIN CERTIFICATE").count(),
                                         result.reason.clone().unwrap_or_default()
                                     ));
                                 }
@@ -2684,9 +2672,7 @@ impl LukuFile {
 
                     // Heartbeat (SLAC) Verification
                     if !options.allow_untrusted_roots {
-                        use crate::attestation::{
-                            verify_heartbeat_attestation, HeartbeatAttestationInputs,
-                        };
+                        use crate::attestation::{verify_slac_binding, IdentityBindingInputs};
 
                         let mut slac_chain = block_slac_chain.clone();
                         // Support record-level certificates if they exist
@@ -2718,11 +2704,11 @@ impl LukuFile {
                             }
                         }
 
-                        let heartbeat_sig = record
+                        let slac_serial = record
                             .get("identity")
-                            .and_then(|i| i.get("heartbeat_signature"))
+                            .and_then(|i| i.get("slac_serial"))
                             .and_then(|v| v.as_str())
-                            .unwrap_or("");
+                            .filter(|v| !v.is_empty());
 
                         let last_sync_utc = record
                             .get("identity")
@@ -2730,8 +2716,17 @@ impl LukuFile {
                             .and_then(|v| v.as_i64())
                             .unwrap_or(0);
 
+                        let heartbeat_failure = |reason: String| VerificationIssue {
+                            code: "HEARTBEAT_VERIFICATION_FAILED".to_string(),
+                            message: format!(
+                                "Device {} failed SLAC heartbeat verification: {}",
+                                device_id, reason
+                            ),
+                            criticality: Criticality::Critical,
+                        };
+
                         if slac_chain.is_empty() {
-                            if !heartbeat_sig.is_empty() {
+                            if slac_serial.is_some() {
                                 Self::push_issue(
                                     &mut issues,
                                     debug_logging,
@@ -2746,27 +2741,18 @@ impl LukuFile {
                                     },
                                 );
                             }
-                        } else if !heartbeat_sig.is_empty() {
-                            // Same record id as the DAC check: the device signs
-                            // heartbeat:{device_id}:{last_sync_utc}:{ctr}:{id}.
-                            let record_attestation_id = record
-                                .get("id")
-                                .and_then(|v| v.as_str())
-                                .or_else(|| record.get("event_id").and_then(|v| v.as_str()))
-                                .or_else(|| record.get("scan_id").and_then(|v| v.as_str()))
-                                .or_else(|| record.get("attachment_id").and_then(|v| v.as_str()))
-                                .or_else(|| record.get("record_id").and_then(|v| v.as_str()));
-                            let inputs = HeartbeatAttestationInputs {
-                                id: device_id.to_string(),
-                                heartbeat_sig: heartbeat_sig.to_string(),
-                                last_sync_utc,
-                                ctr,
-                                record_id: record_attestation_id.map(|value| value.to_string()),
-                                certificate_chain: Some(slac_chain),
+                        } else if slac_serial.is_some() || (!is_aux_record && !is_verification_record) {
+                            let inputs = IdentityBindingInputs {
+                                public_key: public_key.to_string(),
+                                bound_serial: slac_serial.map(String::from),
+                                vendor: None,
+                                certificate_chain: slac_chain,
+                                created: None,
                                 trust_profile: options.trust_profile.clone(),
+                                additional_trusted_roots_der: options.additional_trusted_roots_der.clone(),
                             };
 
-                            let result = verify_heartbeat_attestation(&inputs, options.revocation_manager.as_deref());
+                            let result = verify_slac_binding(&inputs, options.revocation_manager.as_deref());
                             if !result.ok {
                                 if debug_logging {
                                     Self::debug_log(format!(
@@ -2778,31 +2764,16 @@ impl LukuFile {
                                     &mut issues,
                                     debug_logging,
                                     Some(record_context.as_str()),
-                                    VerificationIssue {
-                                        code: "HEARTBEAT_VERIFICATION_FAILED".to_string(),
-                                        message: format!(
-                                            "Device {} failed SLAC heartbeat verification: {}",
-                                            device_id,
-                                            result.reason.unwrap_or_default()
-                                        ),
-                                        criticality: Criticality::Critical,
-                                    },
+                                    heartbeat_failure(result.reason.unwrap_or_default()),
+                                );
+                            } else if !is_aux_record && !is_verification_record && last_sync_utc <= 0 {
+                                Self::push_issue(
+                                    &mut issues,
+                                    debug_logging,
+                                    Some(record_context.as_str()),
+                                    heartbeat_failure("Missing trusted heartbeat timestamp".to_string()),
                                 );
                             }
-                        } else if !is_aux_record && !is_verification_record {
-                            Self::push_issue(
-                                &mut issues,
-                                debug_logging,
-                                Some(record_context.as_str()),
-                                VerificationIssue {
-                                    code: "HEARTBEAT_VERIFICATION_FAILED".to_string(),
-                                    message: format!(
-                                        "Device {} failed SLAC heartbeat verification: heartbeatSig missing",
-                                        device_id
-                                    ),
-                                    criticality: Criticality::Critical,
-                                },
-                            );
                         }
                     }
 
@@ -2997,91 +2968,21 @@ impl LukuFile {
 
                     // Signature verification
                     if !skips_device_signature && !sig.is_empty() && !canonical.is_empty() {
-                        match BASE64.decode(public_key) {
-                            Ok(pubkey_bytes) => {
-                                if pubkey_bytes.len() < 32 {
-                                    if debug_logging {
-                                        Self::debug_log(format!(
-                                            "{record_context} record_verify public_key_decoded_len={} expected_at_least=32",
-                                            pubkey_bytes.len()
-                                        ));
-                                    }
-                                } else {
-                                    match BASE64.decode(sig) {
-                                        Ok(sig_bytes) => match VerifyingKey::from_bytes(
-                                            pubkey_bytes[..32].try_into().unwrap_or(&[0u8; 32]),
-                                        ) {
-                                            Ok(verifying_key) => {
-                                                match Signature::from_slice(&sig_bytes) {
-                                                    Ok(signature) => {
-                                                        if verifying_key
-                                                            .verify(
-                                                                canonical.as_bytes(),
-                                                                &signature,
-                                                            )
-                                                            .is_err()
-                                                        {
-                                                            Self::push_issue(&mut issues, debug_logging, Some(record_context.as_str()), VerificationIssue {
-                                                            code: "RECORD_SIGNATURE_INVALID".to_string(),
-                                                            message: format!("Invalid signature for record type {} on device {}.", r#type, device_id),
-                                                            criticality: Criticality::Critical,
-                                                        });
-                                                        }
-                                                    }
-                                                    Err(error) => {
-                                                        if debug_logging {
-                                                            Self::debug_log(format!(
-                                                            "{record_context} record_verify signature_decode_error={error}"
-                                                        ));
-                                                        }
-                                                        Self::push_issue(&mut issues, debug_logging, Some(record_context.as_str()), VerificationIssue {
-                                                            code: "RECORD_SIGNATURE_INVALID".to_string(),
-                                                            message: format!("Signature decode error for record type {} on device {}.", r#type, device_id),
-                                                            criticality: Criticality::Critical,
-                                                        });
-                                                    }
-                                                }
-                                            }
-                                            Err(error) => {
-                                                if debug_logging {
-                                                    Self::debug_log(format!(
-                                                        "{record_context} record_verify public_key_parse_error={error}"
-                                                    ));
-                                                }
-                                                Self::push_issue(&mut issues, debug_logging, Some(record_context.as_str()), VerificationIssue {
-                                                    code: "RECORD_SIGNATURE_INVALID".to_string(),
-                                                    message: format!("Public key parse error for record type {} on device {}.", r#type, device_id),
-                                                    criticality: Criticality::Critical,
-                                                });
-                                            }
-                                        },
-                                        Err(error) => {
-                                            if debug_logging {
-                                                Self::debug_log(format!(
-                                                    "{record_context} record_verify signature_base64_error={error}"
-                                                ));
-                                            }
-                                            Self::push_issue(&mut issues, debug_logging, Some(record_context.as_str()), VerificationIssue {
-                                                code: "RECORD_SIGNATURE_INVALID".to_string(),
-                                                message: format!("Signature base64 decode error for record type {} on device {}.", r#type, device_id),
-                                                criticality: Criticality::Critical,
-                                            });
-                                        }
-                                    }
-                                }
+                        // Pure ML-DSA-65 over the exact stored canonical string; a key or
+                        // signature of any other length never verifies.
+                        if !Self::verify_detached_signature(public_key, canonical.as_bytes(), sig) {
+                            if debug_logging {
+                                Self::debug_log(format!(
+                                    "{record_context} record_verify failed sig_len={} public_key_len={}",
+                                    sig.len(),
+                                    public_key.len()
+                                ));
                             }
-                            Err(error) => {
-                                if debug_logging {
-                                    Self::debug_log(format!(
-                                        "{record_context} record_verify public_key_base64_error={error}"
-                                    ));
-                                }
-                                Self::push_issue(&mut issues, debug_logging, Some(record_context.as_str()), VerificationIssue {
-                                    code: "RECORD_SIGNATURE_INVALID".to_string(),
-                                    message: format!("Public key base64 decode error for record type {} on device {}.", r#type, device_id),
-                                    criticality: Criticality::Critical,
-                                });
-                            }
+                            Self::push_issue(&mut issues, debug_logging, Some(record_context.as_str()), VerificationIssue {
+                                code: "RECORD_SIGNATURE_INVALID".to_string(),
+                                message: format!("Invalid signature for record type {} on device {}.", r#type, device_id),
+                                criticality: Criticality::Critical,
+                            });
                         }
                     } else if !skips_device_signature && canonical.is_empty() {
                         Self::push_issue(
@@ -3540,26 +3441,9 @@ impl LukuFile {
                     .cloned()
             }),
             heartbeat_root_fingerprint,
-            attestation_dac_signature: common_record_value(&batch, |record| {
-                record
-                    .get("identity")
-                    .and_then(|identity| identity.get("dac_signature"))
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-            })
-            .or_else(|| {
-                common_certs
-                    .and_then(|c| c.get("dac_signature"))
-                    .cloned()
-            }),
-            heartbeat_signature: common_record_value(&batch, |record| {
-                record
-                    .get("identity")
-                    .and_then(|identity| identity.get("heartbeat_signature"))
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-            })
-            .or_else(|| common_certs.and_then(|c| c.get("heartbeat_signature")).cloned()),
+            // Removed from the format (dotluku "Identity Binding Suffix"); never emitted.
+            attestation_dac_signature: None,
+            heartbeat_signature: None,
             batch,
             batch_hash,
             block_canonical_string,
@@ -3573,7 +3457,7 @@ impl LukuFile {
         attachments: HashMap<String, Vec<u8>>,
         description: String,
         manifest_extra: HashMap<String, Value>,
-        exporter_key: &ed25519_dalek::SigningKey,
+        exporter_key: &mldsa::SigningKey,
         options: LukuExportOptions,
     ) -> Result<(), String> {
         let timestamp = std::time::SystemTime::now()
@@ -3596,13 +3480,11 @@ impl LukuFile {
         manifest
             .extra
             .entry("exporter_public_key".to_string())
-            .or_insert_with(|| {
-                Value::String(BASE64.encode(exporter_key.verifying_key().as_bytes()))
-            });
+            .or_insert_with(|| Value::String(mldsa::public_key_b64(exporter_key)));
         manifest
             .extra
             .entry("exporter_alg".to_string())
-            .or_insert_with(|| Value::String("ED25519".to_string()));
+            .or_insert_with(|| Value::String(mldsa::ALG.to_string()));
 
         let mut prev_hash = None;
         for (index, block) in blocks.iter_mut().enumerate() {
@@ -3631,7 +3513,7 @@ impl LukuFile {
         manifest.blocks_hash = format!("{:x}", hasher.finalize());
 
         let manifest_json = serde_json::to_string_pretty(&manifest).unwrap();
-        let manifest_sig = BASE64.encode(exporter_key.sign(manifest_json.as_bytes()).to_bytes());
+        let manifest_sig = mldsa::sign_b64(exporter_key, manifest_json.as_bytes());
         let seals_raw = crate::archive_seals::create(manifest_json.as_bytes(), timestamp as i64)?;
 
         let luku = Self {
@@ -3655,7 +3537,7 @@ impl LukuFile {
         path: P,
         device: LukuDeviceIdentity,
         attachments: HashMap<String, Vec<u8>>,
-        exporter_key: &ed25519_dalek::SigningKey,
+        exporter_key: &mldsa::SigningKey,
         options: LukuExportOptions,
     ) -> Result<(), String> {
         Self::export_with_identity(records, path, device, attachments, exporter_key, options)
@@ -3666,7 +3548,7 @@ impl LukuFile {
         path: P,
         device: LukuDeviceIdentity,
         attachments: HashMap<String, Vec<u8>>,
-        exporter_key: &ed25519_dalek::SigningKey,
+        exporter_key: &mldsa::SigningKey,
         options: LukuExportOptions,
     ) -> Result<(), String> {
         let record_count = records.len();
@@ -3687,7 +3569,7 @@ impl LukuFile {
         &mut self,
         records: Vec<Value>,
         device: LukuDeviceIdentity,
-        exporter_key: &ed25519_dalek::SigningKey,
+        exporter_key: &mldsa::SigningKey,
     ) -> Result<(), String> {
         // Create a new block
         let last_block = self.blocks.last();
@@ -3723,8 +3605,7 @@ impl LukuFile {
         self.manifest.created_at_utc = timestamp;
 
         let manifest_json = serde_json::to_string_pretty(&self.manifest).unwrap();
-        let manifest_sig_bytes = exporter_key.sign(manifest_json.as_bytes()).to_bytes();
-        self.manifest_sig = BASE64.encode(manifest_sig_bytes);
+        self.manifest_sig = mldsa::sign_b64(exporter_key, manifest_json.as_bytes());
         self.seals_raw = Some(crate::archive_seals::create(manifest_json.as_bytes(), timestamp as i64)?);
         self.manifest_raw = Some(manifest_json);
         self.blocks_raw = Some(blocks_content);
@@ -3741,7 +3622,7 @@ impl LukuFile {
         mut record: Value,
         response_bytes: Option<Vec<u8>>,
         device: LukuDeviceIdentity,
-        exporter_key: &ed25519_dalek::SigningKey,
+        exporter_key: &mldsa::SigningKey,
     ) -> Result<(), String> {
         if record.get("type").and_then(Value::as_str) != Some("verification") {
             return Err("record.type must be 'verification'".into());
@@ -3771,7 +3652,7 @@ impl LukuFile {
     pub fn merge(
         &mut self,
         other: LukuFile,
-        exporter_key: &ed25519_dalek::SigningKey,
+        exporter_key: &mldsa::SigningKey,
     ) -> Result<(), String> {
         for mut block in other.blocks {
             block.block_id = self.blocks.len() as u32;
@@ -3808,8 +3689,7 @@ impl LukuFile {
         self.manifest.created_at_utc = timestamp;
 
         let manifest_json = serde_json::to_string_pretty(&self.manifest).unwrap();
-        let manifest_sig_bytes = exporter_key.sign(manifest_json.as_bytes()).to_bytes();
-        self.manifest_sig = BASE64.encode(manifest_sig_bytes);
+        self.manifest_sig = mldsa::sign_b64(exporter_key, manifest_json.as_bytes());
         self.seals_raw = Some(crate::archive_seals::create(manifest_json.as_bytes(), timestamp as i64)?);
         self.manifest_raw = Some(manifest_json);
         self.blocks_raw = Some(blocks_content);
@@ -3957,9 +3837,12 @@ mod tests {
         fs::create_dir_all(&temp_dir).unwrap();
         let luku_path = temp_dir.join("test.luku");
 
+        let signing_key = mldsa::signing_key_from_seed(&[7u8; 32]);
+
         let records = vec![json!({
             "type": "scan",
-            "signature": "sig1",
+            "alg": "ML-DSA-65",
+            "signature": mldsa::sign_b64(&signing_key, b"can1"),
             "canonical_string": "can1",
             "payload": {
                 "ctr": 1,
@@ -3971,11 +3854,9 @@ mod tests {
 
         let identity = LukuDeviceIdentity {
             device_id: "LUK-TEST".to_string(),
-            public_key: BASE64.encode([0u8; 32]),
+            public_key: mldsa::public_key_b64(&signing_key),
             vendor: Some("lukuid".to_string()),
         };
-
-        let signing_key = ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]);
 
         LukuFile::export(
             records,
@@ -4001,6 +3882,7 @@ mod tests {
             require_continuity: false,
             attachments: None,
             revocation_manager: None,
+            additional_trusted_roots_der: Vec::new(),
         });
 
         assert!(

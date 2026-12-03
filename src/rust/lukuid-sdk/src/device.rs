@@ -542,6 +542,7 @@ impl Device {
                 .and_then(|v| v.as_u64())
                 .map(|u| u as u32),
             trust_profile: options.trust_profile.clone(),
+            additional_trusted_roots_der: Vec::new(),
         };
 
         let verification = verify_device_attestation(&inputs, self.revocation_manager.as_deref());
@@ -916,7 +917,7 @@ impl Device {
     }
 
     /// Asks the device for one signed record now and returns it once it is stored on the
-    /// device and checked (canonical string, Ed25519 signature, nonce = `token`). The
+    /// device and checked (canonical string, ML-DSA-65 signature, nonce = `token`). The
     /// Animal Reader waits up to 60 s for a tag (keepalive frames hold the inactivity
     /// timeout open); the Environment card records at once. Another capture running on
     /// the device fails with `CommandFailed("capture_in_progress")`.

@@ -1,7 +1,6 @@
-use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
-use ed25519_dalek::{Signer, SigningKey};
+use lukuid_sdk::mldsa::{self, SigningKey};
 use lukuid_sdk::{Criticality, LukuFile, LukuVerifyOptions};
-use rand_core::OsRng;
+use rand_core::{OsRng, RngCore};
 use serde_json::{json, Value};
 
 fn build_valid_scan_envelope(
@@ -9,10 +8,10 @@ fn build_valid_scan_envelope(
     scan_version: &str,
     profile: &str,
 ) -> (Value, SigningKey) {
-    let mut csprng = OsRng;
-    let signing_key = SigningKey::generate(&mut csprng);
-    let verifying_key = signing_key.verifying_key();
-    let pub_b64 = BASE64.encode(verifying_key.as_bytes());
+    let mut seed = [0u8; 32];
+    OsRng.fill_bytes(&mut seed);
+    let signing_key = mldsa::signing_key_from_seed(&seed);
+    let pub_b64 = mldsa::public_key_b64(&signing_key);
     let device_id = "LUKUID-ANIMAL-READER-001";
 
     let m_vec = metrics.unwrap_or_else(|| vec![
@@ -27,18 +26,17 @@ fn build_valid_scan_envelope(
 
     let content_str = format!("FDX-B:{}:981098109810981:38.50", scan_version);
     let canonical_str = format!(
-        "{}:{}:scan:SCAN-REC-001:1001:1770823456:120000000:{}:test_challenge_nonce:AR-v1.0.0:{}:{}:",
+        "{}:{}:scan:SCAN-REC-001:1001:1770823456:120000000:{}:test_challenge_nonce:AR-v1.0.0:{}:{}::::",
         device_id, pub_b64, profile, content_str, formatted_metrics
     );
 
-    let signature = signing_key.sign(canonical_str.as_bytes());
-    let sig_b64 = BASE64.encode(signature.to_bytes());
+    let sig_b64 = mldsa::sign_b64(&signing_key, canonical_str.as_bytes());
 
     let envelope = json!({
         "type": "scan",
         "id": "SCAN-REC-001",
         "version": "1.0.0",
-        "alg": "ED25519",
+        "alg": "ML-DSA-65",
         "signature": sig_b64,
         "previous_signature": "",
         "canonical_string": canonical_str,

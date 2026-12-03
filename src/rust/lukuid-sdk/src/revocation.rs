@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-use crate::attestation::{validate_certificate_chain, verify_signature_robust};
+use crate::attestation::validate_certificate_chain;
 use crate::LukuidSdkOptions;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use chrono::{DateTime, Utc};
@@ -68,7 +68,9 @@ impl RevocationManager {
         let leaf_pem = x509_parser::pem::Pem::iter_from_buffer(snapshot.certificate_chain.as_bytes())
             .next().ok_or("Missing CRL signing certificate")??;
         let leaf = leaf_pem.parse_x509()?;
-        if !verify_signature_robust(&signature, &payload, &leaf.public_key().subject_public_key.data) {
+        // Raw 3309-byte ML-DSA-65 signature by the CRL authority's ML-DSA-65 key.
+        let leaf_key = crate::mldsa::certificate_public_key(&leaf).ok_or("CRL signing key is not ML-DSA-65")?;
+        if !crate::mldsa::verify(&leaf_key, &payload, &signature) {
             return Err("CRL signature rejected".into());
         }
         let entries = data["revoked_fingerprints"].as_array().ok_or("Missing CRL fingerprints")?;

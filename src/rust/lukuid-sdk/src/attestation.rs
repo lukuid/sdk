@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
-use ed25519_dalek::{self as ed25519, Verifier};
-use ml_dsa::MlDsa65;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use x509_parser::prelude::*;
@@ -14,45 +12,6 @@ const DAC_VALIDITY_ANCHOR_GRACE_SECONDS: i64 = 3600;
 enum CertificateValidityAnchor {
     Created,
     DacNotBeforePlusGrace,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct DeviceAttestationInputs {
-    pub id: String,
-    pub key: String,
-    pub attestation_sig: String,
-    pub ctr: Option<u64>,
-    pub vendor: Option<String>,
-    pub record_id: Option<String>,
-    pub certificate_chain: Option<String>,
-    pub created: Option<i64>,
-    pub attestation_alg: Option<String>,
-    pub attestation_payload_version: Option<u32>,
-    pub trust_profile: String,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct VerificationResult {
-    pub ok: bool,
-    pub reason: Option<String>,
-}
-
-#[derive(Debug, Serialize, Deserialize, Clone)]
-pub struct CertificateChainValidationResult {
-    pub ok: bool,
-    pub reason: Option<String>,
-    pub cert_public_keys: Option<Vec<Vec<u8>>>,
-    pub leaf_vendor: Option<String>,
-}
-
-#[derive(Debug, Serialize, Deserialize, Clone)]
-pub struct ExternalIdentityInputs {
-    pub endorser_id: String,
-    pub root_fingerprint: String,
-    pub cert_chain_der: Vec<String>,
-    pub signature: String,
-    pub expected_payload: String,
-    pub trusted_fingerprints: Vec<String>,
 }
 
 const TRUSTED_ROOT_CERTS_PEM: &[&str] = &[r#"-----BEGIN CERTIFICATE-----
@@ -175,17 +134,107 @@ ETdmmR0d7WfDe8lq/zPdEt8TbhjwmhKUDkjZlslFx61LJU1stQTcIzdXWn6MtNvh
 DxQWGRk=
 -----END CERTIFICATE-----"#];
 
+
+use crate::mldsa;
 use crate::revocation::RevocationManager;
 
+/// Built-in pinned roots plus caller-pinned additional roots (DER). Every root must carry an
+/// ML-DSA-65 SubjectPublicKeyInfo; the raw keys are returned.
+fn trusted_root_keys(additional_roots_der: &[Vec<u8>]) -> Vec<Vec<u8>> {
+    let mut keys = Vec::new();
+    for root_pem in TRUSTED_ROOT_CERTS_PEM {
+        if let Some(p) = x509_parser::pem::Pem::iter_from_buffer(root_pem.as_bytes())
+            .filter_map(|r| r.ok())
+            .next()
+        {
+            if let Ok(root_cert) = p.parse_x509() {
+                if let Some(key) = mldsa::certificate_public_key(&root_cert) {
+                    keys.push(key);
+                }
+            }
+        }
+    }
+    for der in additional_roots_der {
+        if let Ok((_, root_cert)) = X509Certificate::from_der(der) {
+            if let Some(key) = mldsa::certificate_public_key(&root_cert) {
+                keys.push(key);
+            }
+        }
+    }
+    keys
+}
+
+/// Device info attestation (`info` command): the device signs `{device_id}:{public_key}`
+/// (or the record-bound attestation payload) with its ML-DSA-65 key, and the DAC chain must
+/// bind that same key.
 #[derive(Debug, Serialize, Deserialize)]
-pub struct HeartbeatAttestationInputs {
+pub struct DeviceAttestationInputs {
     pub id: String,
-    pub heartbeat_sig: String,
-    pub last_sync_utc: i64,
+    pub key: String,
+    pub attestation_sig: String,
     pub ctr: Option<u64>,
+    pub vendor: Option<String>,
     pub record_id: Option<String>,
     pub certificate_chain: Option<String>,
+    pub created: Option<i64>,
+    pub attestation_alg: Option<String>,
+    pub attestation_payload_version: Option<u32>,
     pub trust_profile: String,
+    /// Caller-pinned extra ML-DSA-65 root certificates (DER), e.g. a test PKI. Empty by default.
+    #[serde(default)]
+    pub additional_trusted_roots_der: Vec<Vec<u8>>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct VerificationResult {
+    pub ok: bool,
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct CertificateChainValidationResult {
+    pub ok: bool,
+    pub reason: Option<String>,
+    /// Raw ML-DSA-65 public keys, leaf first.
+    pub cert_public_keys: Option<Vec<Vec<u8>>>,
+    pub leaf_vendor: Option<String>,
+    /// Leaf serial in Identity Binding Suffix format (lowercase hex of the INTEGER content octets).
+    pub leaf_serial: Option<String>,
+}
+
+impl CertificateChainValidationResult {
+    fn fail(reason: impl Into<String>) -> Self {
+        Self { ok: false, reason: Some(reason.into()), cert_public_keys: None, leaf_vendor: None, leaf_serial: None }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct ExternalIdentityInputs {
+    pub endorser_id: String,
+    pub root_fingerprint: String,
+    pub cert_chain_der: Vec<String>,
+    pub signature: String,
+    pub expected_payload: String,
+    pub trusted_fingerprints: Vec<String>,
+}
+
+/// Record identity binding (dotluku "Identity Binding Suffix"): the DAC or SLAC chain must
+/// be a valid ML-DSA-65 chain to a pinned root, its leaf key must equal the record's
+/// `public_key`, and its leaf serial must equal the record's bound `identity` serial.
+#[derive(Debug, Clone)]
+pub struct IdentityBindingInputs {
+    /// Base64 raw 1952-byte ML-DSA-65 device public key.
+    pub public_key: String,
+    /// `identity.dac_serial` / `identity.slac_serial` bound by the record signature.
+    pub bound_serial: Option<String>,
+    /// Expected leaf organization (DAC only).
+    pub vendor: Option<String>,
+    /// PEM chain, leaf first.
+    pub certificate_chain: String,
+    /// Validity reference time for the SLAC chain (ignored for the DAC, which uses its anchor rule).
+    pub created: Option<i64>,
+    pub trust_profile: String,
+    pub additional_trusted_roots_der: Vec<Vec<u8>>,
 }
 
 pub fn build_record_attestation_payload(id: &str, key: &str, ctr: Option<u64>, vendor: Option<&str>, record_id: Option<&str>) -> String {
@@ -211,204 +260,135 @@ pub fn build_record_heartbeat_payload(
     }
 }
 
+fn fail(reason: impl Into<String>) -> VerificationResult {
+    VerificationResult { ok: false, reason: Some(reason.into()) }
+}
+
+fn check_leaf_vendor(expected_vendor: Option<&str>, leaf_vendor: Option<&str>) -> Result<(), String> {
+    if let Some(expected_vendor) = expected_vendor {
+        match leaf_vendor {
+            Some(cert_vendor) if cert_vendor == expected_vendor => {}
+            Some(cert_vendor) => {
+                return Err(format!("Vendor mismatch: expected {}, got {}", expected_vendor, cert_vendor))
+            }
+            None => return Err("Certificate does not contain a vendor organization".to_string()),
+        }
+    }
+    Ok(())
+}
+
 pub fn verify_device_attestation(
     inputs: &DeviceAttestationInputs,
     revocation_manager: Option<&RevocationManager>,
 ) -> VerificationResult {
-    let signature_bytes = match BASE64.decode(inputs.attestation_sig.trim()) {
-        Ok(bytes) => bytes,
-        Err(_) => {
-            return VerificationResult {
-                ok: false,
-                reason: Some("attestationSig is not valid base64".to_string()),
-            }
-        }
-    };
-
-    let has_modern_attestation_binding = inputs.ctr.is_some()
-        && inputs.vendor.as_deref().is_some_and(|v| !v.is_empty())
-        && inputs.record_id.as_deref().is_some_and(|v| !v.is_empty());
-    let payload_candidates: Vec<String> = if has_modern_attestation_binding {
-        vec![build_record_attestation_payload(
-            &inputs.id,
-            &inputs.key,
-            inputs.ctr,
-            inputs.vendor.as_deref(),
-            inputs.record_id.as_deref(),
-        )]
-    } else {
-        vec![
-            build_record_attestation_payload(
-                &inputs.id,
-                &inputs.key,
-                inputs.ctr,
-                inputs.vendor.as_deref(),
-                inputs.record_id.as_deref(),
-            ),
-            format!("{}:{}", inputs.id, inputs.key),
-        ]
-    };
-
-    let mut leaf_pubkey_bytes: Option<Vec<u8>> = None;
-
-    if let Some(chain_pem) = &inputs.certificate_chain {
-        let chain_result = validate_certificate_chain_with_anchor(
-            chain_pem,
-            None,
-            &inputs.trust_profile,
-            revocation_manager,
-            CertificateValidityAnchor::DacNotBeforePlusGrace,
-        );
-        if !chain_result.ok {
-            return VerificationResult {
-                ok: false,
-                reason: chain_result.reason,
-            };
-        }
-        if let Some(cert_public_keys) = chain_result.cert_public_keys {
-            leaf_pubkey_bytes = cert_public_keys.first().cloned();
-        }
-
-        if let Some(expected_vendor) = &inputs.vendor {
-            if let Some(cert_vendor) = chain_result.leaf_vendor {
-                if cert_vendor != *expected_vendor {
-                    return VerificationResult {
-                        ok: false,
-                        reason: Some(format!("Vendor mismatch: expected {}, got {}", expected_vendor, cert_vendor)),
-                    };
-                }
-            } else {
-                return VerificationResult {
-                    ok: false,
-                    reason: Some("Certificate does not contain a vendor organization".to_string()),
-                };
-            }
+    if let Some(alg) = inputs.attestation_alg.as_deref() {
+        if alg != mldsa::ALG {
+            return fail(format!("Unsupported attestation algorithm {} (only {} is accepted)", alg, mldsa::ALG));
         }
     }
+    let Some(device_key) = mldsa::decode_public_key_b64(inputs.key.trim()) else {
+        return fail("Device key is not a 1952-byte ML-DSA-65 public key");
+    };
+    let Some(signature_bytes) = mldsa::decode_signature_b64(inputs.attestation_sig.trim()) else {
+        return fail("attestationSig is not a 3309-byte ML-DSA-65 signature");
+    };
+    let Some(chain_pem) = &inputs.certificate_chain else {
+        return fail("Device attestation certificate chain is missing");
+    };
 
-    if let Some(pubkey) = leaf_pubkey_bytes {
-        for payload in payload_candidates.iter() {
-            if verify_signature_robust(&signature_bytes, payload.as_bytes(), &pubkey) {
-                return VerificationResult {
-                    ok: true,
-                    reason: None,
-                };
-            }
-        }
-    } else {
-        for root_pem in TRUSTED_ROOT_CERTS_PEM {
-            if let Some(p) = x509_parser::pem::Pem::iter_from_buffer(root_pem.as_bytes())
-                .filter_map(|r| r.ok())
-                .next()
-            {
-                if let Ok(root_cert) = p.parse_x509() {
-                    for payload in payload_candidates.iter() {
-                        if verify_signature_robust(
-                            &signature_bytes,
-                            payload.as_bytes(),
-                            &root_cert.public_key().subject_public_key.data,
-                        ) {
-                            return VerificationResult {
-                                ok: true,
-                                reason: None,
-                            };
-                        }
-                    }
-                }
-            }
-        }
+    let chain_result = validate_certificate_chain_with_anchor(
+        chain_pem,
+        None,
+        &inputs.trust_profile,
+        revocation_manager,
+        CertificateValidityAnchor::DacNotBeforePlusGrace,
+        &inputs.additional_trusted_roots_der,
+    );
+    if !chain_result.ok {
+        return fail(chain_result.reason.unwrap_or_default());
+    }
+    let leaf_key = chain_result.cert_public_keys.as_ref().and_then(|keys| keys.first());
+    if leaf_key != Some(&device_key) {
+        return fail("DAC leaf public key does not match the device key");
+    }
+    if let Err(reason) = check_leaf_vendor(inputs.vendor.as_deref(), chain_result.leaf_vendor.as_deref()) {
+        return fail(reason);
     }
 
-    VerificationResult {
-        ok: false,
-        reason: Some("Attestation verification failed".to_string()),
+    let payload = build_record_attestation_payload(
+        &inputs.id,
+        &inputs.key,
+        inputs.ctr,
+        inputs.vendor.as_deref(),
+        inputs.record_id.as_deref(),
+    );
+    if mldsa::verify(&device_key, payload.as_bytes(), &signature_bytes) {
+        VerificationResult { ok: true, reason: None }
+    } else {
+        fail("Attestation verification failed")
     }
 }
 
-pub fn verify_heartbeat_attestation(
-    inputs: &HeartbeatAttestationInputs,
+fn verify_identity_binding(
+    inputs: &IdentityBindingInputs,
+    revocation_manager: Option<&RevocationManager>,
+    anchor: CertificateValidityAnchor,
+    label: &str,
+) -> Result<CertificateChainValidationResult, String> {
+    let Some(device_key) = mldsa::decode_public_key_b64(&inputs.public_key) else {
+        return Err("Record public_key is not a 1952-byte ML-DSA-65 public key".to_string());
+    };
+    let chain_result = validate_certificate_chain_with_anchor(
+        &inputs.certificate_chain,
+        inputs.created,
+        &inputs.trust_profile,
+        revocation_manager,
+        anchor,
+        &inputs.additional_trusted_roots_der,
+    );
+    if !chain_result.ok {
+        return Err(chain_result.reason.unwrap_or_default());
+    }
+    let leaf_key = chain_result.cert_public_keys.as_ref().and_then(|keys| keys.first());
+    if leaf_key != Some(&device_key) {
+        return Err(format!("{label} leaf public key does not match the record public_key"));
+    }
+    let bound_serial = inputs.bound_serial.as_deref().unwrap_or("");
+    if bound_serial.is_empty() {
+        return Err(format!("Record does not bind a {label} serial in its identity"));
+    }
+    if chain_result.leaf_serial.as_deref() != Some(bound_serial) {
+        return Err(format!(
+            "{label} serial {} does not match the record's bound serial {}",
+            chain_result.leaf_serial.clone().unwrap_or_default(),
+            bound_serial
+        ));
+    }
+    Ok(chain_result)
+}
+
+/// DAC binding: chain validated at the DAC anchor (leaf notBefore + 60 min), leaf key and
+/// serial bound by the record, leaf organization equal to the vendor.
+pub fn verify_dac_binding(
+    inputs: &IdentityBindingInputs,
     revocation_manager: Option<&RevocationManager>,
 ) -> VerificationResult {
-    let signature_bytes = match BASE64.decode(inputs.heartbeat_sig.trim()) {
-        Ok(bytes) => bytes,
-        Err(_) => {
-            return VerificationResult {
-                ok: false,
-                reason: Some("heartbeat_sig is not valid base64".to_string()),
-            }
-        }
-    };
-
-    let has_modern_heartbeat_binding =
-        inputs.ctr.is_some() && inputs.record_id.as_deref().is_some_and(|v| !v.is_empty());
-    let payload_candidates: Vec<String> = if has_modern_heartbeat_binding {
-        vec![build_record_heartbeat_payload(
-            &inputs.id,
-            inputs.last_sync_utc,
-            inputs.ctr,
-            inputs.record_id.as_deref(),
-        )]
-    } else {
-        vec![
-            build_record_heartbeat_payload(
-                &inputs.id,
-                inputs.last_sync_utc,
-                inputs.ctr,
-                inputs.record_id.as_deref(),
-            ),
-            format!("heartbeat:{}:{}", inputs.id, inputs.last_sync_utc),
-        ]
-    };
-
-    let mut leaf_pubkey_bytes: Option<Vec<u8>> = None;
-    let mut authority_pubkey_bytes: Option<Vec<u8>> = None;
-
-    if let Some(chain_pem) = &inputs.certificate_chain {
-        // We use a looser temporal check for heartbeats as they are short-lived
-        let chain_result = validate_certificate_chain(
-            chain_pem,
-            None,
-            &inputs.trust_profile,
-            revocation_manager,
-        );
-        if !chain_result.ok {
-            return VerificationResult {
-                ok: false,
-                reason: chain_result.reason,
-            };
-        }
-        if let Some(cert_public_keys) = chain_result.cert_public_keys {
-            leaf_pubkey_bytes = cert_public_keys.first().cloned();
-            authority_pubkey_bytes = cert_public_keys.get(1).cloned();
-        }
+    match verify_identity_binding(inputs, revocation_manager, CertificateValidityAnchor::DacNotBeforePlusGrace, "DAC")
+        .and_then(|chain| check_leaf_vendor(inputs.vendor.as_deref(), chain.leaf_vendor.as_deref()))
+    {
+        Ok(()) => VerificationResult { ok: true, reason: None },
+        Err(reason) => fail(reason),
     }
+}
 
-    if let Some(pubkey) = leaf_pubkey_bytes {
-        for payload in payload_candidates.iter() {
-            if verify_signature_robust(&signature_bytes, payload.as_bytes(), &pubkey) {
-                return VerificationResult {
-                    ok: true,
-                    reason: None,
-                };
-            }
-        }
-    }
-
-    if let Some(pubkey) = authority_pubkey_bytes {
-        if !has_modern_heartbeat_binding {
-            let legacy_payload = format!("heartbeat:{}:{}", inputs.id, inputs.last_sync_utc);
-            if verify_signature_robust(&signature_bytes, legacy_payload.as_bytes(), &pubkey) {
-                return VerificationResult {
-                    ok: true,
-                    reason: None,
-                };
-            }
-        }
-    }
-
-    VerificationResult {
-        ok: false,
-        reason: Some("Heartbeat verification failed".to_string()),
+/// SLAC binding: chain validated at `created` (when given), leaf key and serial bound by the record.
+pub fn verify_slac_binding(
+    inputs: &IdentityBindingInputs,
+    revocation_manager: Option<&RevocationManager>,
+) -> VerificationResult {
+    match verify_identity_binding(inputs, revocation_manager, CertificateValidityAnchor::Created, "SLAC") {
+        Ok(_) => VerificationResult { ok: true, reason: None },
+        Err(reason) => fail(reason),
     }
 }
 
@@ -424,6 +404,25 @@ pub fn validate_certificate_chain(
         trust_profile,
         revocation_manager,
         CertificateValidityAnchor::Created,
+        &[],
+    )
+}
+
+/// As [`validate_certificate_chain`], also trusting caller-pinned ML-DSA-65 roots (DER).
+pub fn validate_certificate_chain_with_roots(
+    chain_pem: &str,
+    created: Option<i64>,
+    trust_profile: &str,
+    revocation_manager: Option<&RevocationManager>,
+    additional_trusted_roots_der: &[Vec<u8>],
+) -> CertificateChainValidationResult {
+    validate_certificate_chain_with_anchor(
+        chain_pem,
+        created,
+        trust_profile,
+        revocation_manager,
+        CertificateValidityAnchor::Created,
+        additional_trusted_roots_der,
     )
 }
 
@@ -433,6 +432,7 @@ struct ValidationCacheKey {
     created: Option<i64>,
     trust_profile: String,
     validity_anchor: CertificateValidityAnchor,
+    additional_roots: Vec<Vec<u8>>,
 }
 
 static CERT_VALIDATION_CACHE: OnceLock<Mutex<HashMap<ValidationCacheKey, CertificateChainValidationResult>>> = OnceLock::new();
@@ -443,14 +443,16 @@ fn validate_certificate_chain_with_anchor(
     trust_profile: &str,
     revocation_manager: Option<&RevocationManager>,
     validity_anchor: CertificateValidityAnchor,
+    additional_roots_der: &[Vec<u8>],
 ) -> CertificateChainValidationResult {
+    let key = ValidationCacheKey {
+        chain_pem: chain_pem.to_string(),
+        created,
+        trust_profile: trust_profile.to_string(),
+        validity_anchor,
+        additional_roots: additional_roots_der.to_vec(),
+    };
     if revocation_manager.is_none() {
-        let key = ValidationCacheKey {
-            chain_pem: chain_pem.to_string(),
-            created,
-            trust_profile: trust_profile.to_string(),
-            validity_anchor,
-        };
         let cache = CERT_VALIDATION_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
         if let Ok(guard) = cache.lock() {
             if let Some(cached) = guard.get(&key) {
@@ -465,15 +467,10 @@ fn validate_certificate_chain_with_anchor(
         trust_profile,
         revocation_manager,
         validity_anchor,
+        additional_roots_der,
     );
 
     if revocation_manager.is_none() {
-        let key = ValidationCacheKey {
-            chain_pem: chain_pem.to_string(),
-            created,
-            trust_profile: trust_profile.to_string(),
-            validity_anchor,
-        };
         let cache = CERT_VALIDATION_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
         if let Ok(mut guard) = cache.lock() {
             guard.insert(key, result.clone());
@@ -489,20 +486,47 @@ fn validate_certificate_chain_with_anchor_inner(
     trust_profile: &str,
     revocation_manager: Option<&RevocationManager>,
     validity_anchor: CertificateValidityAnchor,
+    additional_roots_der: &[Vec<u8>],
 ) -> CertificateChainValidationResult {
-    let pems: Vec<_> = x509_parser::pem::Pem::iter_from_buffer(chain_pem.as_bytes())
-        .filter_map(|r| r.ok())
-        .collect();
-
-    let certs: Vec<_> = pems.iter().filter_map(|p| p.parse_x509().ok()).collect();
+    let mut pems = Vec::new();
+    for pem in x509_parser::pem::Pem::iter_from_buffer(chain_pem.as_bytes()) {
+        match pem {
+            Ok(pem) => pems.push(pem),
+            Err(_) => return CertificateChainValidationResult::fail("Invalid certificate chain"),
+        }
+    }
+    let mut certs = Vec::new();
+    for pem in &pems {
+        match pem.parse_x509() {
+            Ok(cert) => certs.push(cert),
+            // Fail closed: an unparseable certificate is never silently dropped from the chain.
+            Err(_) => return CertificateChainValidationResult::fail("Invalid certificate chain"),
+        }
+    }
 
     if certs.is_empty() {
-        return CertificateChainValidationResult {
-            ok: false,
-            reason: Some("Invalid certificate chain".to_string()),
-            cert_public_keys: None,
-            leaf_vendor: None,
+        return CertificateChainValidationResult::fail("Invalid certificate chain");
+    }
+
+    // dotluku "Signature Algorithm Profile": every certificate carries an ML-DSA-65 key and
+    // an ML-DSA-65 signature (OID 2.16.840.1.101.3.4.3.18, absent parameters).
+    let mut cert_public_keys = Vec::with_capacity(certs.len());
+    for (i, cert) in certs.iter().enumerate() {
+        let Some(key) = mldsa::certificate_public_key(cert) else {
+            return CertificateChainValidationResult::fail(format!(
+                "Unsupported certificate key algorithm at chain level {} (only {} is accepted)",
+                i,
+                mldsa::ALG
+            ));
         };
+        if !mldsa::certificate_signature_is_mldsa65(cert) {
+            return CertificateChainValidationResult::fail(format!(
+                "Unsupported certificate signature algorithm at chain level {} (only {} is accepted)",
+                i,
+                mldsa::ALG
+            ));
+        }
+        cert_public_keys.push(key);
     }
 
     let required_ou = match trust_profile {
@@ -529,70 +553,41 @@ fn validate_certificate_chain_with_anchor_inner(
         .unwrap_or(false);
 
     if !has_valid_profile {
-        return CertificateChainValidationResult {
-            ok: false,
-            reason: Some(format!(
-                "Certificate chain does not match the requested trust profile: {}",
-                trust_profile
-            )),
-            cert_public_keys: None,
-            leaf_vendor: None,
-        };
+        return CertificateChainValidationResult::fail(format!(
+            "Certificate chain does not match the requested trust profile: {}",
+            trust_profile
+        ));
     }
 
+    let root_keys = trusted_root_keys(additional_roots_der);
     for i in 0..certs.len() {
         let current = &certs[i];
-        let mut verified = false;
-
-        if i + 1 < certs.len() {
-            let next = &certs[i + 1];
-            verified = verify_signature_robust(
-                current.signature_value.as_ref(),
-                current.tbs_certificate.as_ref(),
-                &next.public_key().subject_public_key.data,
-            );
+        let verified = if i + 1 < certs.len() {
+            mldsa::verify_certificate_signature(current, &cert_public_keys[i + 1])
         } else {
-            for root_pem in TRUSTED_ROOT_CERTS_PEM {
-                if let Some(p) = x509_parser::pem::Pem::iter_from_buffer(root_pem.as_bytes())
-                    .filter_map(|r| r.ok())
-                    .next()
-                {
-                    if let Ok(root_cert) = p.parse_x509() {
-                        if verify_signature_robust(
-                            current.signature_value.as_ref(),
-                            current.tbs_certificate.as_ref(),
-                            &root_cert.public_key().subject_public_key.data,
-                        ) {
-                            verified = true;
-                            break;
-                        }
-                    }
-                }
-            }
-        }
+            root_keys
+                .iter()
+                .any(|root_key| mldsa::verify_certificate_signature(current, root_key))
+        };
 
         if !verified {
-                return CertificateChainValidationResult {
-                ok: false,
-                reason: Some(format!("Signature verification failed at chain level {}", i)),
-                cert_public_keys: None,
-                leaf_vendor: None,
-            };
+            return CertificateChainValidationResult::fail(format!(
+                "Signature verification failed at chain level {}",
+                i
+            ));
         }
     }
 
     if let Some(rm) = revocation_manager {
         if !rm.has_verified_snapshot() {
-            return CertificateChainValidationResult { ok: false, reason: Some("No verified CRL available".to_string()), cert_public_keys: None, leaf_vendor: None };
+            return CertificateChainValidationResult::fail("No verified CRL available");
         }
         for cert in &certs {
             if rm.is_revoked(cert) {
-                return CertificateChainValidationResult {
-                    ok: false,
-                    reason: Some(format!("Certificate is revoked: {}", rm.get_fingerprint(cert))),
-                    cert_public_keys: None,
-                    leaf_vendor: None,
-                };
+                return CertificateChainValidationResult::fail(format!(
+                    "Certificate is revoked: {}",
+                    rm.get_fingerprint(cert)
+                ));
             }
         }
     }
@@ -609,23 +604,13 @@ fn validate_certificate_chain_with_anchor_inner(
             let valid_from = cert.validity().not_before.timestamp();
             let valid_to = cert.validity().not_after.timestamp();
             if created_ts < valid_from || created_ts > valid_to {
-                return CertificateChainValidationResult {
-                    ok: false,
-                    reason: Some(format!(
-                        "Temporal birth check failed: created ({}) is outside cert window",
-                        created_ts
-                    )),
-                    cert_public_keys: None,
-                    leaf_vendor: None,
-                };
+                return CertificateChainValidationResult::fail(format!(
+                    "Temporal birth check failed: created ({}) is outside cert window",
+                    created_ts
+                ));
             }
         }
     }
-
-    let cert_public_keys = certs
-        .iter()
-        .map(|cert| cert.public_key().subject_public_key.data.to_vec())
-        .collect();
 
     let mut leaf_vendor = None;
     if let Some(leaf) = certs.first() {
@@ -647,44 +632,56 @@ fn validate_certificate_chain_with_anchor_inner(
         reason: None,
         cert_public_keys: Some(cert_public_keys),
         leaf_vendor,
+        leaf_serial: certs.first().map(mldsa::certificate_serial_hex),
     }
 }
 
-pub fn public_key_matches_ed25519_certificate_leaf(
-    certificate_public_key: &[u8],
-    public_key_base64: &str,
-) -> bool {
-    match BASE64.decode(public_key_base64.trim()) {
-        Ok(decoded) => decoded.len() == 32 && decoded == certificate_public_key,
-        Err(_) => false,
-    }
-}
-
+/// Verifies a base64 ML-DSA-65 signature over `payload` with a raw ML-DSA-65 public key.
 pub fn verify_payload_signature_with_public_key(
     certificate_public_key: &[u8],
     signature_base64: &str,
     payload: &[u8],
 ) -> VerificationResult {
-    let signature_bytes = match BASE64.decode(signature_base64.trim()) {
-        Ok(bytes) => bytes,
-        Err(_) => {
-            return VerificationResult {
-                ok: false,
-                reason: Some("signature is not valid base64".to_string()),
-            }
-        }
+    let Some(signature_bytes) = mldsa::decode_signature_b64(signature_base64.trim()) else {
+        return fail("signature is not a 3309-byte ML-DSA-65 signature");
     };
 
-    if verify_signature_robust(&signature_bytes, payload, certificate_public_key) {
-        VerificationResult {
-            ok: true,
-            reason: None,
-        }
+    if mldsa::verify(certificate_public_key, payload, &signature_bytes) {
+        VerificationResult { ok: true, reason: None }
     } else {
-        VerificationResult {
-            ok: false,
-            reason: Some("Signature verification failed against certificate public key".to_string()),
+        fail("Signature verification failed against certificate public key")
+    }
+}
+
+fn sha256_hex(data: &[u8]) -> String {
+    hex::encode(Sha256::digest(data))
+}
+
+/// Third-party (non-LukuID-rooted) external identity leaf signature, keeping the issuer's
+/// own algorithm (dotluku "Out of scope"): Ed25519 or ECDSA P-256, selected by the leaf
+/// SubjectPublicKeyInfo algorithm OID.
+fn verify_third_party_leaf_signature(leaf: &X509Certificate, payload: &[u8], signature: &[u8]) -> bool {
+    use ring::signature::{UnparsedPublicKey, ECDSA_P256_SHA256_ASN1, ECDSA_P256_SHA256_FIXED, ED25519};
+    let spki = leaf.public_key();
+    let key = spki.subject_public_key.data.as_ref();
+    match spki.algorithm.algorithm.to_id_string().as_str() {
+        // id-Ed25519
+        "1.3.101.112" => UnparsedPublicKey::new(&ED25519, key).verify(payload, signature).is_ok(),
+        // id-ecPublicKey on prime256v1
+        "1.2.840.10045.2.1" => {
+            let is_p256 = spki
+                .algorithm
+                .parameters
+                .as_ref()
+                .and_then(|params| params.as_oid().ok())
+                .is_some_and(|curve| curve.to_id_string() == "1.2.840.10045.3.1.7");
+            is_p256
+                && (UnparsedPublicKey::new(&ECDSA_P256_SHA256_ASN1, key).verify(payload, signature).is_ok()
+                    || UnparsedPublicKey::new(&ECDSA_P256_SHA256_FIXED, key).verify(payload, signature).is_ok())
         }
+        // id-ml-dsa-65 (absent parameters, 1952-byte key)
+        mldsa::OID => mldsa::certificate_public_key(leaf).is_some_and(|key| mldsa::verify(&key, payload, signature)),
+        _ => false,
     }
 }
 
@@ -694,218 +691,134 @@ pub fn verify_external_identity(
 ) -> VerificationResult {
     let signature_bytes = match BASE64.decode(inputs.signature.trim()) {
         Ok(bytes) => bytes,
-        Err(_) => {
-            return VerificationResult {
-                ok: false,
-                reason: Some("signature is not valid base64".to_string()),
-            }
-        }
+        Err(_) => return fail("signature is not valid base64"),
     };
 
     if inputs.cert_chain_der.is_empty() {
-        return VerificationResult {
-            ok: false,
-            reason: Some("Certificate chain is empty".to_string()),
-        };
+        return fail("Certificate chain is empty");
     }
 
     let mut cert_ders = Vec::new();
     for der_b64 in &inputs.cert_chain_der {
-        let der = match BASE64.decode(der_b64.trim()) {
-            Ok(d) => d,
-            Err(_) => {
-                return VerificationResult {
-                    ok: false,
-                    reason: Some("Invalid base64 in cert_chain_der".to_string()),
-                }
-            }
-        };
-        cert_ders.push(der);
+        match BASE64.decode(der_b64.trim()) {
+            Ok(d) => cert_ders.push(d),
+            Err(_) => return fail("Invalid base64 in cert_chain_der"),
+        }
     }
 
     // Revocation Check: Check every certificate in the chain
     if let Some(rm) = revocation_manager {
         if !rm.has_verified_snapshot() {
-            return VerificationResult { ok: false, reason: Some("No verified CRL available".to_string()) };
+            return fail("No verified CRL available");
         }
         for der in &cert_ders {
             if let Ok((_, cert)) = X509Certificate::from_der(der) {
                 if rm.is_revoked(&cert) {
-                    return VerificationResult {
-                        ok: false,
-                        reason: Some(format!(
-                            "External identity certificate is revoked: {}",
-                            rm.get_fingerprint(&cert)
-                        )),
-                    };
+                    return fail(format!(
+                        "External identity certificate is revoked: {}",
+                        rm.get_fingerprint(&cert)
+                    ));
                 }
             }
         }
     }
 
-    let actual_root_fingerprint = {
-        let mut hasher = Sha256::new();
-        hasher.update(&cert_ders[cert_ders.len() - 1]);
-        hasher
-            .finalize()
-            .iter()
-            .map(|b| format!("{:02x}", b))
-            .collect::<String>()
-    };
+    let actual_root_fingerprint = sha256_hex(&cert_ders[cert_ders.len() - 1]);
 
     if actual_root_fingerprint != inputs.root_fingerprint.to_lowercase() {
-        return VerificationResult {
-            ok: false,
-            reason: Some(format!(
-                "Root fingerprint mismatch: expected {}, got {}",
-                inputs.root_fingerprint, actual_root_fingerprint
-            )),
+        return fail(format!(
+            "Root fingerprint mismatch: expected {}, got {}",
+            inputs.root_fingerprint, actual_root_fingerprint
+        ));
+    }
+
+    let lukuid_root_fingerprints: Vec<String> = TRUSTED_ROOT_CERTS_PEM
+        .iter()
+        .filter_map(|root_pem| {
+            x509_parser::pem::Pem::iter_from_buffer(root_pem.as_bytes())
+                .filter_map(|r| r.ok())
+                .next()
+                .map(|p| sha256_hex(&p.contents))
+        })
+        .collect();
+    let is_lukuid_rooted = lukuid_root_fingerprints.contains(&actual_root_fingerprint);
+
+    let Ok((_, leaf)) = X509Certificate::from_der(&cert_ders[0]) else {
+        return fail("Failed to parse leaf certificate");
+    };
+
+    if is_lukuid_rooted {
+        // Lukuroot exception: the leaf must carry the endorsement extension, and the whole
+        // chain (to the pinned root) plus the payload signature must be ML-DSA-65.
+        let endorsed = leaf.extensions().iter().any(|ext| ext.oid.to_string() == "1.3.6.1.4.1.65432.1.4");
+        let pinned = inputs.trusted_fingerprints.iter().any(|f| f.to_lowercase() == actual_root_fingerprint);
+        if !endorsed && !pinned {
+            return fail(format!("Root fingerprint {} is not in the trusted list", actual_root_fingerprint));
+        }
+        let mut certs = Vec::new();
+        for der in &cert_ders {
+            match X509Certificate::from_der(der) {
+                Ok((_, cert)) => certs.push(cert),
+                Err(_) => return fail("Failed to parse external identity certificate"),
+            }
+        }
+        let mut keys = Vec::new();
+        for cert in &certs {
+            match mldsa::certificate_public_key(cert) {
+                Some(key) => keys.push(key),
+                None => {
+                    return fail(format!(
+                        "LukuID-rooted external identity uses an unsupported key algorithm (only {} is accepted)",
+                        mldsa::ALG
+                    ))
+                }
+            }
+        }
+        for i in 0..certs.len() {
+            let issuer_key = if i + 1 < certs.len() { &keys[i + 1] } else { &keys[i] };
+            if !mldsa::verify_certificate_signature(&certs[i], issuer_key) {
+                return fail(format!("External identity chain signature verification failed at level {}", i));
+            }
+        }
+        return if mldsa::verify(&keys[0], inputs.expected_payload.as_bytes(), &signature_bytes) {
+            VerificationResult { ok: true, reason: None }
+        } else {
+            fail("External identity signature verification failed")
         };
     }
 
-    let mut is_trusted = inputs
+    let is_trusted = inputs
         .trusted_fingerprints
         .iter()
         .any(|f| f.to_lowercase() == actual_root_fingerprint);
-
     if !is_trusted {
-        for root_pem in TRUSTED_ROOT_CERTS_PEM {
-            let pems: Vec<_> = x509_parser::pem::Pem::iter_from_buffer(root_pem.as_bytes())
-                .filter_map(|r| r.ok())
-                .collect();
-            if let Some(p) = pems.first() {
-                let mut hasher = Sha256::new();
-                hasher.update(&p.contents);
-                let root_f = hasher
-                    .finalize()
-                    .iter()
-                    .map(|b| format!("{:02x}", b))
-                    .collect::<String>();
-                if root_f == actual_root_fingerprint {
-                    if let Ok(leaf) = X509Certificate::from_der(&cert_ders[0]) {
-                        if leaf
-                            .1
-                            .extensions()
-                            .iter()
-                            .any(|ext| ext.oid.to_string() == "1.3.6.1.4.1.65432.1.4")
-                        {
-                            is_trusted = true;
-                            break;
-                        }
-                    }
-                }
-            }
-        }
+        return fail(format!(
+            "Root fingerprint {} is not in the trusted list",
+            actual_root_fingerprint
+        ));
     }
 
-    if !is_trusted {
-        return VerificationResult {
-            ok: false,
-            reason: Some(format!(
-                "Root fingerprint {} is not in the trusted list",
-                actual_root_fingerprint
-            )),
-        };
-    }
-
-    let leaf_spki = match X509Certificate::from_der(&cert_ders[0]) {
-        Ok(c) => c.1.public_key().subject_public_key.data.to_vec(),
-        Err(_) => {
-            return VerificationResult {
-                ok: false,
-                reason: Some("Failed to parse leaf certificate".to_string()),
-            }
-        }
-    };
-
-    if verify_signature_robust(
-        &signature_bytes,
-        inputs.expected_payload.as_bytes(),
-        &leaf_spki,
-    ) {
-        VerificationResult {
-            ok: true,
-            reason: None,
-        }
+    if verify_third_party_leaf_signature(&leaf, inputs.expected_payload.as_bytes(), &signature_bytes) {
+        VerificationResult { ok: true, reason: None }
     } else {
-        VerificationResult {
-            ok: false,
-            reason: Some("External identity signature verification failed".to_string()),
-        }
+        fail("External identity signature verification failed")
     }
-}
-
-pub(crate) fn verify_signature_robust(sig: &[u8], msg: &[u8], pubkey_spki: &[u8]) -> bool {
-    // 1. Try ML-DSA-65
-    if sig.len() == 3309 {
-        let pub_key_bytes = if pubkey_spki.len() > 1952 {
-            &pubkey_spki[pubkey_spki.len() - 1952..]
-        } else {
-            pubkey_spki
-        };
-        if pub_key_bytes.len() == 1952 {
-            // Using ml_dsa crate
-            let vk = ml_dsa::VerifyingKey::<MlDsa65>::decode(pub_key_bytes.try_into().unwrap());
-            if let Some(s) = ml_dsa::Signature::<MlDsa65>::decode(sig.try_into().unwrap()) {
-                // ml-dsa crate 0.1.0-rc.8 implements signature::Verifier
-                use ml_dsa::signature::Verifier;
-                return vk.verify(msg, &s).is_ok();
-            }
-        }
-    }
-
-    // 2. Try Ed25519
-    let ed_pub_bytes = if pubkey_spki.len() == 33 && pubkey_spki[0] == 0 {
-        &pubkey_spki[1..33]
-    } else if pubkey_spki.len() > 32 {
-        &pubkey_spki[pubkey_spki.len() - 32..]
-    } else {
-        pubkey_spki
-    };
-    if sig.len() == 64 && ed_pub_bytes.len() == 32 {
-        if let Ok(vk) = ed25519::VerifyingKey::from_bytes(ed_pub_bytes.try_into().unwrap()) {
-            let mut sig_arr = [0u8; 64];
-            sig_arr.copy_from_slice(sig);
-            let s = ed25519::Signature::from_bytes(&sig_arr);
-            if vk.verify(msg, &s).is_ok() {
-                return true;
-            }
-        }
-    }
-
-    // 3. Try ECDSA (P-256) via ring
-    if pubkey_spki.len() >= 64 {
-        use ring::signature;
-        if sig.len() == 64 {
-            let peer_public_key =
-                signature::UnparsedPublicKey::new(&signature::ECDSA_P256_SHA256_FIXED, pubkey_spki);
-            if peer_public_key.verify(msg, sig).is_ok() {
-                return true;
-            }
-        }
-        let peer_public_key =
-            signature::UnparsedPublicKey::new(&signature::ECDSA_P256_SHA256_ASN1, pubkey_spki);
-        if peer_public_key.verify(msg, sig).is_ok() {
-            return true;
-        }
-    }
-
-    false
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    // Converted from the former P-256 acceptance test: a classical ECDSA P-256 signature is
+    // no longer accepted anywhere in the LukuID trust path; ML-DSA-65 is.
     #[test]
-    fn test_verify_signature_robust_p256_fixed() {
+    fn test_payload_signature_rejects_p256_and_accepts_mldsa65() {
         use ring::signature::{self, EcdsaKeyPair, KeyPair};
         let rng = ring::rand::SystemRandom::new();
         let pkcs8_bytes = signature::EcdsaKeyPair::generate_pkcs8(
             &signature::ECDSA_P256_SHA256_FIXED_SIGNING,
             &rng,
         ).unwrap();
-
         let key_pair = EcdsaKeyPair::from_pkcs8(
             &signature::ECDSA_P256_SHA256_FIXED_SIGNING,
             pkcs8_bytes.as_ref(),
@@ -914,11 +827,20 @@ mod tests {
 
         let msg = b"hello world";
         let sig = key_pair.sign(&rng, msg).unwrap();
-        let pubkey = key_pair.public_key().as_ref();
-
         assert_eq!(sig.as_ref().len(), 64);
-        assert!(pubkey.len() >= 64);
+        let result = verify_payload_signature_with_public_key(
+            key_pair.public_key().as_ref(),
+            &BASE64.encode(sig.as_ref()),
+            msg,
+        );
+        assert!(!result.ok);
 
-        assert!(verify_signature_robust(sig.as_ref(), msg, pubkey));
+        let key = mldsa::signing_key_from_seed(&[3u8; 32]);
+        let ok = verify_payload_signature_with_public_key(
+            &mldsa::public_key_bytes(&key),
+            &mldsa::sign_b64(&key, msg),
+            msg,
+        );
+        assert!(ok.ok, "{:?}", ok.reason);
     }
 }

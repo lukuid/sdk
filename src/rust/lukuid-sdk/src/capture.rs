@@ -37,7 +37,7 @@ pub fn create_challenge_token() -> Result<String, String> {
 }
 
 /// Checks a `capture` reply before it is handed to the app: the record's canonical
-/// string must recompute from its own fields, its Ed25519 signature must verify with
+/// string must recompute from its own fields, its ML-DSA-65 signature must verify with
 /// the device key, and, when a token was sent, its signed nonce must equal the token.
 /// Errors carry a code prefix (`RECORD_CANONICAL_MISMATCH`, `RECORD_SIGNATURE_INVALID`,
 /// `NONCE_MISMATCH`, `CAPTURE_INVALID_REPLY`). Certificate chains are verified when the
@@ -60,9 +60,15 @@ pub fn verify_capture_reply(reply: &Value, device_id: &str, public_key: &str, to
     if canonical.is_empty() || recomputed.as_deref() != Some(canonical) {
         return Err("RECORD_CANONICAL_MISMATCH: the captured record does not match its signed canonical string".into());
     }
-    let key = BASE64.decode(public_key.trim()).unwrap_or_default();
     let signature = record.get("signature").and_then(Value::as_str).unwrap_or("");
-    if key.len() != 32 || !crate::attestation::verify_payload_signature_with_public_key(&key, signature, canonical.as_bytes()).ok {
+    let alg = record.get("alg").and_then(Value::as_str).unwrap_or(crate::mldsa::ALG);
+    if alg != crate::mldsa::ALG {
+        return Err(format!("RECORD_ALG_UNSUPPORTED: the captured record uses {alg}, only {} is accepted", crate::mldsa::ALG));
+    }
+    let Some(key) = crate::mldsa::decode_public_key_b64(public_key.trim()) else {
+        return Err("RECORD_ALG_UNSUPPORTED: the device key is not a 1952-byte ML-DSA-65 public key".into());
+    };
+    if !crate::attestation::verify_payload_signature_with_public_key(&key, signature, canonical.as_bytes()).ok {
         return Err("RECORD_SIGNATURE_INVALID: the captured record signature does not verify with the device key".into());
     }
     let nonce = record.pointer("/payload/nonce").and_then(Value::as_str).unwrap_or("").to_string();

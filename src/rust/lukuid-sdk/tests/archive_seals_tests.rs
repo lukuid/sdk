@@ -5,7 +5,7 @@ use std::collections::HashMap;
 #[test]
 fn self_seal_survives_export_and_detects_corruption() {
     let path = std::env::temp_dir().join(format!("lukuid-seal-{}.luku", uuid::Uuid::new_v4()));
-    let signer = ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]);
+    let signer = lukuid_sdk::mldsa::signing_key_from_seed(&[7u8; 32]);
     LukuFile::export_blocks_with_manifest(
         &path, vec![], HashMap::new(), "Seal test".into(), HashMap::new(),
         &signer, LukuExportOptions::default(),

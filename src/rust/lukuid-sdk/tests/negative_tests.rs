@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
-use ed25519_dalek::{Signer, SigningKey};
-use lukuid_sdk::luku::{LukuDeviceIdentity, LukuExportOptions, LukuFile, LukuVerifyOptions};
-use rand_core::OsRng;
-use serde_json::{json, Value};
+mod common;
+
+use common::{exporter_key, signed_scan_chain, TestDevice, TestPki};
+use lukuid_sdk::luku::{LukuExportOptions, LukuFile, LukuVerifyOptions};
+use serde_json::Value;
 use std::collections::HashMap;
 use std::path::PathBuf;
 
@@ -16,49 +17,32 @@ fn samples_dir() -> PathBuf {
     path.join("samples/dotluku/dev/1.0.0")
 }
 
-async fn create_valid_export(device_id: &str) -> LukuFile {
-    let mut csprng = OsRng;
-    let signing_key: SigningKey = SigningKey::generate(&mut csprng);
-    let public_key = base64::Engine::encode(
-        &base64::engine::general_purpose::STANDARD,
-        signing_key.verifying_key().to_bytes(),
-    );
+/// One signed ML-DSA-65 scan under a throwaway test PKI, exported with its DAC/SLAC chains
+/// in the block; verified with that PKI's root pinned, it has no critical issues.
+async fn create_valid_export(device_id: &str) -> (LukuFile, TestPki) {
+    let pki = TestPki::new("dev");
+    let device = TestDevice::new(&pki);
+    let records = signed_scan_chain(&device, 1, 1_767_400_000);
+    let block = LukuFile::build_block_from_records(0, 0, None, &device.identity(), records, Some(&device.common_certs()));
 
-    let device = LukuDeviceIdentity {
-        device_id: device_id.to_string(),
-        public_key: public_key,
-        vendor: Some("LUKUID".to_string()),
-    };
-
-    let records = vec![json!({
-        "type": "scan",
-        "vendor": "LUKUID",
-        "signature": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, signing_key.sign(b"can1").to_bytes()),
-        "previous_signature": "genesis_fake",
-        "canonical_string": "can1",
-        "payload": {
-            "ctr": 1,
-            "timestamp_utc": 1000,
-            "genesis_hash": "genesis_fake"
-        }
-    })];
-
-    let temp_dir = std::env::temp_dir();
-    let path = temp_dir.join(format!("{}.luku", device_id));
-
-    LukuFile::export_with_identity(
-        records,
+    let path = std::env::temp_dir().join(format!("{}.luku", device_id));
+    LukuFile::export_blocks_with_manifest(
         &path,
-        device,
+        vec![block],
         HashMap::new(),
-        &signing_key,
+        "test".into(),
+        HashMap::new(),
+        &exporter_key(),
         LukuExportOptions::default(),
     )
     .unwrap();
 
     let data = std::fs::read(&path).unwrap();
     let _ = std::fs::remove_file(&path);
-    LukuFile::open_bytes(&data).unwrap()
+    let archive = LukuFile::open_bytes(&data).unwrap();
+    let baseline = archive.verify(pki.options());
+    assert!(common::critical_codes(&baseline).is_empty(), "baseline must verify: {baseline:?}");
+    (archive, pki)
 }
 
 fn test_options() -> LukuVerifyOptions {
@@ -71,7 +55,7 @@ fn test_options() -> LukuVerifyOptions {
 
 #[tokio::test]
 async fn test_fails_when_attestation_signature_is_tampered() {
-    let mut archive = create_valid_export("LUK-TAMPER-1").await;
+    let (mut archive, pki) = create_valid_export("LUK-TAMPER-1").await;
 
     // Tamper with signature in the first record
     if let Some(record) = archive.blocks[0].batch.get_mut(0) {
@@ -89,7 +73,7 @@ async fn test_fails_when_attestation_signature_is_tampered() {
         }
     }
 
-    let issues = archive.verify(test_options());
+    let issues = archive.verify(pki.options());
     if !issues
         .iter()
         .any(|i| i.code == "RECORD_SIGNATURE_INVALID" || i.code == "ATTESTATION_FAILED")
@@ -103,7 +87,7 @@ async fn test_fails_when_attestation_signature_is_tampered() {
 
 #[tokio::test]
 async fn test_fails_when_batch_hash_is_tampered() {
-    let mut archive = create_valid_export("LUK-TAMPER-2").await;
+    let (mut archive, _pki) = create_valid_export("LUK-TAMPER-2").await;
 
     // Tamper with the batch_hash of the first block
     archive.blocks[0].batch_hash = "0".repeat(64);
@@ -115,11 +99,11 @@ async fn test_fails_when_batch_hash_is_tampered() {
 
 #[tokio::test]
 async fn test_fails_when_root_fingerprint_is_tampered() {
-    let mut archive = create_valid_export("LUK-TAMPER-3").await;
+    let (mut archive, pki) = create_valid_export("LUK-TAMPER-3").await;
 
     archive.blocks[0].attestation_root_fingerprint = Some("0".repeat(64));
 
-    let issues = archive.verify(test_options());
+    let issues = archive.verify(pki.options());
     assert!(issues
         .iter()
         .any(|i| i.code == "ATTESTATION_FAILED" || i.code == "BLOCK_HASH_INVALID"));
@@ -127,10 +111,10 @@ async fn test_fails_when_root_fingerprint_is_tampered() {
 
 #[tokio::test]
 async fn test_fails_when_attestation_dac_cert_is_tampered() {
-    let mut archive = create_valid_export("LUK-TAMPER-4").await;
+    let (mut archive, pki) = create_valid_export("LUK-TAMPER-4").await;
     archive.blocks[0].attestation_dac_der = Some("fake_der_data".to_string());
 
-    let issues = archive.verify(test_options());
+    let issues = archive.verify(pki.options());
     assert!(issues
         .iter()
         .any(|i| i.code == "ATTESTATION_FAILED" || i.code == "ATTESTATION_CHAIN_MISSING"));
@@ -138,10 +122,10 @@ async fn test_fails_when_attestation_dac_cert_is_tampered() {
 
 #[tokio::test]
 async fn test_fails_when_attestation_intermediate_cert_is_tampered() {
-    let mut archive = create_valid_export("LUK-TAMPER-5").await;
+    let (mut archive, pki) = create_valid_export("LUK-TAMPER-5").await;
     archive.blocks[0].attestation_intermediate_der = Some("fake_der_data".to_string());
 
-    let issues = archive.verify(test_options());
+    let issues = archive.verify(pki.options());
     assert!(issues
         .iter()
         .any(|i| i.code == "ATTESTATION_FAILED" || i.code == "ATTESTATION_CHAIN_MISSING"));
@@ -166,4 +150,6 @@ async fn test_fails_with_tampered_chain() {
     assert!(issues
         .iter()
         .any(|i| i.code == "ATTESTATION_FAILED" || i.code == "BLOCKS_HASH_MISMATCH"));
+    // The committed sample is legacy Ed25519 evidence, rejected under the ML-DSA-65 hard cut.
+    assert!(issues.iter().any(|i| i.code == "RECORD_ALG_UNSUPPORTED"), "{:?}", issues);
 }

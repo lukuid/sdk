@@ -3,36 +3,47 @@
 // at its alphabetical slot (between mobile_sinr_db and pressure_hpa) only when the
 // record carries one (dotluku LUKU.md "environment").
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
-use ed25519_dalek::{Signer, SigningKey};
+use lukuid_sdk::mldsa;
 use lukuid_sdk::{LukuFile, LukuVerifyOptions};
+use sha2::{Digest, Sha256};
 use serde_json::{json, Value};
 
 const NONCE: &str = "app-nonce-0123456789";
 
+/// A 32-byte Signature Digest Link to a (non-genesis) predecessor.
+fn previous_link() -> String {
+    BASE64.encode(Sha256::digest(b"predecessor signature"))
+}
+
+fn genesis_hash(public_key: &str) -> String {
+    mldsa::genesis_anchor(public_key).unwrap()
+}
+
 fn canonical(public_key: &str, nonce: Option<&str>) -> String {
     let slot = nonce.map(|n| format!("{n}:")).unwrap_or_default();
     format!(
-        "GC-TEST-1:{public_key}:environment:ENV-NONCE-1:4502:1770823456:3600000000:v1.0.0:0.01:0.02:1.00:85:::::::::45.20:21.50:350.50:::::::::::::{slot}1013.20:false:22.40:false:110:30000:genesis_fake"
+        "GC-TEST-1:{public_key}:environment:ENV-NONCE-1:4502:1770823456:3600000000:v1.0.0:0.01:0.02:1.00:85:::::::::45.20:21.50:350.50:::::::::::::{slot}1013.20:false:22.40:false:110:30000:{prev}:::",
+        prev = previous_link()
     )
 }
 
 fn envelope(nonce_in_signature: Option<&str>, nonce_in_payload: Option<&str>) -> Value {
-    let key = SigningKey::from_bytes(&[7u8; 32]);
-    let public_key = BASE64.encode(key.verifying_key().as_bytes());
+    let key = mldsa::signing_key_from_seed(&[7u8; 32]);
+    let public_key = mldsa::public_key_b64(&key);
     let canon = canonical(&public_key, nonce_in_signature);
-    let signature = BASE64.encode(key.sign(canon.as_bytes()).to_bytes());
+    let signature = mldsa::sign_b64(&key, canon.as_bytes());
     let mut payload = json!({
         "ctr": 4502, "timestamp_utc": 1770823456, "uptime_us": 3600000000_i64, "firmware": "v1.0.0",
         "battery_percent": 85, "vbus_present": false, "lux": 350.5, "temp_c": 22.4,
         "humidity_pct": 45.2, "initial_temp_c": 21.5, "pressure_hpa": 1013.2,
         "voc_raw": 30000, "voc_index": 110, "tamper": false,
-        "accel_g": { "x": 0.01, "y": 0.02, "z": 1.0 }, "genesis_hash": "genesis_fake"
+        "accel_g": { "x": 0.01, "y": 0.02, "z": 1.0 }, "genesis_hash": genesis_hash(&public_key)
     });
     if let Some(n) = nonce_in_payload { payload["nonce"] = json!(n); }
     json!({
         "type": "environment", "id": "ENV-NONCE-1", "device_id": "GC-TEST-1", "public_key": public_key,
         "vendor": "LUKUID", "device": { "vendor": "LUKUID", "device_id": "GC-TEST-1", "public_key": public_key },
-        "signature": signature, "previous_signature": "genesis_fake", "canonical_string": canon, "payload": payload
+        "alg": "ML-DSA-65", "signature": signature, "previous_signature": previous_link(), "canonical_string": canon, "payload": payload
     })
 }
 

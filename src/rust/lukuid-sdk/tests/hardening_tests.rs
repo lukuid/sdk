@@ -2,8 +2,9 @@
 use std::collections::HashMap;
 use std::io::{Cursor, Write};
 
-use ed25519_dalek::{Signer, SigningKey};
-use rand_core::OsRng;
+mod common;
+
+use common::{exporter_key, TestDevice, TestPki};
 use serde_json::json;
 use zip::write::FileOptions;
 use zip::CompressionMethod;
@@ -36,34 +37,31 @@ fn build_archive_bytes(manifest: serde_json::Value, extra_entries: Vec<(&str, &[
 }
 
 async fn create_valid_export(device_id: &str) -> LukuFile {
-    let mut csprng = OsRng;
-    let signing_key = SigningKey::generate(&mut csprng);
-    let public_key = base64::Engine::encode(
-        &base64::engine::general_purpose::STANDARD,
-        signing_key.verifying_key().to_bytes(),
-    );
+    let pki = TestPki::new("dev");
+    let test_device = TestDevice::new(&pki);
+    let device = LukuDeviceIdentity { device_id: device_id.to_string(), ..test_device.identity() };
 
-    let device = LukuDeviceIdentity {
-        device_id: device_id.to_string(),
-        public_key: public_key,
-        vendor: Some("LUKUID".to_string()),
-    };
-
-    let record = json!({
+    let mut record = json!({
         "type": "scan",
         "vendor": "LUKUID",
-        "signature": base64::Engine::encode(
-            &base64::engine::general_purpose::STANDARD,
-            signing_key.sign(b"scan-can").to_bytes()
-        ),
-        "previous_signature": "genesis_fake",
-        "canonical_string": "scan-can",
+        "previous_signature": test_device.genesis(),
+        "identity": test_device.identity_json(),
         "payload": {
             "ctr": 1,
             "timestamp_utc": 1,
-            "genesis_hash": "genesis_fake"
+            "uptime_us": 1,
+            "firmware": "v1.0.0",
+            "profile": "animal",
+            "protocol": "FDX-B",
+            "scan_version": "1.0.0",
+            "tag_id": "981098109810981",
+            "genesis_hash": test_device.genesis()
         }
     });
+    record["alg"] = json!("ML-DSA-65");
+    let canonical = LukuFile::recompute_canonical_string(&record, device_id, &test_device.public_key_b64).unwrap();
+    record["signature"] = json!(test_device.sign(canonical.as_bytes()));
+    record["canonical_string"] = json!(canonical);
 
     let path = std::env::temp_dir().join(format!("{}.luku", device_id));
     LukuFile::export_with_identity(
@@ -71,7 +69,7 @@ async fn create_valid_export(device_id: &str) -> LukuFile {
         &path,
         device,
         HashMap::new(),
-        &signing_key,
+        &exporter_key(),
         LukuExportOptions::default(),
     )
     .unwrap();
