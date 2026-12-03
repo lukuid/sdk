@@ -1,7 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
+import datetime
 import json
 import unittest
 from pathlib import Path
+
+from cryptography.hazmat.primitives import serialization
+
+from _mldsa_pki import DeviceKey, MlDsaTestPki, b64, pinned_test_root, serial_hex
 
 from lukuid_sdk.attestation import (
     TRUSTED_ROOT_CERTS_PEM,
@@ -54,34 +59,33 @@ class TestAttestationMetadata(unittest.TestCase):
         self.assertIsNone(metadata["public_key_pem"])
 
     def test_dac_attestation_uses_dac_start_anchor_instead_of_record_time(self):
-        envelope = json.loads(resolve_valid_envelope().read_text(encoding="utf-8"))
-        identity = envelope["identity"]
+        # A DAC that expired long before "now" or any later record still attests: the
+        # chain is evaluated at the DAC notBefore + 60 minute anchor (dotluku "DAC Lifetime Rule").
+        pki = MlDsaTestPki()
+        device = DeviceKey()
+        dac = pki.issue_dac(
+            device,
+            not_before=datetime.datetime(2020, 1, 1, tzinfo=datetime.timezone.utc),
+            not_after=datetime.datetime(2020, 6, 1, tzinfo=datetime.timezone.utc),
+        )
         chain = "".join(
-            pem
-            for pem in (
-                pem_from_der_string(envelope["attestation_dac_der"]),
-                pem_from_der_string(envelope["attestation_manufacturer_der"]),
-                pem_from_der_string(envelope["attestation_intermediate_der"]),
-            )
-            if pem
+            pem_from_der_string(b64(cert.public_bytes(serialization.Encoding.DER)))
+            for cert in (dac, pki.manufacturer, pki.intermediate)
         )
 
-        result = verify_device_attestation(
-            DeviceAttestationInputs(
-                id=envelope["device"]["device_id"],
-                key=envelope["device"]["public_key"],
-                attestation_sig=identity.get("dac_signature") or identity.get("signature"),
-                vendor=envelope["device"].get("vendor"),
-                ctr=envelope["payload"].get("ctr"),
-                record_id=envelope.get("id"),
-                certificate_chain=chain,
-                created=4102444800,
-                trust_profile="dev",
+        with pinned_test_root(pki):
+            result = verify_device_attestation(
+                DeviceAttestationInputs(
+                    id=device.device_id,
+                    key=device.public_key_base64,
+                    dac_serial=serial_hex(dac.serial_number),
+                    vendor="LUKUID",
+                    certificate_chain=chain,
+                    trust_profile="dev",
+                )
             )
-        )
 
         self.assertTrue(result.ok, result.reason)
-
 
 if __name__ == "__main__":
     unittest.main()

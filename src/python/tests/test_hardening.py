@@ -1,41 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
-import base64
 import io
 import json
 import unittest
 import zipfile
 
-from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric import ed25519
-
-from lukuid_sdk.luku import LukuDeviceIdentity, LukuFile, LukuSigner, LukuVerifyOptions
+from _mldsa_pki import DeviceKey
+from lukuid_sdk.luku import LukuDeviceIdentity, LukuFile, LukuVerifyOptions
 
 
 EMPTY_SHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-
-
-class TestSigner(LukuSigner):
-    def __init__(self, private_key: ed25519.Ed25519PrivateKey):
-        self._private_key = private_key
-        self.public_key_bytes = private_key.public_key().public_bytes(
-            encoding=serialization.Encoding.Raw,
-            format=serialization.PublicFormat.Raw,
-        )
-
-    @property
-    def public_key_base64(self) -> str:
-        return base64.b64encode(self.public_key_bytes).decode("utf-8")
-
-    @property
-    def private_key_pem(self) -> str:
-        return self._private_key.private_bytes(
-            encoding=serialization.Encoding.PEM,
-            format=serialization.PrivateFormat.PKCS8,
-            encryption_algorithm=serialization.NoEncryption(),
-        ).decode("utf-8")
-
-    def sign(self, data: bytes) -> bytes:
-        return self._private_key.sign(data)
 
 
 def build_archive_bytes(manifest: dict, extra_entries: list[tuple[str, bytes]] | None = None) -> bytes:
@@ -54,14 +27,14 @@ class TestArchiveHardening(unittest.TestCase):
         return LukuVerifyOptions(allow_untrusted_roots=True, skip_certificate_temporal_checks=True, trust_profile="dev")
 
     def create_valid_export(self, device_id: str) -> LukuFile:
-        private_key = ed25519.Ed25519PrivateKey.generate()
-        signer = TestSigner(private_key)
+        signer = DeviceKey()
         device = LukuDeviceIdentity(device_id=device_id, public_key=signer.public_key_base64)
         archive = LukuFile.export_with_identity(
             [
                 {
                     "type": "scan",
-                    "signature": base64.b64encode(signer.sign(b"scan-can")).decode("utf-8"),
+                    "alg": "ML-DSA-65",
+                    "signature": signer.sign(b"scan-can"),
                     "previous_signature": "genesis_fake",
                     "canonical_string": "scan-can",
                     "payload": {"ctr": 1, "timestamp_utc": 1, "genesis_hash": "genesis_fake"},
@@ -69,7 +42,7 @@ class TestArchiveHardening(unittest.TestCase):
             ],
             device,
             {},
-            signer,
+            signer.exporter(),
         )
         return LukuFile.open_bytes(archive.save_to_bytes())
 

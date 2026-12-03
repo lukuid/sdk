@@ -1,26 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
-import base64
 import unittest
 
-from cryptography.hazmat.primitives.asymmetric import ed25519
-from cryptography.hazmat.primitives import serialization
-
+from _mldsa_pki import DeviceKey
 from lukuid_sdk import LukuFile, LukuVerifyOptions
 from lukuid_sdk.luku import _recompute_record_canonical_string
 
 
 class TestLukuIDEnvironmentEnvironmentCanonical(unittest.TestCase):
     def test_verify_envelope_accepts_new_voc_canonical_and_rejects_old_format(self):
-        private_key = ed25519.Ed25519PrivateKey.generate()
-        public_key = private_key.public_key()
-        public_key_raw = public_key.public_bytes(
-            encoding=serialization.Encoding.Raw,
-            format=serialization.PublicFormat.Raw,
-        )
-        public_key_base64 = base64.b64encode(public_key_raw).decode("utf-8")
+        private_key = DeviceKey()
+        public_key_base64 = private_key.public_key_base64
 
         record = {
             "type": "environment",
+            "alg": "ML-DSA-65",
             "id": "ENV-VOC-1",
             "device_id": "GC-TEST-1",
             "public_key": public_key_base64,
@@ -49,7 +42,7 @@ class TestLukuIDEnvironmentEnvironmentCanonical(unittest.TestCase):
         # hand-typing a positional string, so this test can never drift out
         # of sync with the production Field Order rule.
         canonical = _recompute_record_canonical_string(record, "environment", "GC-TEST-1", public_key_base64)
-        signature = base64.b64encode(private_key.sign(canonical.encode("utf-8"))).decode("utf-8")
+        signature = private_key.sign(canonical.encode("utf-8"))
 
         envelope = {
             **record,

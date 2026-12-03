@@ -6,6 +6,8 @@ from pathlib import Path
 from lukuid_sdk import LukuFile, LukuVerifyOptions
 from lukuid_sdk.luku import Criticality
 
+from _mldsa_pki import DeviceKey, MlDsaTestPki, build_mldsa_envelope, pinned_test_root
+
 def resolve_sample() -> Path:
     current = Path(__file__).parent.resolve()
     while True:
@@ -30,85 +32,76 @@ def get_current_valid_envelope() -> dict:
             return json.loads(candidate.read_text(encoding="utf-8"))
     raise FileNotFoundError("Missing samples/envelopes/test/1.1.0/valid_envelope.json")
 
+
 class TestEnvelope(unittest.TestCase):
+    def setUp(self):
+        self.pki = MlDsaTestPki()
+        self.options = LukuVerifyOptions(allow_untrusted_roots=False, skip_certificate_temporal_checks=True, trust_profile="dev")
+
+    def verify(self, envelope):
+        with pinned_test_root(self.pki):
+            return LukuFile.verify_envelope(envelope, self.options)
+
     def test_verify_envelope_valid(self):
-        envelope = get_current_valid_envelope()
-        issues = LukuFile.verify_envelope(envelope, LukuVerifyOptions(
-            allow_untrusted_roots=False,
-            skip_certificate_temporal_checks=True,
-            trust_profile="test"
-        ))
-        # The sample was signed before firmware binding, so its only issue is that warning.
-        self.assertEqual(
-            [(issue.criticality, issue.code) for issue in issues],
-            [(Criticality.WARNING, "RECORD_FIRMWARE_MISSING")],
-            f"Unexpected issues: {issues}",
-        )
+        issues = self.verify(build_mldsa_envelope(self.pki))
+        self.assertEqual(issues, [], f"Unexpected issues: {issues}")
+
+    def test_legacy_ed25519_sample_envelopes_are_rejected(self):
+        for envelope, profile in ((get_current_valid_envelope(), "test"), (get_valid_envelope(), "dev")):
+            issues = LukuFile.verify_envelope(envelope, LukuVerifyOptions(
+                allow_untrusted_roots=False,
+                skip_certificate_temporal_checks=True,
+                trust_profile=profile,
+            ))
+            self.assertTrue(any(i.code == "RECORD_ALG_UNSUPPORTED" and i.criticality == Criticality.CRITICAL for i in issues), issues)
+            # Never verified through a legacy path.
+            self.assertFalse(any(i.code == "RECORD_SIGNATURE_INVALID" for i in issues))
 
     def test_verify_envelope_key_mismatch(self):
-        from cryptography.hazmat.primitives.asymmetric import ed25519
-        from cryptography.hazmat.primitives import serialization
+        envelope = build_mldsa_envelope(self.pki)
+        other = DeviceKey()
+        envelope["device"]["public_key"] = other.public_key_base64
+        envelope["signature"] = other.sign(envelope["canonical_string"].encode("utf-8"))
 
-        envelope = get_valid_envelope()
-        
-        private_key = ed25519.Ed25519PrivateKey.generate()
-        public_key = private_key.public_key()
-        public_key_bytes = public_key.public_bytes(
-            encoding=serialization.Encoding.Raw,
-            format=serialization.PublicFormat.Raw,
-        )
-        new_pub_key_base64 = base64.b64encode(public_key_bytes).decode("utf-8")
-        
-        envelope["device"]["public_key"] = new_pub_key_base64
-        
-        signature_bytes = private_key.sign(envelope["canonical_string"].encode("utf-8"))
-        envelope["signature"] = base64.b64encode(signature_bytes).decode("utf-8")
-        
-        issues = LukuFile.verify_envelope(envelope, LukuVerifyOptions(
-            allow_untrusted_roots=False,
-            skip_certificate_temporal_checks=True,
-            trust_profile="dev"
-        ))
+        issues = self.verify(envelope)
         self.assertTrue(any(i.code == "ATTESTATION_FAILED" for i in issues))
+        self.assertTrue(any(i.code == "HEARTBEAT_VERIFICATION_FAILED" for i in issues))
 
     def test_verify_envelope_invalid_signature(self):
-        envelope = get_valid_envelope()
-        envelope["signature"] = base64.b64encode(b"0" * 64).decode("utf-8")
-        issues = LukuFile.verify_envelope(envelope, LukuVerifyOptions(
-            allow_untrusted_roots=False,
-            skip_certificate_temporal_checks=True,
-            trust_profile="dev"
-        ))
+        envelope = build_mldsa_envelope(self.pki)
+        envelope["signature"] = base64.b64encode(b"0" * 3309).decode("utf-8")
+        issues = self.verify(envelope)
         self.assertTrue(any(i.code == "RECORD_SIGNATURE_INVALID" for i in issues))
 
     def test_verify_envelope_missing_identity(self):
-        envelope = get_valid_envelope()
+        envelope = build_mldsa_envelope(self.pki)
         envelope.pop("device", None)
         envelope.pop("device_id", None)
         envelope.pop("public_key", None)
-        issues = LukuFile.verify_envelope(envelope, LukuVerifyOptions(
-            allow_untrusted_roots=False,
-            skip_certificate_temporal_checks=True,
-            trust_profile="dev"
-        ))
+        issues = self.verify(envelope)
         self.assertTrue(any(i.code == "DEVICE_IDENTITY_MISSING" for i in issues))
 
     def test_verify_envelope_invalid_dac(self):
-        envelope = get_valid_envelope()
+        envelope = build_mldsa_envelope(self.pki)
         envelope["attestation_intermediate_der"] = base64.b64encode(b"bad_cert").decode("utf-8")
-        issues = LukuFile.verify_envelope(envelope, LukuVerifyOptions(
-            allow_untrusted_roots=False,
-            skip_certificate_temporal_checks=True,
-            trust_profile="dev"
-        ))
+        issues = self.verify(envelope)
         self.assertTrue(any(i.code == "ATTESTATION_FAILED" for i in issues))
 
     def test_verify_envelope_invalid_canonical_string(self):
-        envelope = get_valid_envelope()
+        envelope = build_mldsa_envelope(self.pki)
         envelope["canonical_string"] = "tampered:canonical:string"
-        issues = LukuFile.verify_envelope(envelope, LukuVerifyOptions(
-            allow_untrusted_roots=False,
-            skip_certificate_temporal_checks=True,
-            trust_profile="dev"
-        ))
+        issues = self.verify(envelope)
         self.assertTrue(any(i.code == "RECORD_SIGNATURE_INVALID" for i in issues))
+
+    def test_envelope_with_detached_signature_fields_is_rejected(self):
+        for field in ("attestation_dac_signature", "heartbeat_signature"):
+            envelope = build_mldsa_envelope(self.pki)
+            envelope[field] = base64.b64encode(b"\x01" * 3309).decode("ascii")
+            self.assertIn("RECORD_ALG_UNSUPPORTED", [i.code for i in self.verify(envelope)], field)
+        envelope = build_mldsa_envelope(self.pki)
+        envelope["identity"]["dac_signature"] = base64.b64encode(b"\x01" * 3309).decode("ascii")
+        self.assertIn("RECORD_ALG_UNSUPPORTED", [i.code for i in self.verify(envelope)])
+
+
+if __name__ == "__main__":
+    unittest.main()

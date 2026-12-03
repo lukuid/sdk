@@ -1,21 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
-import base64
-import json
 import unittest
-from cryptography.hazmat.primitives.asymmetric import ed25519
-from cryptography.hazmat.primitives import serialization
 
+from _mldsa_pki import DeviceKey
 from lukuid_sdk.luku import LukuFile, LukuVerifyOptions, Criticality
 
 class TestAnimalScanMetricsIntegrity(unittest.TestCase):
     def setUp(self):
-        self.private_key = ed25519.Ed25519PrivateKey.generate()
-        self.public_key = self.private_key.public_key()
-        self.pub_bytes = self.public_key.public_bytes(
-            encoding=serialization.Encoding.Raw,
-            format=serialization.PublicFormat.Raw
-        )
-        self.pub_b64 = base64.b64encode(self.pub_bytes).decode("utf-8")
+        self.private_key = DeviceKey()
+        self.pub_b64 = self.private_key.public_key_base64
         self.device_id = "LUKUID-ANIMAL-READER-001"
 
     def _build_valid_scan_envelope(self, metrics=None, scan_version="1.0.0", profile="animal"):
@@ -42,16 +34,15 @@ class TestAnimalScanMetricsIntegrity(unittest.TestCase):
         # Profile fields, alphabetical: protocol, scan_version, tag_id, temperature_c
         content_str = f"FDX-B:{scan_version}:981098109810981:38.50"
         
-        canonical_str = f"{self.device_id}:{self.pub_b64}:scan:SCAN-REC-001:1001:1770823456:120000000:{profile}:test_challenge_nonce:AR-v1.0.0:{content_str}:{formatted_metrics}:"
+        canonical_str = f"{self.device_id}:{self.pub_b64}:scan:SCAN-REC-001:1001:1770823456:120000000:{profile}:test_challenge_nonce:AR-v1.0.0:{content_str}:{formatted_metrics}::::"
         
-        sig_bytes = self.private_key.sign(canonical_str.encode("utf-8"))
-        sig_b64 = base64.b64encode(sig_bytes).decode("utf-8")
+        sig_b64 = self.private_key.sign(canonical_str.encode("utf-8"))
 
         envelope = {
             "type": "scan",
             "id": "SCAN-REC-001",
             "version": "1.0.0",
-            "alg": "ED25519",
+            "alg": "ML-DSA-65",
             "signature": sig_b64,
             "previous_signature": "",
             "canonical_string": canonical_str,

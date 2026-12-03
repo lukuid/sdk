@@ -1,36 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 import unittest
 import base64
-import json
-import copy
 from pathlib import Path
-from typing import Any
-from cryptography.hazmat.primitives.asymmetric import ed25519
-from cryptography.hazmat.primitives import serialization
-from lukuid_sdk.luku import LukuFile, LukuVerifyOptions, LukuDeviceIdentity, LukuSigner
-
-class TestSigner(LukuSigner):
-    def __init__(self, private_key: ed25519.Ed25519PrivateKey):
-        self._private_key = private_key
-        self.public_key_bytes = private_key.public_key().public_bytes(
-            encoding=serialization.Encoding.Raw,
-            format=serialization.PublicFormat.Raw
-        )
-
-    @property
-    def public_key_base64(self) -> str:
-        return base64.b64encode(self.public_key_bytes).decode('utf-8')
-
-    @property
-    def private_key_pem(self) -> str:
-        return self._private_key.private_bytes(
-            encoding=serialization.Encoding.PEM,
-            format=serialization.PrivateFormat.PKCS8,
-            encryption_algorithm=serialization.NoEncryption()
-        ).decode('utf-8')
-
-    def sign(self, data: bytes) -> bytes:
-        return self._private_key.sign(data)
+from _mldsa_pki import DeviceKey
+from lukuid_sdk.luku import LukuFile, LukuVerifyOptions, LukuDeviceIdentity
 
 class TestNegativeTampering(unittest.TestCase):
     def samples_dir(self):
@@ -42,16 +15,16 @@ class TestNegativeTampering(unittest.TestCase):
         return current / "samples" / "dotluku" / "dev" / "1.0.0"
 
     def create_valid_export(self, device_id: str) -> LukuFile:
-        private_key = ed25519.Ed25519PrivateKey.generate()
-        signer = TestSigner(private_key)
-        public_key_b64 = base64.b64encode(signer.public_key_bytes).decode('utf-8')
+        signer = DeviceKey()
+        public_key_b64 = signer.public_key_base64
         
         device = LukuDeviceIdentity(device_id=device_id, public_key=public_key_b64)
         
         records = [
             {
                 "type": "scan",
-                "signature": base64.b64encode(signer.sign(b"can1")).decode('utf-8'),
+                "alg": "ML-DSA-65",
+                "signature": signer.sign(b"can1"),
                 "previous_signature": "genesis_fake",
                 "canonical_string": "can1",
                 "payload": {
@@ -62,7 +35,7 @@ class TestNegativeTampering(unittest.TestCase):
             }
         ]
         
-        archive = LukuFile.export_with_identity(records, device, {}, signer)
+        archive = LukuFile.export_with_identity(records, device, {}, signer.exporter())
         return LukuFile.open_bytes(archive.save_to_bytes())
 
     def get_test_options(self):
@@ -123,6 +96,8 @@ class TestNegativeTampering(unittest.TestCase):
         archive = LukuFile.open(sample_path)
         issues = archive.verify(self.get_test_options())
         self.assertTrue(any(i.code in ["ATTESTATION_FAILED", "BLOCKS_HASH_MISMATCH"] for i in issues))
+        # The committed sample is legacy Ed25519 evidence: rejected, never verified.
+        self.assertTrue(any(i.code == "RECORD_ALG_UNSUPPORTED" for i in issues))
 
 if __name__ == "__main__":
     unittest.main()

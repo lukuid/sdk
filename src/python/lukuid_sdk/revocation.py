@@ -12,8 +12,8 @@ from datetime import datetime, timezone, timedelta
 from typing import Set, Any
 import requests
 from cryptography import x509
-from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import ec, ed25519
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ec, ed25519, mldsa
 
 class RevocationManager:
     def __init__(self, options: dict[str, Any]):
@@ -106,10 +106,12 @@ class RevocationManager:
         self.save_to_cache()
 
     def _apply_snapshot(self, envelope: dict[str, Any]) -> None:
-        from .attestation import validate_certificate_chain
+        from .attestation import b64decode_strict, certificate_mldsa65_public_key, validate_certificate_chain, verify_mldsa65
         chain = envelope["certificate_chain"]
         payload = base64.b64decode(envelope["payload"], validate=True)
-        signature = base64.b64decode(envelope["signature"], validate=True)
+        signature = b64decode_strict(envelope["signature"])
+        if signature is None:
+            raise ValueError("CRL signature is not canonical base64")
         data = json.loads(payload.decode("utf-8", errors="strict"))
         generated = datetime.fromisoformat(data["generated_at"].replace("Z", "+00:00"))
         if data["version"] != 1 or generated > datetime.now(timezone.utc) + timedelta(minutes=5) or generated < datetime.now(timezone.utc) - timedelta(hours=24):
@@ -119,7 +121,12 @@ class RevocationManager:
             raise ValueError(f"CRL signing chain rejected: {result.reason}")
         pem = chain.split("-----END CERTIFICATE-----")[0] + "-----END CERTIFICATE-----"
         leaf = x509.load_pem_x509_certificate(pem.encode("ascii"))
-        leaf.public_key().verify(signature, payload, ec.ECDSA(hashes.SHA256()))
+        # The revocation list is signed by an ML-DSA-65 authority (raw 3309-byte signature).
+        leaf_public_key = certificate_mldsa65_public_key(leaf)
+        if leaf_public_key is None:
+            raise ValueError("CRL signing certificate is not ML-DSA-65")
+        if not verify_mldsa65(leaf_public_key, payload, signature):
+            raise ValueError("CRL signature verification failed")
         fingerprints = data["revoked_fingerprints"]
         if not isinstance(fingerprints, list) or any(not isinstance(f, str) or len(f) != 64 or any(ch not in "0123456789abcdef" for ch in f) for f in fingerprints):
             raise ValueError("Invalid CRL fingerprints")
@@ -140,7 +147,10 @@ class RevocationManager:
     def get_fingerprint(self, cert: x509.Certificate) -> str:
         # Extract raw public key bytes
         public_key = cert.public_key()
-        if isinstance(public_key, ed25519.Ed25519PublicKey):
+        if isinstance(public_key, mldsa.MLDSA65PublicKey):
+            raw_bytes = public_key.public_bytes_raw()
+        # Classical keys only occur on third-party external identity certificates.
+        elif isinstance(public_key, ed25519.Ed25519PublicKey):
             raw_bytes = public_key.public_bytes(
                 encoding=serialization.Encoding.Raw,
                 format=serialization.PublicFormat.Raw

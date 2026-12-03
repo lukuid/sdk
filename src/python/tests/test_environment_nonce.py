@@ -2,12 +2,9 @@
 # Environment records may carry a host challenge token: `nonce` is a content field
 # at its alphabetical slot (between mobile_sinr_db and pressure_hpa) only when the
 # record carries one (dotluku LUKU.md "environment").
-import base64
 import unittest
 
-from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric import ed25519
-
+from _mldsa_pki import DeviceKey
 from lukuid_sdk import LukuFile, LukuVerifyOptions
 
 NONCE = "app-nonce-0123456789"
@@ -16,13 +13,12 @@ NONCE = "app-nonce-0123456789"
 def _canonical(public_key, nonce=None):
     slot = f"{nonce}:" if nonce else ""
     return (f"GC-TEST-1:{public_key}:environment:ENV-NONCE-1:4502:1770823456:3600000000:v1.0.0:0.01:0.02:1.00:85:::::::::"
-            f"45.20:21.50:350.50:::::::::::::{slot}1013.20:false:22.40:false:110:30000:genesis_fake")
+            f"45.20:21.50:350.50:::::::::::::{slot}1013.20:false:22.40:false:110:30000:genesis_fake:::")
 
 
 def _envelope(nonce_in_signature=None, nonce_in_payload=None, canonical_nonce=None):
-    key = ed25519.Ed25519PrivateKey.generate()
-    raw = key.public_key().public_bytes(encoding=serialization.Encoding.Raw, format=serialization.PublicFormat.Raw)
-    public_key = base64.b64encode(raw).decode()
+    key = DeviceKey()
+    public_key = key.public_key_base64
     signed = _canonical(public_key, nonce_in_signature)
     payload = {
         "ctr": 4502, "timestamp_utc": 1770823456, "uptime_us": 3600000000, "firmware": "v1.0.0",
@@ -36,7 +32,7 @@ def _envelope(nonce_in_signature=None, nonce_in_payload=None, canonical_nonce=No
     return {
         "type": "environment", "id": "ENV-NONCE-1", "device_id": "GC-TEST-1", "public_key": public_key,
         "vendor": "LUKUID", "device": {"vendor": "LUKUID", "device_id": "GC-TEST-1", "public_key": public_key},
-        "signature": base64.b64encode(key.sign(signed.encode())).decode(), "previous_signature": "genesis_fake",
+        "alg": "ML-DSA-65", "signature": key.sign(signed.encode()), "previous_signature": "genesis_fake",
         "canonical_string": _canonical(public_key, canonical_nonce) if canonical_nonce else signed,
         "payload": payload,
     }

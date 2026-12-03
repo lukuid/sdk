@@ -1,26 +1,23 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Offline ML-DSA-65 archive seals using a local OpenSSL 3.5+ executable."""
+"""Offline ML-DSA-65 archive seals (ML-DSA-65 via the `cryptography` package)."""
 
 from __future__ import annotations
 
 import base64
 import hashlib
 import json
-import subprocess
-import tempfile
 from datetime import datetime, timezone
-from pathlib import Path
 from typing import Any
 
 from asn1crypto import core, parser
 from cryptography import x509
 from cryptography.exceptions import InvalidSignature, UnsupportedAlgorithm
 from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
+from cryptography.hazmat.primitives.asymmetric import ec, mldsa, padding, rsa
 from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
 
-# DER SubjectPublicKeyInfo prefix for id-ml-dsa-65 and a 1952-byte key.
-_MLDSA65_SPKI_PREFIX = bytes.fromhex("308207b2300b0609608648016503040312038207a100")
+from .attestation import verify_mldsa65
+
 _ANDROID_ROOTS = {
     "cedb1cb6dc896ae5ec797348bce9286753c2b38ee71ce0fbe34a9a1248800dfc",
     "6d9db4ce6c5c0b293166d08986e05774a8776ceb525d9e4329520de12ba4bcc0",
@@ -166,34 +163,15 @@ def _payload(manifest_hash: str, timestamp: int) -> bytes:
     ).encode("utf-8")
 
 
-def _run(*args: str) -> bool:
-    try:
-        return subprocess.run(["openssl", *args], capture_output=True, check=False).returncode == 0
-    except OSError:
-        return False
-
-
 def create(manifest: bytes, timestamp: int) -> str:
     manifest_hash = hashlib.sha256(manifest).hexdigest()
     payload = _payload(manifest_hash, timestamp)
-    with tempfile.TemporaryDirectory(prefix="lukuid-archive-seal-") as temporary:
-        directory = Path(temporary)
-        private_key = directory / "key.pem"
-        public_key = directory / "public.der"
-        message = directory / "payload"
-        signature = directory / "signature"
-        message.write_bytes(payload)
-        if not _run("genpkey", "-algorithm", "ML-DSA-65", "-out", str(private_key)):
-            raise RuntimeError("A local OpenSSL 3.5+ ML-DSA-65 provider is required for .luku export")
-        if not _run("pkey", "-in", str(private_key), "-pubout", "-outform", "DER", "-out", str(public_key)):
-            raise RuntimeError("Failed to export ML-DSA-65 public key")
-        if not _run("pkeyutl", "-sign", "-rawin", "-inkey", str(private_key), "-in", str(message), "-out", str(signature)):
-            raise RuntimeError("Failed to create ML-DSA-65 archive seal")
-        public_der = public_key.read_bytes()
-        signature_bytes = signature.read_bytes()
-        if not public_der.startswith(_MLDSA65_SPKI_PREFIX) or len(public_der) != 1974 or len(signature_bytes) != 3309:
-            raise RuntimeError("OpenSSL returned nonconforming ML-DSA-65 material")
-        raw_public_key = public_der[len(_MLDSA65_SPKI_PREFIX):]
+    # A fresh, local ML-DSA-65 key per seal; the private key is never stored.
+    private_key = mldsa.MLDSA65PrivateKey.generate()
+    raw_public_key = private_key.public_key().public_bytes_raw()
+    signature_bytes = private_key.sign(payload)
+    if len(raw_public_key) != 1952 or len(signature_bytes) != 3309:
+        raise RuntimeError("Nonconforming ML-DSA-65 material")
     return json.dumps({
         "version": 1,
         "manifest_hash": {"alg": "SHA-256", "value": manifest_hash},
@@ -219,16 +197,7 @@ def verify_self(seal: dict[str, Any], manifest_hash: str) -> bool:
             return False
     except (ValueError, TypeError, KeyError):
         return False
-    with tempfile.TemporaryDirectory(prefix="lukuid-archive-verify-") as temporary:
-        directory = Path(temporary)
-        public_key = directory / "public.der"
-        message = directory / "payload"
-        signature_file = directory / "signature"
-        public_key.write_bytes(_MLDSA65_SPKI_PREFIX + key)
-        message.write_bytes(payload)
-        signature_file.write_bytes(signature)
-        return _run("pkeyutl", "-verify", "-rawin", "-pubin", "-inkey", str(public_key),
-                    "-keyform", "DER", "-in", str(message), "-sigfile", str(signature_file))
+    return verify_mldsa65(key, payload, signature)
 
 
 def verify(raw: str | None, manifest: bytes) -> list[tuple[str, str, str]]:

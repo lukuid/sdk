@@ -1,50 +1,68 @@
 # SPDX-License-Identifier: Apache-2.0
+"""LukuID trust verification (dotluku LUKU.md "Signature Algorithm Profile (ML-DSA-65)").
+
+Every LukuID signature, key and certificate is ML-DSA-65 (FIPS 204, pure mode, empty
+context), verified with the `cryptography` package (>= 48, bundled OpenSSL with ML-DSA).
+Classical algorithms are accepted only for third-party `external_identity` chains whose
+root is not the LukuID root, which keep their issuers' algorithms.
+"""
 from __future__ import annotations
 
 import base64
+import binascii
 import os
 import re
 import hashlib
 from dataclasses import dataclass
 
-from asn1crypto import x509 as asn1_x509
+from asn1crypto import parser as der_parser
 from cryptography import x509
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import ec, ed25519, rsa, padding
+from cryptography.hazmat.primitives.asymmetric import ec, ed25519, mldsa, rsa, padding
+
+MLDSA65_ALG = "ML-DSA-65"
+MLDSA65_PUBLIC_KEY_BYTES = 1952
+MLDSA65_SIGNATURE_BYTES = 3309
+# DER AlgorithmIdentifier for id-ml-dsa-65 (2.16.840.1.101.3.4.3.18) with absent parameters (RFC 9881).
+_MLDSA65_ALGORITHM_IDENTIFIER = bytes.fromhex("300b0609608648016503040312")
+# DER SubjectPublicKeyInfo prefix for id-ml-dsa-65 and a 1952-byte key.
+MLDSA65_SPKI_PREFIX = bytes.fromhex("308207b2300b0609608648016503040312038207a100")
+_MLDSA65_SPKI_BYTES = len(MLDSA65_SPKI_PREFIX) + MLDSA65_PUBLIC_KEY_BYTES
 
 
 @dataclass(slots=True)
 class DeviceAttestationInputs:
+    """DAC binding of a record: the DAC chain must be valid, its leaf key must equal
+    `key` and its serial must equal the record's bound `identity.dac_serial`."""
     id: str
     key: str
-    attestation_sig: str
-    ctr: int | None = None
+    dac_serial: str | None
     vendor: str | None = None
-    record_id: str | None = None
     certificate_chain: str | None = None
-    created: int | None = None
-    attestation_alg: str | None = None
-    attestation_payload_version: int | None = None
     trust_profile: str = os.environ.get("LUKUID_TRUST_PROFILE", "prod")
     allow_untrusted_roots: bool = False
 
 
 @dataclass(slots=True)
 class HeartbeatAttestationInputs:
+    """SLAC binding of a record: the SLAC chain must be valid, its leaf key must equal
+    `key` and its serial must equal the record's bound `identity.slac_serial`."""
     id: str
-    heartbeat_sig: str
-    last_sync_utc: int
-    ctr: int | None = None
-    record_id: str | None = None
+    key: str
+    slac_serial: str | None
     certificate_chain: str | None = None
+    created: int | None = None
     trust_profile: str = os.environ.get("LUKUID_TRUST_PROFILE", "prod")
+    allow_untrusted_roots: bool = False
 
 
 @dataclass(slots=True)
 class VerificationResult:
     ok: bool
     reason: str | None = None
+    # True when the failure is a non-ML-DSA-65 key/certificate (RECORD_ALG_UNSUPPORTED).
+    alg_unsupported: bool = False
 
 
 @dataclass(slots=True)
@@ -52,6 +70,9 @@ class CertificateChainValidationResult:
     ok: bool
     reason: str | None = None
     certificates: list[x509.Certificate] | None = None
+    alg_unsupported: bool = False
+    leaf_public_key: bytes | None = None
+    leaf_serial: str | None = None
 
 
 @dataclass(slots=True)
@@ -62,6 +83,13 @@ class ExternalIdentityInputs:
     signature: str
     expected_payload: str
     trusted_fingerprints: list[str]
+
+
+@dataclass(slots=True)
+class _MlDsaCertificate:
+    cert: x509.Certificate
+    raw_public_key: bytes
+    serial: str
 
 
 def build_record_attestation_payload(id: str, key: str, ctr: int | None = None, vendor: str | None = None, record_id: str | None = None) -> bytes:
@@ -202,150 +230,214 @@ DxQWGRk=
 _CERT_PATTERN = re.compile(
     r"-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----"
 )
-_ED25519_SPKI_PREFIX = bytes.fromhex("302a300506032b6570032100")
-_PQC_SIGNATURE_ALGORITHMS = {
-    "2.16.840.1.101.3.4.3.17": "ML-DSA-44",
-    "2.16.840.1.101.3.4.3.18": "ML-DSA-65",
-    "2.16.840.1.101.3.4.3.19": "ML-DSA-87",
-}
-_oqs_module: object | None | bool = False
+_LUKUROOT_EXTERNAL_IDENTITY_OID = "1.3.6.1.4.1.65432.1.4"
 _DAC_VALIDITY_ANCHOR_GRACE_SECONDS = 3600
 
 
 from .revocation import RevocationManager
 
 
+def b64decode_strict(value: object) -> bytes | None:
+    """Standard padded base64 without whitespace, in its canonical encoding."""
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        decoded = base64.b64decode(value, validate=True)
+    except (binascii.Error, ValueError):
+        return None
+    if base64.b64encode(decoded).decode("ascii") != value:
+        return None
+    return decoded
+
+
+def decode_mldsa65_public_key(public_key_base64: object) -> bytes | None:
+    """Raw 1952-byte ML-DSA-65 public key, or None for any other key/encoding."""
+    raw = b64decode_strict(public_key_base64)
+    if raw is None or len(raw) != MLDSA65_PUBLIC_KEY_BYTES:
+        return None
+    return raw
+
+
+def signature_digest_link(signature_base64: object) -> str | None:
+    """Signature Digest Link: base64(SHA-256(raw decoded signature bytes))."""
+    raw = b64decode_strict(signature_base64)
+    if raw is None:
+        return None
+    return base64.b64encode(hashlib.sha256(raw).digest()).decode("ascii")
+
+
+def genesis_anchor(public_key_base64: object) -> str | None:
+    """Genesis anchor: base64(SHA-256(raw 1952-byte ML-DSA-65 public key))."""
+    raw = decode_mldsa65_public_key(public_key_base64)
+    if raw is None:
+        return None
+    return base64.b64encode(hashlib.sha256(raw).digest()).decode("ascii")
+
+
+def verify_mldsa65(raw_public_key: bytes, payload: bytes, signature: bytes) -> bool:
+    """ML-DSA-65 pure-mode verification with an empty context string. Raises
+    `cryptography.exceptions.UnsupportedAlgorithm` (rather than reporting a
+    signature result) when the installed backend has no ML-DSA support."""
+    if len(raw_public_key) != MLDSA65_PUBLIC_KEY_BYTES or len(signature) != MLDSA65_SIGNATURE_BYTES:
+        return False
+    try:
+        public_key = mldsa.MLDSA65PublicKey.from_public_bytes(raw_public_key)
+    except ValueError:
+        return False
+    try:
+        public_key.verify(signature, payload)
+        return True
+    except InvalidSignature:
+        return False
+
+
+def _der_sequence_children(encoded: bytes) -> list[bytes]:
+    class_id, method, tag, _, contents, trailer = der_parser.parse(encoded, strict=True)
+    if class_id != 0 or method != 1 or tag != 16 or trailer:
+        raise ValueError("Expected a DER SEQUENCE")
+    children: list[bytes] = []
+    while contents:
+        consumed = der_parser.peek(contents)
+        children.append(contents[:consumed])
+        contents = contents[consumed:]
+    return children
+
+
+def _parse_mldsa65_certificate(der: bytes) -> _MlDsaCertificate | None:
+    """Parse a certificate whose key and signature are both ML-DSA-65 with absent
+    parameters. Returns None for any other algorithm or a malformed structure."""
+    try:
+        outer = _der_sequence_children(der)
+        if len(outer) != 3 or outer[1] != _MLDSA65_ALGORITHM_IDENTIFIER:
+            return None
+        tbs = _der_sequence_children(outer[0])
+        index = 1 if tbs and tbs[0][:1] == b"\xa0" else 0
+        if len(tbs) < index + 6:
+            return None
+        serial_der, signature_algorithm, spki = tbs[index], tbs[index + 1], tbs[index + 5]
+        if signature_algorithm != _MLDSA65_ALGORITHM_IDENTIFIER:
+            return None
+        if len(spki) != _MLDSA65_SPKI_BYTES or not spki.startswith(MLDSA65_SPKI_PREFIX):
+            return None
+        class_id, _, tag, _, serial_contents, _ = der_parser.parse(serial_der, strict=True)
+        if class_id != 0 or tag != 2 or not serial_contents:
+            return None
+        cert = x509.load_der_x509_certificate(der)
+    except Exception:
+        return None
+    return _MlDsaCertificate(
+        cert=cert,
+        raw_public_key=spki[len(MLDSA65_SPKI_PREFIX):],
+        serial=serial_contents.hex(),
+    )
+
+
+def _certificate_signed_by(certificate: _MlDsaCertificate, issuer: _MlDsaCertificate) -> bool:
+    return verify_mldsa65(issuer.raw_public_key, certificate.cert.tbs_certificate_bytes, certificate.cert.signature)
+
+
+def _trusted_roots() -> list[_MlDsaCertificate]:
+    roots = []
+    for root_pem in TRUSTED_ROOT_CERTS_PEM:
+        try:
+            parsed = _parse_mldsa65_certificate(base64.b64decode(_pem_to_der_b64(root_pem), validate=True))
+        except (binascii.Error, ValueError):
+            parsed = None
+        if parsed is not None:
+            roots.append(parsed)
+    return roots
+
+
 def verify_device_attestation(
     inputs: DeviceAttestationInputs,
     revocation_manager: RevocationManager | None = None
 ) -> VerificationResult:
-    if not inputs.attestation_sig:
-        return VerificationResult(False, "attestationSig missing")
-
-    try:
-        signature_bytes = base64.b64decode(inputs.attestation_sig, validate=True)
-    except Exception:
-        return VerificationResult(False, "attestationSig is not valid base64")
-
-    has_modern_attestation_binding = inputs.ctr is not None and bool(inputs.vendor) and bool(inputs.record_id)
-    if has_modern_attestation_binding:
-        payloads = [
-            build_record_attestation_payload(inputs.id, inputs.key, inputs.ctr, inputs.vendor, inputs.record_id),
-        ]
-    else:
-        payloads = [
-            build_record_attestation_payload(inputs.id, inputs.key, inputs.ctr, inputs.vendor, inputs.record_id),
-            f"{inputs.id}:{inputs.key}".encode("utf-8"),
-        ]
-    leaf_public_key: object | None = None
-
-    if inputs.certificate_chain:
-        chain_result = validate_certificate_chain(
-            inputs.certificate_chain,
-            created=None,
-            trust_profile=inputs.trust_profile,
-            allow_untrusted_roots=inputs.allow_untrusted_roots,
-            revocation_manager=revocation_manager,
-            validity_anchor="dac_not_before_plus_grace",
-        )
-        if not chain_result.ok:
-            return VerificationResult(False, chain_result.reason)
-        certificates = chain_result.certificates or []
-        if certificates:
-            try:
-                leaf_public_key = certificates[0].public_key()
-            except Exception:
-                leaf_public_key = None
-            
-            if inputs.vendor:
-                cert_meta = _certificate_metadata(inputs.certificate_chain, include_pubkey=False)
-                # Parse RFC 4514 string like "CN=LukuID-Device,O=LUKUID" to extract 'O='
-                subject = cert_meta["subject"]
-                vendor_found = False
-                for rdn in subject.split(','):
-                    if rdn.strip().startswith('O='):
-                        if rdn.strip()[2:] == inputs.vendor:
-                            vendor_found = True
-                        break
-                if not vendor_found:
-                    return VerificationResult(False, f"Certificate does not contain expected vendor {inputs.vendor}")
-
-    if leaf_public_key is not None:
-        for payload in payloads:
-            if _verify_signature_with_public_key(leaf_public_key, payload, signature_bytes):
-                return VerificationResult(True)
-        return VerificationResult(False, "Attestation verification failed against leaf")
-
-    for root_pem in TRUSTED_ROOT_CERTS_PEM:
-        try:
-            root_meta = _certificate_metadata(root_pem)
-            for payload in payloads:
-                if _verify_signature_with_pem(root_meta["public_key_pem"], payload, signature_bytes):
-                    return VerificationResult(True)
-        except Exception:
-            continue
-
-    return VerificationResult(False, "Attestation verification failed")
+    """DAC binding (dotluku "Identity Binding Suffix"): valid ML-DSA-65 DAC chain evaluated
+    at the DAC notBefore + 60 minute anchor, leaf key == record key, leaf serial ==
+    bound dac_serial, and leaf O= == vendor when a vendor is declared."""
+    if not inputs.certificate_chain:
+        return VerificationResult(False, "DAC certificate chain missing")
+    result = _verify_leaf_binding(
+        inputs.certificate_chain,
+        public_key_base64=inputs.key,
+        bound_serial=inputs.dac_serial,
+        label="DAC",
+        created=None,
+        trust_profile=inputs.trust_profile,
+        allow_untrusted_roots=inputs.allow_untrusted_roots,
+        revocation_manager=revocation_manager,
+        validity_anchor="dac_not_before_plus_grace",
+    )
+    if not result.ok:
+        return result
+    if inputs.vendor:
+        certs_pem = _CERT_PATTERN.findall(inputs.certificate_chain)
+        subject = _certificate_metadata(certs_pem[0], include_pubkey=False)["subject"]
+        # Parse an RFC 4514 string like "CN=LukuID-Device,O=LUKUID" to extract 'O='.
+        vendor_found = False
+        for rdn in subject.split(','):
+            if rdn.strip().startswith('O='):
+                if rdn.strip()[2:] == inputs.vendor:
+                    vendor_found = True
+                break
+        if not vendor_found:
+            return VerificationResult(False, f"Certificate does not contain expected vendor {inputs.vendor}")
+    return VerificationResult(True)
 
 
 def verify_heartbeat_attestation(
     inputs: HeartbeatAttestationInputs,
     revocation_manager: RevocationManager | None = None
 ) -> VerificationResult:
-    if not inputs.heartbeat_sig:
-        return VerificationResult(False, "heartbeat_sig missing")
+    """SLAC binding: valid ML-DSA-65 SLAC chain, leaf key == record key and leaf serial
+    == bound slac_serial. The caller applies the last_sync_utc time rules."""
+    if not inputs.certificate_chain:
+        return VerificationResult(False, "SLAC certificate chain missing")
+    return _verify_leaf_binding(
+        inputs.certificate_chain,
+        public_key_base64=inputs.key,
+        bound_serial=inputs.slac_serial,
+        label="SLAC",
+        created=inputs.created,
+        trust_profile=inputs.trust_profile,
+        allow_untrusted_roots=inputs.allow_untrusted_roots,
+        revocation_manager=revocation_manager,
+        validity_anchor="created",
+    )
 
-    try:
-        signature_bytes = base64.b64decode(inputs.heartbeat_sig, validate=True)
-    except Exception:
-        return VerificationResult(False, "heartbeat_sig is not valid base64")
 
-    has_modern_heartbeat_binding = inputs.ctr is not None and bool(inputs.record_id)
-    if has_modern_heartbeat_binding:
-        payloads = [
-            build_record_heartbeat_payload(inputs.id, inputs.last_sync_utc, inputs.ctr, inputs.record_id),
-        ]
-    else:
-        payloads = [
-            build_record_heartbeat_payload(inputs.id, inputs.last_sync_utc, inputs.ctr, inputs.record_id),
-            f"heartbeat:{inputs.id}:{inputs.last_sync_utc}".encode("utf-8"),
-        ]
-    leaf_public_key: object | None = None
-    authority_public_key: object | None = None
-
-    if inputs.certificate_chain:
-        chain_result = validate_certificate_chain(
-            inputs.certificate_chain,
-            created=None,
-            trust_profile=inputs.trust_profile,
-            revocation_manager=revocation_manager,
-        )
-        if not chain_result.ok:
-            return VerificationResult(False, chain_result.reason)
-        certificates = chain_result.certificates or []
-        if certificates:
-            try:
-                leaf_public_key = certificates[0].public_key()
-            except Exception:
-                leaf_public_key = None
-        if len(certificates) > 1:
-            try:
-                authority_public_key = certificates[1].public_key()
-            except Exception:
-                authority_public_key = None
-
-    if leaf_public_key is not None:
-        for payload in payloads:
-            if _verify_signature_with_public_key(leaf_public_key, payload, signature_bytes):
-                return VerificationResult(True)
-        return VerificationResult(False, "Heartbeat verification failed against leaf")
-
-    if authority_public_key is not None and not has_modern_heartbeat_binding:
-        legacy_payload = f"heartbeat:{inputs.id}:{inputs.last_sync_utc}".encode("utf-8")
-        if _verify_signature_with_public_key(authority_public_key, legacy_payload, signature_bytes):
-            return VerificationResult(True)
-
-    return VerificationResult(False, "Heartbeat verification failed: no leaf public key")
+def _verify_leaf_binding(
+    certificate_chain: str,
+    *,
+    public_key_base64: str,
+    bound_serial: str | None,
+    label: str,
+    created: int | None,
+    trust_profile: str,
+    allow_untrusted_roots: bool,
+    revocation_manager: RevocationManager | None,
+    validity_anchor: str,
+) -> VerificationResult:
+    chain_result = validate_certificate_chain(
+        certificate_chain,
+        created=created,
+        trust_profile=trust_profile,
+        allow_untrusted_roots=allow_untrusted_roots,
+        revocation_manager=revocation_manager,
+        validity_anchor=validity_anchor,
+    )
+    if not chain_result.ok:
+        return VerificationResult(False, chain_result.reason, chain_result.alg_unsupported)
+    record_key = decode_mldsa65_public_key(public_key_base64)
+    if record_key is None:
+        return VerificationResult(False, "Record public_key is not a 1952-byte ML-DSA-65 key", True)
+    if chain_result.leaf_public_key != record_key:
+        return VerificationResult(False, f"{label} leaf public key does not match the record public_key")
+    if not bound_serial:
+        return VerificationResult(False, f"Record does not bind a {label} serial in its identity")
+    if chain_result.leaf_serial != bound_serial:
+        return VerificationResult(False, f"{label} leaf serial {chain_result.leaf_serial} does not match the bound serial {bound_serial}")
+    return VerificationResult(True)
 
 
 _cert_validation_cache: dict[tuple, CertificateChainValidationResult] = {}
@@ -393,10 +485,22 @@ def _validate_certificate_chain_inner(
     if not certs_pem:
         return CertificateChainValidationResult(False, "Invalid certificate chain PEM")
 
-    try:
-        certs = [x509.load_pem_x509_certificate(p.encode("utf-8")) for p in certs_pem]
-    except Exception as exc:
-        return CertificateChainValidationResult(False, f"Chain processing error: {exc}")
+    chain: list[_MlDsaCertificate] = []
+    for index, cert_pem in enumerate(certs_pem):
+        try:
+            der = base64.b64decode(_pem_to_der_b64(cert_pem), validate=True)
+            x509.load_der_x509_certificate(der)
+        except Exception as exc:
+            return CertificateChainValidationResult(False, f"Chain processing error: {exc}")
+        parsed = _parse_mldsa65_certificate(der)
+        if parsed is None:
+            return CertificateChainValidationResult(
+                False,
+                f"Certificate at chain level {index} is not an ML-DSA-65 certificate (key and signature must be ML-DSA-65)",
+                alg_unsupported=True,
+            )
+        chain.append(parsed)
+    certs = [entry.cert for entry in chain]
 
     required_ou = {
         "dev": "lukuid-dev",
@@ -409,8 +513,7 @@ def _validate_certificate_chain_inner(
         # that is not self-signed), matched exactly. "Any certificate after the first"
         # missed it when the intermediate signs directly (the CRL chain).
         from cryptography.x509.oid import NameOID
-        parsed = [x509.load_pem_x509_certificate(p.encode("utf-8")) for p in certs_pem]
-        intermediate = next((c for c in reversed(parsed) if c.subject != c.issuer), None)
+        intermediate = next((c for c in reversed(certs) if c.subject != c.issuer), None)
         has_valid_profile = intermediate is not None and any(
             attr.value == required_ou
             for attr in intermediate.subject.get_attributes_for_oid(NameOID.ORGANIZATIONAL_UNIT_NAME)
@@ -424,25 +527,14 @@ def _validate_certificate_chain_inner(
             f"Certificate chain does not match the requested trust profile: {trust_profile}",
         )
 
-    for index, cert_pem in enumerate(certs_pem):
-        verified = False
-        if index + 1 < len(certs_pem):
-            issuer_pem = certs_pem[index + 1]
-            issuer_meta = _certificate_metadata(issuer_pem)
-            if _verify_cert_signature(cert_pem, issuer_meta["public_key_pem"], issuer_pem):
-                verified = True
+    roots = _trusted_roots()
+    for index, entry in enumerate(chain):
+        if index + 1 < len(chain):
+            verified = _certificate_signed_by(entry, chain[index + 1])
         else:
-            for root_pem in TRUSTED_ROOT_CERTS_PEM:
-                try:
-                    root_meta = _certificate_metadata(root_pem)
-                    if _verify_cert_signature(cert_pem, root_meta["public_key_pem"], root_pem):
-                        verified = True
-                        break
-                except Exception:
-                    continue
-
-        if not verified and index + 1 == len(certs_pem) and allow_untrusted_roots:
-            verified = True
+            verified = any(_certificate_signed_by(entry, root) for root in roots)
+            if not verified and allow_untrusted_roots:
+                verified = True
 
         if not verified:
             return CertificateChainValidationResult(False, f"Signature verification failed at chain level {index}")
@@ -456,13 +548,13 @@ def _validate_certificate_chain_inner(
 
     temporal_reference = created
     if validity_anchor == "dac_not_before_plus_grace":
-        temporal_reference = int(certs[0].not_valid_before.timestamp()) + _DAC_VALIDITY_ANCHOR_GRACE_SECONDS
+        temporal_reference = int(certs[0].not_valid_before_utc.timestamp()) + _DAC_VALIDITY_ANCHOR_GRACE_SECONDS
 
     if temporal_reference is not None:
         try:
             for cert in certs:
-                valid_from = int(cert.not_valid_before.timestamp())
-                valid_to = int(cert.not_valid_after.timestamp())
+                valid_from = int(cert.not_valid_before_utc.timestamp())
+                valid_to = int(cert.not_valid_after_utc.timestamp())
                 if temporal_reference < valid_from or temporal_reference > valid_to:
                     return CertificateChainValidationResult(
                         False,
@@ -471,53 +563,27 @@ def _validate_certificate_chain_inner(
         except Exception as exc:
             return CertificateChainValidationResult(False, f"Chain processing error: {exc}")
 
-    return CertificateChainValidationResult(True, certificates=certs)
+    return CertificateChainValidationResult(
+        True,
+        certificates=certs,
+        leaf_public_key=chain[0].raw_public_key,
+        leaf_serial=chain[0].serial,
+    )
 
 
-def public_key_matches_ed25519_certificate_leaf(certificate: x509.Certificate, public_key_base64: str) -> bool:
-    try:
-        expected = base64.b64decode(public_key_base64, validate=True)
-        public_key = certificate.public_key()
-        if not isinstance(public_key, ed25519.Ed25519PublicKey):
-            return False
-        actual = public_key.public_bytes(
-            encoding=serialization.Encoding.Raw,
-            format=serialization.PublicFormat.Raw,
-        )
-        return actual == expected
-    except Exception:
-        return False
-
-
-def verify_payload_signature_with_public_key(
-    public_key: object,
-    signature_base64: str,
-    payload: bytes,
-) -> VerificationResult:
-    try:
-        signature = base64.b64decode(signature_base64, validate=True)
-    except Exception:
-        return VerificationResult(False, "signature is not valid base64")
-
-    if _verify_signature_with_public_key(public_key, payload, signature):
-        return VerificationResult(True)
-    return VerificationResult(False, "Signature verification failed against certificate public key")
+def certificate_mldsa65_public_key(certificate: x509.Certificate) -> bytes | None:
+    """Raw 1952-byte key of an ML-DSA-65 certificate, or None for any other certificate."""
+    parsed = _parse_mldsa65_certificate(certificate.public_bytes(serialization.Encoding.DER))
+    return parsed.raw_public_key if parsed is not None else None
 
 
 def verify_detached_signature(public_key_base64: str, payload: bytes, signature_base64: str) -> bool:
-    try:
-        raw_public_key = base64.b64decode(public_key_base64, validate=True)
-        signature = base64.b64decode(signature_base64, validate=True)
-    except Exception:
+    """ML-DSA-65 over `payload`: a 1952-byte key and a 3309-byte signature, both strict base64."""
+    raw_public_key = decode_mldsa65_public_key(public_key_base64)
+    signature = b64decode_strict(signature_base64)
+    if raw_public_key is None or signature is None:
         return False
-
-    if len(raw_public_key) < 32:
-        return False
-    if len(signature) != 64:
-        return False
-
-    public_key_pem = _ed25519_public_key_pem(raw_public_key[:32])
-    return _verify_signature_with_pem(public_key_pem, payload, signature)
+    return verify_mldsa65(raw_public_key, payload, signature)
 
 
 def verify_external_identity(
@@ -533,11 +599,13 @@ def verify_external_identity(
         return VerificationResult(False, "Certificate chain is empty")
 
     certs = []
+    ders = []
     for der_b64 in inputs.cert_chain_der:
         try:
             der = base64.b64decode(der_b64)
             cert = x509.load_der_x509_certificate(der)
             certs.append(cert)
+            ders.append(der)
         except Exception:
             return VerificationResult(False, "Failed to parse X509 certificate in chain")
 
@@ -553,73 +621,73 @@ def verify_external_identity(
     root_der = root_cert.public_bytes(serialization.Encoding.DER)
 
     actual_root_fingerprint = hashlib.sha256(root_der).hexdigest()
-    
+
     if actual_root_fingerprint != inputs.root_fingerprint.lower():
         return VerificationResult(False, f"Root fingerprint mismatch: expected {inputs.root_fingerprint}, got {actual_root_fingerprint}")
 
     trusted = actual_root_fingerprint in {f.lower() for f in inputs.trusted_fingerprints}
-    
-    if not trusted:
-        for root_pem in TRUSTED_ROOT_CERTS_PEM:
-            try:
-                root_der_trusted = base64.b64decode(_pem_to_der_b64(root_pem))
-                if hashlib.sha256(root_der_trusted).hexdigest() == actual_root_fingerprint:
-                    leaf_pem = pem_from_der_string(inputs.cert_chain_der[0])
-                    if leaf_pem:
-                        leaf_cert = x509.load_pem_x509_certificate(leaf_pem.encode("utf-8"))
-                        if any(
-                            ext.oid.dotted_string == "1.3.6.1.4.1.65432.1.4"
-                            for ext in leaf_cert.extensions
-                        ):
-                            trusted = True
-                            break
-            except Exception:
-                continue
+    lukuroot = any(
+        hashlib.sha256(base64.b64decode(_pem_to_der_b64(root_pem))).hexdigest() == actual_root_fingerprint
+        for root_pem in TRUSTED_ROOT_CERTS_PEM
+    )
+
+    if not trusted and lukuroot:
+        # Lukuroot exception: implicitly trusted only for a leaf carrying the external-identity OID.
+        try:
+            trusted = any(ext.oid.dotted_string == _LUKUROOT_EXTERNAL_IDENTITY_OID for ext in certs[0].extensions)
+        except Exception:
+            trusted = False
 
     if not trusted:
         return VerificationResult(False, f"Root fingerprint {actual_root_fingerprint} is not in the trusted list")
 
-    leaf_pem = pem_from_der_string(inputs.cert_chain_der[0])
-    if not leaf_pem:
-        return VerificationResult(False, "Invalid leaf certificate")
-    
-    leaf_meta = _certificate_metadata(leaf_pem)
-    if _verify_signature_with_pem(leaf_meta["public_key_pem"], inputs.expected_payload.encode("utf-8"), signature_bytes):
-        return VerificationResult(True)    
+    payload = inputs.expected_payload.encode("utf-8")
+    if lukuroot:
+        # A chain under the LukuID root is LukuID trust material: ML-DSA-65 throughout.
+        chain = [_parse_mldsa65_certificate(der) for der in ders]
+        if any(entry is None for entry in chain):
+            return VerificationResult(False, "External identity chain under the LukuID root must be ML-DSA-65", True)
+        for index in range(len(chain) - 1):
+            if not _certificate_signed_by(chain[index], chain[index + 1]):
+                return VerificationResult(False, f"External identity chain signature verification failed at level {index}")
+        if verify_mldsa65(chain[0].raw_public_key, payload, signature_bytes):
+            return VerificationResult(True)
+        return VerificationResult(False, "External identity signature verification failed")
+
+    # Third-party roots keep their issuers' algorithms (dotluku "Out of scope").
+    for index in range(len(certs) - 1):
+        try:
+            certs[index].verify_directly_issued_by(certs[index + 1])
+        except Exception:
+            return VerificationResult(False, f"External identity chain signature verification failed at level {index}")
+    if _verify_third_party_signature(certs[0].public_key(), payload, signature_bytes):
+        return VerificationResult(True)
     return VerificationResult(False, "External identity signature verification failed")
 
 
-def sign_detached(private_key_pem: str, payload: bytes) -> str:
+def _load_mldsa65_private_key(private_key_pem: str) -> mldsa.MLDSA65PrivateKey:
     private_key = serialization.load_pem_private_key(private_key_pem.encode("utf-8"), password=None)
-    if not isinstance(private_key, ed25519.Ed25519PrivateKey):
-        raise ValueError("Expected Ed25519 private key")
-    return base64.b64encode(private_key.sign(payload)).decode("ascii")
+    if not isinstance(private_key, mldsa.MLDSA65PrivateKey):
+        raise ValueError("Expected an ML-DSA-65 private key")
+    return private_key
+
+
+def sign_detached(private_key_pem: str, payload: bytes) -> str:
+    return base64.b64encode(_load_mldsa65_private_key(private_key_pem).sign(payload)).decode("ascii")
 
 
 def public_key_base64_from_private_key_pem(private_key_pem: str) -> str:
-    private_key = serialization.load_pem_private_key(private_key_pem.encode("utf-8"), password=None)
-    if not isinstance(private_key, ed25519.Ed25519PrivateKey):
-        raise ValueError("Expected Ed25519 private key")
-    public_key_bytes = private_key.public_key().public_bytes(
-        encoding=serialization.Encoding.Raw,
-        format=serialization.PublicFormat.Raw,
-    )
-    return base64.b64encode(public_key_bytes).decode("ascii")
+    return base64.b64encode(_load_mldsa65_private_key(private_key_pem).public_key().public_bytes_raw()).decode("ascii")
 
 
 def generate_signer() -> tuple[str, str]:
-    private_key = ed25519.Ed25519PrivateKey.generate()
+    private_key = mldsa.MLDSA65PrivateKey.generate()
     private_key_pem = private_key.private_bytes(
         encoding=serialization.Encoding.PEM,
         format=serialization.PrivateFormat.PKCS8,
         encryption_algorithm=serialization.NoEncryption(),
     ).decode("utf-8")
-    public_key_base64 = base64.b64encode(
-        private_key.public_key().public_bytes(
-            encoding=serialization.Encoding.Raw,
-            format=serialization.PublicFormat.Raw,
-        )
-    ).decode("ascii")
+    public_key_base64 = base64.b64encode(private_key.public_key().public_bytes_raw()).decode("ascii")
     return private_key_pem, public_key_base64
 
 
@@ -633,33 +701,6 @@ def pem_from_der_string(value: str | None) -> str | None:
     body = base64.encodebytes(der_bytes).decode("ascii").replace("\n", "")
     lines = [body[index:index + 64] for index in range(0, len(body), 64)]
     return "-----BEGIN CERTIFICATE-----\n" + "\n".join(lines) + "\n-----END CERTIFICATE-----\n"
-
-
-def _verify_signature_with_pem(public_key_pem: str, payload: bytes, signature: bytes) -> bool:
-    try:
-        public_key = serialization.load_pem_public_key(public_key_pem.encode("utf-8"))
-        return _verify_signature_with_public_key(public_key, payload, signature)
-    except Exception:
-        return False
-
-
-
-def _verify_cert_signature(cert_pem: str, issuer_pub_pem: str | None, issuer_cert_pem: str | None = None) -> bool:
-    try:
-        cert = x509.load_pem_x509_certificate(cert_pem.encode('utf-8'))
-        if issuer_pub_pem:
-            issuer_pk = serialization.load_pem_public_key(issuer_pub_pem.encode('utf-8'))
-            if _verify_certificate_signature_with_public_key(cert, issuer_pk):
-                return True
-    except Exception:
-        pass
-
-    if issuer_cert_pem:
-        oqs_result = _verify_certificate_signature_with_oqs(cert_pem, issuer_cert_pem)
-        if oqs_result is not None:
-            return oqs_result
-
-    return False
 
 
 def _certificate_metadata(cert_pem: str, include_pubkey: bool = True) -> dict[str, any]:
@@ -677,26 +718,24 @@ def _certificate_metadata(cert_pem: str, include_pubkey: bool = True) -> dict[st
     return {
         "subject": cert.subject.rfc4514_string(),
         "issuer": cert.issuer.rfc4514_string(),
-        "not_before": int(cert.not_valid_before.timestamp()),
-        "not_after": int(cert.not_valid_after.timestamp()),
+        "not_before": int(cert.not_valid_before_utc.timestamp()),
+        "not_after": int(cert.not_valid_after_utc.timestamp()),
         "public_key_pem": public_key_pem,
         "sig_len": len(cert.signature),
     }
-
-
-def _ed25519_public_key_pem(raw_public_key: bytes) -> str:
-    der = _ED25519_SPKI_PREFIX + raw_public_key
-    body = base64.encodebytes(der).decode("ascii").replace("\n", "")
-    lines = [body[index:index + 64] for index in range(0, len(body), 64)]
-    return "-----BEGIN PUBLIC KEY-----\n" + "\n".join(lines) + "\n-----END PUBLIC KEY-----\n"
 
 
 def _pem_to_der_b64(pem: str) -> str:
     return pem.replace("-----BEGIN CERTIFICATE-----", "").replace("-----END CERTIFICATE-----", "").replace("\n", "").replace("\r", "").replace(" ", "")
 
 
-def _verify_signature_with_public_key(public_key: object, payload: bytes, signature: bytes) -> bool:
+def _verify_third_party_signature(public_key: object, payload: bytes, signature: bytes) -> bool:
+    """Leaf signature of a third-party (non-LukuID-rooted) external identity. Never used
+    for LukuID records, envelopes, archives or LukuID-rooted chains."""
     try:
+        if isinstance(public_key, mldsa.MLDSA65PublicKey):
+            public_key.verify(signature, payload)
+            return True
         if isinstance(public_key, ed25519.Ed25519PublicKey):
             public_key.verify(signature, payload)
             return True
@@ -721,106 +760,3 @@ def _verify_signature_with_public_key(public_key: object, payload: bytes, signat
     except Exception:
         return False
     return False
-
-
-def _verify_certificate_signature_with_public_key(cert: x509.Certificate, issuer_public_key: object) -> bool:
-    try:
-        if isinstance(issuer_public_key, ec.EllipticCurvePublicKey):
-            issuer_public_key.verify(
-                cert.signature,
-                cert.tbs_certificate_bytes,
-                ec.ECDSA(cert.signature_hash_algorithm),
-            )
-            return True
-        if isinstance(issuer_public_key, ed25519.Ed25519PublicKey):
-            issuer_public_key.verify(cert.signature, cert.tbs_certificate_bytes)
-            return True
-        if isinstance(issuer_public_key, rsa.RSAPublicKey):
-            issuer_public_key.verify(
-                cert.signature,
-                cert.tbs_certificate_bytes,
-                padding.PKCS1v15(),
-                cert.signature_hash_algorithm,
-            )
-            return True
-    except InvalidSignature:
-        return False
-    except Exception:
-        return False
-    return False
-
-
-def _verify_certificate_signature_with_oqs(cert_pem: str, issuer_cert_pem: str) -> bool | None:
-    oqs_module = _get_oqs_module()
-    if oqs_module is None:
-        return None
-
-    try:
-        cert = x509.load_pem_x509_certificate(cert_pem.encode("utf-8"))
-    except Exception:
-        return None
-
-    algorithm = _PQC_SIGNATURE_ALGORITHMS.get(cert.signature_algorithm_oid.dotted_string)
-    if algorithm is None:
-        return None
-
-    try:
-        enabled = set(oqs_module.get_enabled_sig_mechanisms())
-    except Exception:
-        return False
-
-    if algorithm not in enabled:
-        return False
-
-    issuer_public_key = _extract_subject_public_key_bytes_from_cert(issuer_cert_pem)
-    if not issuer_public_key:
-        return False
-
-    try:
-        with oqs_module.Signature(algorithm) as verifier:
-            return bool(verifier.verify(cert.tbs_certificate_bytes, cert.signature, issuer_public_key))
-    except Exception:
-        return False
-
-
-def _extract_subject_public_key_bytes_from_cert(cert_pem: str) -> bytes | None:
-    try:
-        cert_der = base64.b64decode(_pem_to_der_b64(cert_pem), validate=True)
-        cert = asn1_x509.Certificate.load(cert_der)
-        spki = cert["tbs_certificate"]["subject_public_key_info"]
-
-        # We parse the inner ASN.1 manually to avoid KeyError on unknown PQC algorithm OIDs 
-        # that asn1crypto.keys.PublicKeyInfo throws when it tries to map the spec.
-        from asn1crypto import parser
-        spki_contents = spki.contents
-        if not spki_contents:
-            return None
-
-        # SubjectPublicKeyInfo is SEQUENCE { algorithm AlgorithmIdentifier, subjectPublicKey BIT STRING }
-        _, consumed = parser._parse(spki_contents, len(spki_contents), 0)
-        pk_info, _ = parser._parse(spki_contents, len(spki_contents), consumed)
-
-        # pk_info[4] is the contents of the BIT STRING
-        contents = pk_info[4]
-        if isinstance(contents, bytes) and len(contents) > 0:
-            if contents[0] == 0:
-                return contents[1:]
-            return contents
-    except Exception:
-        return None
-
-    return None
-
-
-def _get_oqs_module() -> object | None:
-    global _oqs_module
-    if _oqs_module is False:
-        try:
-            import oqs as imported_oqs
-            if hasattr(imported_oqs, "Signature") and hasattr(imported_oqs, "get_enabled_sig_mechanisms"):
-                _oqs_module = imported_oqs
-            else:
-                _oqs_module = None
-        except BaseException:
-            _oqs_module = None
-    return None if _oqs_module is False else _oqs_module

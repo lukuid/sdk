@@ -10,7 +10,7 @@ from unittest import mock
 
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import ec, ed25519
+from cryptography.hazmat.primitives.asymmetric import ec, mldsa
 
 from lukuid_sdk.attestation import CertificateChainValidationResult
 from lukuid_sdk.revocation import RevocationManager
@@ -26,7 +26,7 @@ def _make_test_options() -> dict:
     }
 
 
-def _self_signed_ec_cert(private_key) -> x509.Certificate:
+def _self_signed_cert(private_key, algorithm=None) -> x509.Certificate:
     name = x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, "test-leaf")])
     now = datetime.datetime.now(datetime.timezone.utc)
     return (
@@ -37,8 +37,12 @@ def _self_signed_ec_cert(private_key) -> x509.Certificate:
         .serial_number(x509.random_serial_number())
         .not_valid_before(now - datetime.timedelta(days=1))
         .not_valid_after(now + datetime.timedelta(days=1))
-        .sign(private_key, hashes.SHA256())
+        .sign(private_key, algorithm)
     )
+
+
+def _self_signed_ec_cert(private_key) -> x509.Certificate:
+    return _self_signed_cert(private_key, hashes.SHA256())
 
 
 class RevocationFingerprintTests(unittest.TestCase):
@@ -56,26 +60,13 @@ class RevocationFingerprintTests(unittest.TestCase):
         self.assertEqual(manager.get_fingerprint(cert), expected)
         manager.close()
 
-    def test_fingerprint_hashes_raw_ed25519_public_key_bytes(self):
+    def test_fingerprint_hashes_raw_mldsa65_public_key_bytes(self):
         manager = RevocationManager(_make_test_options())
-        private_key = ed25519.Ed25519PrivateKey.generate()
-        name = x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, "test-leaf")])
-        now = datetime.datetime.now(datetime.timezone.utc)
-        cert = (
-            x509.CertificateBuilder()
-            .subject_name(name)
-            .issuer_name(name)
-            .public_key(private_key.public_key())
-            .serial_number(x509.random_serial_number())
-            .not_valid_before(now - datetime.timedelta(days=1))
-            .not_valid_after(now + datetime.timedelta(days=1))
-            .sign(private_key, None)
-        )
+        private_key = mldsa.MLDSA65PrivateKey.generate()
+        cert = _self_signed_cert(private_key)
 
-        raw_bytes = private_key.public_key().public_bytes(
-            encoding=serialization.Encoding.Raw,
-            format=serialization.PublicFormat.Raw,
-        )
+        raw_bytes = private_key.public_key().public_bytes_raw()
+        self.assertEqual(len(raw_bytes), 1952)
         expected = hashlib.sha256(raw_bytes).hexdigest()
 
         self.assertEqual(manager.get_fingerprint(cert), expected)
@@ -92,8 +83,8 @@ class RevocationSnapshotFailClosedTests(unittest.TestCase):
         }
 
     def test_apply_snapshot_rejects_bad_signature_and_keeps_fail_closed(self):
-        private_key = ec.generate_private_key(ec.SECP256R1())
-        leaf_cert = _self_signed_ec_cert(private_key)
+        private_key = mldsa.MLDSA65PrivateKey.generate()
+        leaf_cert = _self_signed_cert(private_key)
 
         payload = json.dumps({
             "version": 1,
@@ -103,7 +94,7 @@ class RevocationSnapshotFailClosedTests(unittest.TestCase):
             "revoked_fingerprints": ["a" * 64],
         }).encode("utf-8")
 
-        good_signature = private_key.sign(payload, ec.ECDSA(hashes.SHA256()))
+        good_signature = private_key.sign(payload)
         bad_signature = bytes([good_signature[0] ^ 0xFF]) + good_signature[1:]
 
         envelope = self._envelope_with_signature(leaf_cert, payload, bad_signature)
@@ -125,8 +116,8 @@ class RevocationSnapshotFailClosedTests(unittest.TestCase):
             manager.close()
 
     def test_apply_snapshot_accepts_valid_signature(self):
-        private_key = ec.generate_private_key(ec.SECP256R1())
-        leaf_cert = _self_signed_ec_cert(private_key)
+        private_key = mldsa.MLDSA65PrivateKey.generate()
+        leaf_cert = _self_signed_cert(private_key)
 
         fingerprint = "b" * 64
         payload = json.dumps({
@@ -137,7 +128,7 @@ class RevocationSnapshotFailClosedTests(unittest.TestCase):
             "revoked_fingerprints": [fingerprint],
         }).encode("utf-8")
 
-        signature = private_key.sign(payload, ec.ECDSA(hashes.SHA256()))
+        signature = private_key.sign(payload)
         envelope = self._envelope_with_signature(leaf_cert, payload, signature)
 
         manager = RevocationManager(_make_test_options())
@@ -150,6 +141,31 @@ class RevocationSnapshotFailClosedTests(unittest.TestCase):
 
             self.assertEqual(manager.revoked_fingerprints, {fingerprint})
             self.assertTrue(manager.has_verified_snapshot())
+        finally:
+            manager.close()
+
+    def test_apply_snapshot_rejects_ecdsa_signed_list(self):
+        # Revocation lists are ML-DSA-65 only; a classical ECDSA authority is not accepted.
+        private_key = ec.generate_private_key(ec.SECP256R1())
+        leaf_cert = _self_signed_ec_cert(private_key)
+        payload = json.dumps({
+            "version": 1,
+            "generated_at": datetime.datetime.now(datetime.timezone.utc)
+            .isoformat()
+            .replace("+00:00", "Z"),
+            "revoked_fingerprints": ["c" * 64],
+        }).encode("utf-8")
+        envelope = self._envelope_with_signature(leaf_cert, payload, private_key.sign(payload, ec.ECDSA(hashes.SHA256())))
+
+        manager = RevocationManager(_make_test_options())
+        try:
+            with mock.patch(
+                "lukuid_sdk.attestation.validate_certificate_chain",
+                return_value=CertificateChainValidationResult(True, certificates=[leaf_cert]),
+            ):
+                with self.assertRaises(Exception):
+                    manager._apply_snapshot(envelope)
+            self.assertFalse(manager.has_verified_snapshot())
         finally:
             manager.close()
 

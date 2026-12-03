@@ -5,6 +5,8 @@ from pathlib import Path
 
 from lukuid_sdk import LukuFile, LukuVerifyOptions
 
+from _mldsa_pki import MlDsaTestPki, build_mldsa_envelope, pinned_test_root
+
 
 def resolve_sample() -> Path:
     current = Path(__file__).parent.resolve()
@@ -24,57 +26,72 @@ def get_valid_envelope() -> dict:
         return json.load(handle)
 
 
-def verify(envelope: dict):
-    return LukuFile.verify_envelope(envelope, LukuVerifyOptions(
-        allow_untrusted_roots=False,
-        skip_certificate_temporal_checks=True,
-        trust_profile="dev"
-    ))
+OPTIONS = LukuVerifyOptions(
+    allow_untrusted_roots=False,
+    skip_certificate_temporal_checks=True,
+    trust_profile="dev"
+)
 
 
 class TestLukuIDEnvironmentParity(unittest.TestCase):
-    def test_missing_detached_dac_signature_fails(self):
-        envelope = get_valid_envelope()
-        envelope.pop("attestation_dac_signature", None)
-        envelope.pop("attestation_signature", None)
-        envelope["identity"].pop("dac_signature", None)
-        envelope["identity"].pop("signature", None)
+    def setUp(self):
+        self.pki = MlDsaTestPki()
 
-        issues = verify(envelope)
+    def verify(self, envelope: dict):
+        with pinned_test_root(self.pki):
+            return LukuFile.verify_envelope(envelope, OPTIONS)
+
+    def test_legacy_sample_with_detached_signatures_is_rejected(self):
+        issues = LukuFile.verify_envelope(get_valid_envelope(), OPTIONS)
+        self.assertTrue(any(i.code == "RECORD_ALG_UNSUPPORTED" for i in issues), issues)
+
+    def test_missing_dac_chain_fails(self):
+        envelope = build_mldsa_envelope(self.pki)
+        for field in ("attestation_dac_der", "attestation_manufacturer_der", "attestation_intermediate_der"):
+            envelope.pop(field)
+
+        issues = self.verify(envelope)
         self.assertTrue(
-            any(i.code == "ATTESTATION_FAILED" and "attestationSig missing" in i.message for i in issues),
-            f"Expected attestationSig missing failure, got: {issues}"
+            any(i.code == "ATTESTATION_FAILED" and "DAC certificate chain missing" in i.message for i in issues),
+            f"Expected missing DAC chain failure, got: {issues}"
         )
 
-    def test_heartbeat_signature_requires_trusted_heartbeat_timestamp(self):
-        envelope = get_valid_envelope()
-        # envelope["heartbeat_signature"] is already present
+    def test_unbound_dac_serial_fails(self):
+        envelope = build_mldsa_envelope(self.pki)
+        envelope["identity"].pop("dac_serial")
+
+        issues = self.verify(envelope)
+        self.assertTrue(
+            any(i.code == "ATTESTATION_FAILED" and "DAC serial" in i.message for i in issues),
+            f"Expected unbound DAC serial failure, got: {issues}"
+        )
+
+    def test_heartbeat_requires_trusted_heartbeat_timestamp(self):
+        envelope = build_mldsa_envelope(self.pki)
         envelope["identity"].pop("last_sync_utc", None)
         envelope.pop("last_sync_utc", None)
 
-        issues = verify(envelope)
+        issues = self.verify(envelope)
         self.assertTrue(
-            any(i.code == "ATTESTATION_FAILED" and "Missing trusted heartbeat timestamp" in i.message for i in issues),
+            any(i.code == "HEARTBEAT_VERIFICATION_FAILED" and "Missing trusted heartbeat timestamp" in i.message for i in issues),
             f"Expected missing trusted heartbeat timestamp failure, got: {issues}"
         )
 
-    def test_heartbeat_signature_must_match_heartbeat_payload(self):
-        envelope = get_valid_envelope()
-        envelope["heartbeat_signature"] = envelope["identity"].get("dac_signature") or envelope["identity"].get("signature")
-        envelope["identity"]["last_sync_utc"] = 1777286310
+    def test_slac_serial_must_match_bound_serial(self):
+        envelope = build_mldsa_envelope(self.pki)
+        envelope["identity"]["slac_serial"] = "00ff"
 
-        issues = verify(envelope)
+        issues = self.verify(envelope)
         self.assertTrue(
-            any(i.code == "ATTESTATION_FAILED" and "SLAC (heartbeat)" in i.message for i in issues),
-            f"Expected heartbeat signature verification failure, got: {issues}"
+            any(i.code == "HEARTBEAT_VERIFICATION_FAILED" and "SLAC leaf serial" in i.message for i in issues),
+            f"Expected SLAC serial mismatch failure, got: {issues}"
         )
 
     def test_last_sync_cannot_be_after_record_timestamp(self):
-        envelope = get_valid_envelope()
-        # envelope["heartbeat_signature"] is already present
-        envelope["identity"]["last_sync_utc"] = 1781119207 # record is 1781119206 in valid_envelope.json
+        envelope = build_mldsa_envelope(self.pki)
+        envelope["identity"]["last_sync_utc"] = envelope["payload"]["timestamp_utc"] + 1
 
-        issues = verify(envelope)
+        issues = self.verify(envelope)
         self.assertTrue(
             any(i.code == "LAST_SYNC_AFTER_RECORD" for i in issues),
             f"Expected LAST_SYNC_AFTER_RECORD, got: {issues}"

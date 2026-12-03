@@ -17,15 +17,17 @@ from typing import Any
 from . import archive_seals
 
 from .attestation import (
+    MLDSA65_ALG,
     DeviceAttestationInputs,
     ExternalIdentityInputs,
     HeartbeatAttestationInputs,
+    decode_mldsa65_public_key,
     generate_signer,
+    genesis_anchor,
     pem_from_der_string,
-    public_key_matches_ed25519_certificate_leaf,
     public_key_base64_from_private_key_pem,
     sign_detached,
-    validate_certificate_chain,
+    signature_digest_link,
     verify_detached_signature,
     verify_device_attestation,
     verify_heartbeat_attestation,
@@ -374,10 +376,19 @@ class LukuArchive:
                       archive_seals.verify(self.seals_raw, self._manifest_raw.encode("utf-8")))
 
         exporter_public_key = self.manifest.extra.get("exporter_public_key")
+        exporter_alg = self.manifest.extra.get("exporter_alg")
+        exporter_alg_unsupported = (
+            (exporter_alg is not None and exporter_alg != MLDSA65_ALG)
+            or (bool(exporter_public_key) and (exporter_alg != MLDSA65_ALG or decode_mldsa65_public_key(exporter_public_key) is None))
+        )
+        if exporter_alg_unsupported:
+            issues.append(_issue("RECORD_ALG_UNSUPPORTED", f"The manifest declares exporter_alg {exporter_alg!r} or an exporter_public_key that is not a 1952-byte ML-DSA-65 key; only ML-DSA-65 is accepted.", Criticality.CRITICAL))
         if not self.manifest_sig.strip():
             issues.append(_issue("MANIFEST_SIGNATURE_MISSING", "The manifest.sig file is empty or missing.", Criticality.CRITICAL))
         elif not exporter_public_key:
             issues.append(_issue("EXPORTER_KEY_MISSING", "Archive does not publish an exporter_public_key; manifest/block signatures cannot be checked offline.", Criticality.WARNING))
+        elif exporter_alg_unsupported:
+            pass
         elif not verify_detached_signature(str(exporter_public_key), self._manifest_raw.encode("utf-8"), self.manifest_sig):
             issues.append(_issue("MANIFEST_SIGNATURE_INVALID", "The manifest signature does not verify against the exporter key.", Criticality.CRITICAL))
 
@@ -419,7 +430,10 @@ class LukuArchive:
         continuity_types = {"environment"}
 
         for index, block in enumerate(self.blocks):
-            last_signatures: dict[str, str] = {}
+            # Signature Digest Link of the last native record per device (None when undecodable).
+            last_links: dict[str, str | None] = {}
+            if block.attestation_dac_signature or block.heartbeat_signature:
+                issues.append(_issue("RECORD_ALG_UNSUPPORTED", f"Block {index} carries a legacy detached attestation_dac_signature/heartbeat_signature; ML-DSA-65 records bind their identity in the record signature.", Criticality.CRITICAL))
             block_dac_chain = "".join(
                 entry
                 for entry in [
@@ -452,19 +466,21 @@ class LukuArchive:
                 counter = _uint64(payload.get("ctr"))
                 genesis_hash = str(payload.get("genesis_hash", ""))
 
+                is_first_for_device = False
                 if not is_non_chain_advancing and device_id not in seen_devices:
                     seen_devices.add(device_id)
+                    is_first_for_device = True
                     if counter == 0 and genesis_hash and previous_signature != genesis_hash:
                         issues.append(_issue("GENESIS_HASH_MISMATCH", f"Genesis record (ctr=0) for device {device_id} has previous_signature that does not match genesis_hash.", Criticality.CRITICAL))
 
                 if not is_non_chain_advancing:
-                    genesis_issue = _genesis_record_issue(previous_signature, genesis_hash, public_key, device_id)
+                    genesis_issue = _genesis_record_issue(previous_signature, genesis_hash, public_key, device_id, is_first_for_device)
                     if genesis_issue:
                         issues.append(genesis_issue)
 
                 if not is_non_chain_advancing:
-                    if device_id in last_signatures and previous_signature != last_signatures[device_id]:
-                        issues.append(_issue("RECORD_CHAIN_BROKEN", f"Record chain broken for device {device_id} at record type {record_type}.", Criticality.CRITICAL))
+                    if device_id in last_links and previous_signature != last_links[device_id]:
+                        issues.append(_issue("RECORD_CHAIN_BROKEN", f"Record chain broken for device {device_id} at record type {record_type}: previous_signature is not the SHA-256 digest link of the preceding record's signature.", Criticality.CRITICAL))
                     if device_id in last_counters and counter is not None and counter <= last_counters[device_id]:
                         issues.append(_issue("COUNTER_REGRESSION", f"Counter regression detected for device {device_id} ({last_counters[device_id]} -> {counter}).", Criticality.CRITICAL))
                     if device_id in last_times and timestamp is not None and timestamp < last_times[device_id]:
@@ -481,46 +497,23 @@ class LukuArchive:
                         device_continuity[record_type] = timestamp
 
                 identity = record.get("identity") if isinstance(record.get("identity"), dict) else {}
-                attestation_chain = block_dac_chain
-                if identity.get("dac_der"):
-                    attestation_chain = "".join(
-                        entry
-                        for entry in [
-                            pem_from_der_string(identity.get("dac_der")),
-                            pem_from_der_string(identity.get("attestation_manufacturer_der")),
-                            pem_from_der_string(identity.get("attestation_intermediate_der")),
-                        ]
-                        if entry
-                    )
-                attestation_sig = str(identity.get("dac_signature") or "")
-                record_ctr = _record_counter(record)
-                attestation_record_id = _record_attestation_id(record)
-                if not attestation_chain:
-                    if not options.allow_untrusted_roots:
-                        issues.append(_issue("ATTESTATION_CHAIN_MISSING", f"Missing DAC attestation chain for device {device_id}.", Criticality.WARNING))
-                        if not is_aux and not is_verification and not attestation_sig:
-                            issues.append(_issue("ATTESTATION_FAILED", f"Device {device_id} failed DAC attestation: attestationSig missing", Criticality.CRITICAL))
-                elif (not is_aux and not is_verification) or attestation_sig:
-                    result = verify_device_attestation(
-                        DeviceAttestationInputs(
-                            id=device_id,
-                            key=public_key,
-                            attestation_sig=attestation_sig,
-                            ctr=record_ctr,
-                            vendor=vendor,
-                            record_id=attestation_record_id,
-                            certificate_chain=attestation_chain,
-                            created=None,
-                            trust_profile=options.trust_profile,
-                            allow_untrusted_roots=options.allow_untrusted_roots,
-                        ),
-                        revocation_manager=options.revocation_manager
-                    )
-                    if not result.ok:
-                        issues.append(_issue("ATTESTATION_FAILED", f"Device {device_id} failed DAC attestation: {result.reason}", Criticality.CRITICAL))
+                alg_issues: list[VerificationIssue] = []
+                if not is_verification:
+                    if signature or not is_compat_attachment:
+                        alg_issues = _record_alg_issues(record, identity, record_type, public_key, f" on device {device_id}")
+                        issues.extend(alg_issues)
 
-                # Heartbeat (SLAC) Verification
-                if not options.allow_untrusted_roots:
+                    attestation_chain = block_dac_chain
+                    if identity.get("dac_der"):
+                        attestation_chain = "".join(
+                            entry
+                            for entry in [
+                                pem_from_der_string(identity.get("dac_der")),
+                                pem_from_der_string(identity.get("attestation_manufacturer_der")),
+                                pem_from_der_string(identity.get("attestation_intermediate_der")),
+                            ]
+                            if entry
+                        )
                     heartbeat_chain = "".join(
                         entry
                         for entry in [
@@ -530,29 +523,18 @@ class LukuArchive:
                         ]
                         if entry
                     )
-                    
-                    heartbeat_sig = str(identity.get("heartbeat_signature") or "")
-                    last_sync_utc = _uint64(identity.get("last_sync_utc")) or 0
-                    
-                    if heartbeat_chain and heartbeat_sig:
-                        hb_result = verify_heartbeat_attestation(
-                            HeartbeatAttestationInputs(
-                                id=device_id,
-                                heartbeat_sig=heartbeat_sig,
-                                last_sync_utc=last_sync_utc,
-                                ctr=record_ctr,
-                                record_id=attestation_record_id,
-                                certificate_chain=heartbeat_chain,
-                                trust_profile=options.trust_profile,
-                            ),
-                            revocation_manager=options.revocation_manager,
-                        )
-                        if not hb_result.ok:
-                            issues.append(_issue("HEARTBEAT_VERIFICATION_FAILED", f"Device {device_id} failed SLAC heartbeat verification: {hb_result.reason}", Criticality.CRITICAL))
-                    elif heartbeat_sig:
-                        issues.append(_issue("HEARTBEAT_CHAIN_MISSING", f"Missing SLAC heartbeat chain for device {device_id}.", Criticality.WARNING))
-                    elif heartbeat_chain and not is_aux and not is_verification:
-                        issues.append(_issue("HEARTBEAT_VERIFICATION_FAILED", f"Device {device_id} failed SLAC heartbeat verification: heartbeatSig missing", Criticality.CRITICAL))
+                    issues.extend(_device_identity_issues(
+                        device_id=device_id,
+                        public_key=public_key,
+                        vendor=vendor,
+                        identity=identity,
+                        attestation_chain=attestation_chain,
+                        heartbeat_chain=heartbeat_chain,
+                        timestamp=timestamp,
+                        requires_attestation=not is_aux,
+                        heartbeat_created=None,
+                        options=options,
+                    ))
 
                 if skips_device_signature:
                     pass
@@ -588,11 +570,13 @@ class LukuArchive:
                             ))
                         else:
                             verify_target = recomputed_canonical
-                    if not verify_detached_signature(public_key, verify_target.encode("utf-8"), signature):
+                    # A record with a non-ML-DSA-65 algorithm or key is rejected
+                    # (RECORD_ALG_UNSUPPORTED above); there is no legacy verification path.
+                    if not alg_issues and not verify_detached_signature(public_key, verify_target.encode("utf-8"), signature):
                         issues.append(_issue("RECORD_SIGNATURE_INVALID", f"Invalid signature for record type {record_type} on device {device_id}.", Criticality.CRITICAL))
 
                 if not is_non_chain_advancing and signature:
-                    last_signatures[device_id] = signature
+                    last_links[device_id] = signature_digest_link(signature)
                 if not is_non_chain_advancing and counter is not None:
                     last_counters[device_id] = counter
                 if not is_non_chain_advancing and timestamp is not None:
@@ -730,7 +714,6 @@ class LukuFile:
         canonical_string = str(envelope.get("canonical_string", ""))
         timestamp = _uint64(payload.get("timestamp_utc")) or _uint64(envelope.get("timestamp_utc"))
         counter = _record_counter(envelope)
-        attestation_record_id = _record_attestation_id(envelope)
         genesis_hash = str(payload.get("genesis_hash", ""))
         previous_signature = str(envelope.get("previous_signature", ""))
 
@@ -743,14 +726,16 @@ class LukuFile:
         identity = envelope.get("identity") if isinstance(envelope.get("identity"), dict) else {}
 
         if not is_aux:
-            genesis_issue = _genesis_record_issue(previous_signature, genesis_hash, public_key, device_id or "unknown")
+            genesis_issue = _genesis_record_issue(previous_signature, genesis_hash, public_key, device_id or "unknown", True)
             if genesis_issue:
                 issues.append(genesis_issue)
-        
+
+        alg_issues = _record_alg_issues(envelope, identity, record_type, public_key, "")
+        issues.extend(alg_issues)
+
         dac = str(envelope.get("attestation_dac_der") or identity.get("dac_der") or identity.get("attestation_dac_der") or "")
         man = str(envelope.get("attestation_manufacturer_der") or identity.get("attestation_manufacturer_der") or "")
         int_cert = str(envelope.get("attestation_intermediate_der") or identity.get("attestation_intermediate_der") or "")
-        
         attestation_chain = ""
         if dac:
             attestation_chain = "".join(
@@ -762,43 +747,11 @@ class LukuFile:
                 ]
                 if entry
             )
-            
-        attestation_sig = str(
-            envelope.get("attestation_dac_signature")
-            or identity.get("dac_signature")
-            or ""
-        )
-
-        if not attestation_chain:
-            if not options.allow_untrusted_roots:
-                issues.append(_issue("ATTESTATION_CHAIN_MISSING", f"Missing DAC attestation chain for device {device_id or 'unknown'}.", Criticality.WARNING))
-                if not attestation_sig:
-                    issues.append(_issue("ATTESTATION_FAILED", f"Device {device_id or 'unknown'} failed DAC attestation: attestationSig missing", Criticality.CRITICAL))
-        elif not attestation_sig:
-            issues.append(_issue("ATTESTATION_FAILED", f"Device {device_id or 'unknown'} failed DAC attestation: attestationSig missing", Criticality.CRITICAL))
-        else:
-            result = verify_device_attestation(
-                DeviceAttestationInputs(
-                    id=device_id or "unknown",
-                    key=public_key,
-                    attestation_sig=attestation_sig,
-                    ctr=counter,
-                    vendor=vendor,
-                    record_id=attestation_record_id,
-                    certificate_chain=attestation_chain,
-                    created=None,
-                    trust_profile=options.trust_profile,
-                    allow_untrusted_roots=options.allow_untrusted_roots,
-                ),
-                revocation_manager=options.revocation_manager,
-            )
-            if not result.ok:
-                issues.append(_issue("ATTESTATION_FAILED", f"Device {device_id or 'unknown'} failed DAC attestation: {result.reason}", Criticality.CRITICAL))
 
         slac = str(envelope.get("heartbeat_slac_der") or identity.get("hb_slac_der") or identity.get("heartbeat_slac_der") or "")
         hb_man = str(envelope.get("heartbeat_der") or identity.get("hb_der") or identity.get("heartbeat_der") or "")
         hb_int = str(envelope.get("heartbeat_intermediate_der") or identity.get("hb_intermediate_der") or identity.get("heartbeat_intermediate_der") or "")
-
+        slac_chain = ""
         if slac:
             slac_chain = "".join(
                 entry
@@ -809,43 +762,21 @@ class LukuFile:
                 ]
                 if entry
             )
-            if slac_chain:
-                chain_result = validate_certificate_chain(
-                    slac_chain,
-                    created=None if options.skip_certificate_temporal_checks else timestamp,
-                    trust_profile=options.trust_profile,
-                    allow_untrusted_roots=options.allow_untrusted_roots,
-                    revocation_manager=options.revocation_manager,
-                )
-                if not chain_result.ok:
-                    issues.append(_issue("ATTESTATION_FAILED", f"Device {device_id or 'unknown'} failed SLAC (heartbeat) attestation: {chain_result.reason}", Criticality.CRITICAL))
-                elif public_key and chain_result.certificates and not public_key_matches_ed25519_certificate_leaf(chain_result.certificates[0], public_key):
-                    issues.append(_issue("ATTESTATION_FAILED", f"Device {device_id or 'unknown'} failed SLAC (heartbeat) attestation: SLAC leaf public key does not match envelope public_key", Criticality.CRITICAL))
-                else:
-                    slac_signature = str(envelope.get("heartbeat_signature") or identity.get("heartbeat_signature") or "")
-                    if slac_signature:
-                        last_sync_utc = _uint64(identity.get("last_sync_utc")) or _uint64(envelope.get("last_sync_utc"))
-                        if last_sync_utc is None or last_sync_utc <= 0:
-                            issues.append(_issue("ATTESTATION_FAILED", f"Device {device_id or 'unknown'} failed SLAC (heartbeat) attestation: Missing trusted heartbeat timestamp", Criticality.CRITICAL))
-                        elif timestamp is not None and last_sync_utc > timestamp:
-                            issues.append(_issue("LAST_SYNC_AFTER_RECORD", f"Device {device_id or 'unknown'} reports last_sync_utc {last_sync_utc} after record timestamp {timestamp}.", Criticality.CRITICAL))
-                        else:
-                            slac_result = verify_heartbeat_attestation(
-                                HeartbeatAttestationInputs(
-                                    id=device_id or "unknown",
-                                    heartbeat_sig=slac_signature,
-                                    last_sync_utc=last_sync_utc,
-                                    ctr=counter,
-                                    record_id=attestation_record_id,
-                                    certificate_chain=slac_chain,
-                                    trust_profile=options.trust_profile,
-                                ),
-                                revocation_manager=options.revocation_manager,
-                            )
-                            if not slac_result.ok:
-                                issues.append(_issue("ATTESTATION_FAILED", f"Device {device_id or 'unknown'} failed SLAC (heartbeat) attestation: {slac_result.reason}", Criticality.CRITICAL))
-                    else:
-                        issues.append(_issue("ATTESTATION_FAILED", f"Device {device_id or 'unknown'} failed SLAC (heartbeat) attestation: heartbeatSig missing", Criticality.CRITICAL))
+
+        # A record envelope carries the trust material to verify its one record, so
+        # every envelope type requires DAC attestation (dotluku "Record Envelope Projection").
+        issues.extend(_device_identity_issues(
+            device_id=device_id or "unknown",
+            public_key=public_key,
+            vendor=vendor,
+            identity=identity,
+            attestation_chain=attestation_chain,
+            heartbeat_chain=slac_chain,
+            timestamp=timestamp,
+            requires_attestation=True,
+            heartbeat_created=None if options.skip_certificate_temporal_checks else timestamp,
+            options=options,
+        ))
 
         if not canonical_string:
             issues.append(_issue("RECORD_CANONICAL_MISSING", f"Record type {record_type} does not include a canonical_string.", Criticality.CRITICAL))
@@ -875,7 +806,7 @@ class LukuFile:
                 ))
             else:
                 verify_target = recomputed_canonical
-            if public_key and not verify_detached_signature(public_key, verify_target.encode("utf-8"), signature):
+            if public_key and not alg_issues and not verify_detached_signature(public_key, verify_target.encode("utf-8"), signature):
                 issues.append(_issue("RECORD_SIGNATURE_INVALID", f"Invalid signature for record type {record_type}.", Criticality.CRITICAL))
 
         if record_type == "attachment":
@@ -1108,7 +1039,7 @@ class LukuFile:
 
             should_split = False
             if not is_non_chain_advancing:
-                if last_signature and isinstance(previous_signature, str) and previous_signature and previous_signature != last_signature:
+                if last_signature and isinstance(previous_signature, str) and previous_signature and previous_signature != signature_digest_link(last_signature):
                     should_split = True
                 if not should_split and native_gap_threshold is not None and last_native_timestamp is not None and timestamp is not None and timestamp > last_native_timestamp and (timestamp - last_native_timestamp) > native_gap_threshold:
                     should_split = True
@@ -1163,7 +1094,7 @@ class LukuFile:
         blocks_raw = "".join(f"{_serialize_json(block.json_object(), pretty=False)}\n" for block in normalized_blocks)
         extra = _apply_export_options(manifest_extra, options)
         extra.setdefault("exporter_public_key", signer.public_key_base64)
-        extra.setdefault("exporter_alg", "ED25519")
+        extra.setdefault("exporter_alg", MLDSA65_ALG)
         manifest = LukuManifest(
             type="LukuArchive",
             version="1.0.0",
@@ -1229,8 +1160,6 @@ class LukuFile:
             heartbeat_der=common_identity_value("heartbeat_der") or (common_certs or {}).get("heartbeat_der"),
             heartbeat_intermediate_der=common_identity_value("heartbeat_intermediate_der") or (common_certs or {}).get("heartbeat_intermediate_der"),
             heartbeat_root_fingerprint=common_identity_value("heartbeat_root_fingerprint") or (common_certs or {}).get("heartbeat_root_fingerprint"),
-            attestation_dac_signature=common_identity_value("dac_signature") or (common_certs or {}).get("dac_signature"),
-            heartbeat_signature=common_identity_value("heartbeat_signature") or (common_certs or {}).get("heartbeat_signature"),
             batch=normalized_batch,
         )
         fields = _recompute_block_fields(block)
@@ -1243,90 +1172,7 @@ class LukuFile:
     def self_test() -> list[SelfTestResult]:
         results = []
 
-        # 1. Ed25519 (Sign, Verify, Reject)
-        try:
-            from cryptography.hazmat.primitives.asymmetric import ed25519
-            sk = ed25519.Ed25519PrivateKey.generate()
-            pk = sk.public_key()
-            msg = b"abc"
-            bad_msg = b"abd"
-            
-            # SIGN
-            try:
-                sig = sk.sign(msg)
-                passed_sign = True
-            except Exception:
-                passed_sign = False
-                sig = None
-            results.append(SelfTestResult(alg="Ed25519", operation="SIGN", passed=passed_sign, id="LUKUID-KAT-ED25519-SIGN-01"))
-            
-            # VERIFY
-            passed_verify = False
-            if sig:
-                try:
-                    pk.verify(sig, msg)
-                    passed_verify = True
-                except Exception:
-                    pass
-            results.append(SelfTestResult(alg="Ed25519", operation="VERIFY", passed=passed_verify, id="LUKUID-KAT-ED25519-VERIFY-01"))
-
-            # REJECT
-            passed_reject = False
-            if sig:
-                try:
-                    pk.verify(sig, bad_msg)
-                except Exception:
-                    passed_reject = True
-            results.append(SelfTestResult(alg="Ed25519", operation="REJECT", passed=passed_reject, id="LUKUID-KAT-ED25519-REJECT-01"))
-
-        except Exception:
-            results.append(SelfTestResult(alg="Ed25519", operation="SIGN", passed=False, id="LUKUID-KAT-ED25519-SIGN-01"))
-            results.append(SelfTestResult(alg="Ed25519", operation="VERIFY", passed=False, id="LUKUID-KAT-ED25519-VERIFY-01"))
-            results.append(SelfTestResult(alg="Ed25519", operation="REJECT", passed=False, id="LUKUID-KAT-ED25519-REJECT-01"))
-
-        # 2. P-256 (Sign, Verify, Reject)
-        try:
-            from cryptography.hazmat.primitives import hashes
-            from cryptography.hazmat.primitives.asymmetric import ec
-            sk = ec.generate_private_key(ec.SECP256R1())
-            pk = sk.public_key()
-            msg = b"abc"
-            bad_msg = b"abd"
-
-            # SIGN
-            try:
-                sig = sk.sign(msg, ec.ECDSA(hashes.SHA256()))
-                passed_sign = True
-            except Exception:
-                passed_sign = False
-                sig = None
-            results.append(SelfTestResult(alg="P256", operation="SIGN", passed=passed_sign, id="NIST-KAT-P256-SIGN-01"))
-
-            # VERIFY
-            passed_verify = False
-            if sig:
-                try:
-                    pk.verify(sig, msg, ec.ECDSA(hashes.SHA256()))
-                    passed_verify = True
-                except Exception:
-                    pass
-            results.append(SelfTestResult(alg="P256", operation="VERIFY", passed=passed_verify, id="NIST-KAT-P256-VERIFY-01"))
-
-            # REJECT
-            passed_reject = False
-            if sig:
-                try:
-                    pk.verify(sig, bad_msg, ec.ECDSA(hashes.SHA256()))
-                except Exception:
-                    passed_reject = True
-            results.append(SelfTestResult(alg="P256", operation="REJECT", passed=passed_reject, id="NIST-KAT-P256-REJECT-01"))
-
-        except Exception:
-            results.append(SelfTestResult(alg="P256", operation="SIGN", passed=False, id="NIST-KAT-P256-SIGN-01"))
-            results.append(SelfTestResult(alg="P256", operation="VERIFY", passed=False, id="NIST-KAT-P256-VERIFY-01"))
-            results.append(SelfTestResult(alg="P256", operation="REJECT", passed=False, id="NIST-KAT-P256-REJECT-01"))
-
-        # 3. SHA-256 (FIPS 180-4 "abc")
+        # 1. SHA-256 (FIPS 180-4 "abc")
         try:
             digest = hashlib.sha256(b"abc").hexdigest()
             passed = digest == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
@@ -1334,48 +1180,25 @@ class LukuFile:
         except Exception:
             results.append(SelfTestResult(alg="SHA-256", operation="HASH", passed=False, id="NIST-KAT-SHA256-01"))
 
-        # 4. ML-DSA-65 (Sign, Verify, Reject)
-        # Attempt to use OpenSSL for ML-DSA-65 if it supports it
+        # 2. ML-DSA-65 (Sign, Verify, Reject): the only LukuID signature algorithm.
+        sig = None
         try:
-            import subprocess
-            import tempfile
-            from pathlib import Path
-            import base64
-
-            # Check if openssl supports ML-DSA-65
-            check = subprocess.run(["openssl", "list", "-signature-algorithms"], capture_output=True, text=True)
-            if "ML-DSA-65" in check.stdout:
-                with tempfile.TemporaryDirectory() as tmpdir:
-                    p = Path(tmpdir)
-                    msg_file = p / "msg.bin"
-                    bad_msg_file = p / "bad.bin"
-                    key_file = p / "key.pem"
-                    sig_file = p / "sig.bin"
-                    
-                    msg_file.write_bytes(b"abc")
-                    bad_msg_file.write_bytes(b"abd")
-                    
-                    # Generate key
-                    subprocess.run(["openssl", "genpkey", "-algorithm", "ML-DSA-65", "-out", str(key_file)], check=True, capture_output=True)
-                    
-                    # SIGN
-                    subprocess.run(["openssl", "pkeyutl", "-sign", "-inkey", str(key_file), "-rawin", "-in", str(msg_file), "-out", str(sig_file)], check=True, capture_output=True)
-                    results.append(SelfTestResult(alg="ML-DSA-65", operation="SIGN", passed=True, id="NIST-KAT-MLDSA-SIGN-01"))
-                    
-                    # VERIFY
-                    v = subprocess.run(["openssl", "pkeyutl", "-verify", "-inkey", str(key_file), "-rawin", "-in", str(msg_file), "-sigfile", str(sig_file)], capture_output=True)
-                    results.append(SelfTestResult(alg="ML-DSA-65", operation="VERIFY", passed=v.returncode == 0, id="NIST-KAT-MLDSA-VERIFY-01"))
-                    
-                    # REJECT
-                    r = subprocess.run(["openssl", "pkeyutl", "-verify", "-inkey", str(key_file), "-rawin", "-in", str(bad_msg_file), "-sigfile", str(sig_file)], capture_output=True)
-                    results.append(SelfTestResult(alg="ML-DSA-65", operation="REJECT", passed=r.returncode != 0, id="NIST-KAT-MLDSA-REJECT-01"))
-            else:
-                # Fallback: if not available, we can't perform the test, but we shouldn't fail if it's just missing in OpenSSL
-                results.append(SelfTestResult(alg="ML-DSA-65", operation="INIT", passed=True, id="NIST-KAT-MLDSA-01"))
+            private_key_pem, public_key_base64 = generate_signer()
+            sig = sign_detached(private_key_pem, b"abc")
+            passed_sign = True
         except Exception:
-            results.append(SelfTestResult(alg="ML-DSA-65", operation="SIGN", passed=False, id="NIST-KAT-MLDSA-SIGN-01"))
-            results.append(SelfTestResult(alg="ML-DSA-65", operation="VERIFY", passed=False, id="NIST-KAT-MLDSA-VERIFY-01"))
-            results.append(SelfTestResult(alg="ML-DSA-65", operation="REJECT", passed=False, id="NIST-KAT-MLDSA-REJECT-01"))
+            passed_sign = False
+        results.append(SelfTestResult(alg="ML-DSA-65", operation="SIGN", passed=passed_sign, id="NIST-KAT-MLDSA-SIGN-01"))
+        try:
+            passed_verify = sig is not None and verify_detached_signature(public_key_base64, b"abc", sig)
+        except Exception:
+            passed_verify = False
+        results.append(SelfTestResult(alg="ML-DSA-65", operation="VERIFY", passed=passed_verify, id="NIST-KAT-MLDSA-VERIFY-01"))
+        try:
+            passed_reject = sig is not None and not verify_detached_signature(public_key_base64, b"abd", sig)
+        except Exception:
+            passed_reject = False
+        results.append(SelfTestResult(alg="ML-DSA-65", operation="REJECT", passed=passed_reject, id="NIST-KAT-MLDSA-REJECT-01"))
 
         return results
 
@@ -1420,28 +1243,20 @@ def _issue(code: str, message: str, criticality: Criticality) -> VerificationIss
     return VerificationIssue(code=code, message=message, criticality=criticality)
 
 
-def _genesis_record_issue(previous_signature: str, genesis_hash: str, public_key_b64: str | None, device_id: str) -> VerificationIssue | None:
-    """Genesis record (dotluku spec "Genesis Anchoring"): a native record whose
-    previous_signature is the canonical base64 of exactly 32 bytes carries
-    SHA-256 of the device's raw Ed25519 public key instead of a 64-byte
-    predecessor signature. That value must match the record's public key, and
-    genesis_hash when present. The key survives DAC reissue."""
-    try:
-        previous = base64.b64decode(previous_signature, validate=True)
-    except (binascii.Error, ValueError):
+def _genesis_record_issue(previous_signature: str, genesis_hash: str, public_key_b64: str | None, device_id: str, first_for_device: bool) -> VerificationIssue | None:
+    """Genesis record (dotluku spec "Genesis Anchoring"): a native record is the
+    Genesis Record iff its previous_signature equals base64(SHA-256(raw 1952-byte
+    ML-DSA-65 public key)) -- identified by that equality, never by length, because
+    every digest link is 32 bytes. Its genesis_hash, when present, must equal it.
+    The device's first record in the archive needs a valid key to be anchorable.
+    The key survives DAC reissue."""
+    anchor = genesis_anchor(public_key_b64)
+    if anchor is None:
+        if first_for_device:
+            return _issue("GENESIS_HASH_MISMATCH", f"Genesis record for device {device_id} cannot be anchored: device public key missing or not a 1952-byte ML-DSA-65 key.", Criticality.CRITICAL)
         return None
-    if len(previous) != 32 or base64.b64encode(previous).decode("ascii") != previous_signature:
+    if previous_signature != anchor:
         return None
-    public_key = b""
-    if public_key_b64:
-        try:
-            public_key = base64.b64decode(public_key_b64, validate=True)
-        except (binascii.Error, ValueError):
-            public_key = b""
-    if len(public_key) != 32:
-        return _issue("GENESIS_HASH_MISMATCH", f"Genesis record for device {device_id} cannot be anchored: device public key missing or invalid.", Criticality.CRITICAL)
-    if hashlib.sha256(public_key).digest() != previous:
-        return _issue("GENESIS_HASH_MISMATCH", f"Genesis record for device {device_id} has previous_signature that does not match the SHA-256 of its public key.", Criticality.CRITICAL)
     if genesis_hash and genesis_hash != previous_signature:
         return _issue("GENESIS_HASH_MISMATCH", f"Genesis record for device {device_id} has genesis_hash that does not match previous_signature.", Criticality.CRITICAL)
     return None
@@ -1480,14 +1295,6 @@ def _record_timestamp(record: dict[str, Any]) -> int | None:
 def _record_counter(record: dict[str, Any]) -> int | None:
     payload = record.get("payload") if isinstance(record.get("payload"), dict) else {}
     return _uint64(payload.get("ctr")) or _uint64(record.get("ctr"))
-
-
-def _record_attestation_id(record: dict[str, Any]) -> str | None:
-    for key in ('id',):
-        value = record.get(key)
-        if isinstance(value, str) and value:
-            return value
-    return None
 
 
 def _is_aux_record_type(record_type: str) -> bool:
@@ -1610,6 +1417,130 @@ def _firmware_slot(source: dict[str, Any]) -> list[str]:
     return [firmware] if isinstance(firmware, str) and firmware else []
 
 
+def _identity_binding_suffix(record: dict[str, Any]) -> list[str]:
+    """Identity Binding Suffix (dotluku "Signature Algorithm Profile"): every device-signed
+    canonical string ends with :{identity.dac_serial}:{identity.slac_serial}:{identity.last_sync_utc},
+    taken from the record's own `identity` object; an absent value is an empty component."""
+    identity = record.get("identity") if isinstance(record.get("identity"), dict) else {}
+    dac_serial = identity.get("dac_serial")
+    slac_serial = identity.get("slac_serial")
+    return [
+        dac_serial if isinstance(dac_serial, str) else "",
+        slac_serial if isinstance(slac_serial, str) else "",
+        _canonical_uint(identity.get("last_sync_utc")),
+    ]
+
+
+_LEGACY_DETACHED_SIGNATURE_FIELDS = ("dac_signature", "heartbeat_signature", "attestation_dac_signature", "attestation_signature", "signature")
+
+
+def _record_alg_issues(
+    record: dict[str, Any],
+    identity: dict[str, Any],
+    record_type: str,
+    public_key: str,
+    location: str,
+) -> list[VerificationIssue]:
+    """dotluku "Signature Algorithm Profile": a device-signed record must declare alg
+    ML-DSA-65, carry a 1952-byte ML-DSA-65 public_key and no legacy detached
+    dac_signature/heartbeat_signature. Anything else (e.g. legacy Ed25519 evidence) is
+    rejected with RECORD_ALG_UNSUPPORTED and never verified through a fallback."""
+    reasons = []
+    alg = record.get("alg")
+    if alg != MLDSA65_ALG:
+        reasons.append(f"declares alg {alg!r}")
+    identity_alg = identity.get("alg")
+    if identity_alg is not None and identity_alg != MLDSA65_ALG:
+        reasons.append(f"declares identity.alg {identity_alg!r}")
+    if decode_mldsa65_public_key(public_key) is None:
+        reasons.append("has a public_key that is not a 1952-byte ML-DSA-65 key")
+    legacy = [f"identity.{name}" for name in _LEGACY_DETACHED_SIGNATURE_FIELDS if identity.get(name)]
+    legacy += [name for name in ("attestation_dac_signature", "heartbeat_signature") if record.get(name)]
+    if legacy:
+        reasons.append(f"carries removed detached signature field(s) {', '.join(legacy)}")
+    if not reasons:
+        return []
+    return [_issue(
+        "RECORD_ALG_UNSUPPORTED",
+        f"Record type {record_type}{location} {'; '.join(reasons)}; only ML-DSA-65 records are accepted.",
+        Criticality.CRITICAL,
+    )]
+
+
+def _device_identity_issues(
+    *,
+    device_id: str,
+    public_key: str,
+    vendor: str | None,
+    identity: dict[str, Any],
+    attestation_chain: str,
+    heartbeat_chain: str,
+    timestamp: int | None,
+    requires_attestation: bool,
+    heartbeat_created: int | None,
+    options: LukuVerifyOptions,
+) -> list[VerificationIssue]:
+    """DAC and SLAC binding of a device-signed record (dotluku "Identity Binding Suffix").
+    The record signature covers identity.dac_serial/slac_serial/last_sync_utc; this checks
+    that the DAC and SLAC chains are valid ML-DSA-65 chains whose leaf keys equal the
+    record's public_key and whose leaf serials equal the bound serials."""
+    issues: list[VerificationIssue] = []
+    dac_serial = identity.get("dac_serial") if isinstance(identity.get("dac_serial"), str) else ""
+    slac_serial = identity.get("slac_serial") if isinstance(identity.get("slac_serial"), str) else ""
+    last_sync_utc = _uint64(identity.get("last_sync_utc"))
+
+    if not attestation_chain:
+        if not options.allow_untrusted_roots:
+            issues.append(_issue("ATTESTATION_CHAIN_MISSING", f"Missing DAC attestation chain for device {device_id}.", Criticality.WARNING))
+            if requires_attestation:
+                issues.append(_issue("ATTESTATION_FAILED", f"Device {device_id} failed DAC attestation: DAC certificate chain missing", Criticality.CRITICAL))
+    elif requires_attestation or dac_serial:
+        result = verify_device_attestation(
+            DeviceAttestationInputs(
+                id=device_id,
+                key=public_key,
+                dac_serial=dac_serial,
+                vendor=vendor,
+                certificate_chain=attestation_chain,
+                trust_profile=options.trust_profile,
+                allow_untrusted_roots=options.allow_untrusted_roots,
+            ),
+            revocation_manager=options.revocation_manager,
+        )
+        if not result.ok:
+            if result.alg_unsupported:
+                issues.append(_issue("RECORD_ALG_UNSUPPORTED", f"Device {device_id} DAC chain is not ML-DSA-65: {result.reason}", Criticality.CRITICAL))
+            issues.append(_issue("ATTESTATION_FAILED", f"Device {device_id} failed DAC attestation: {result.reason}", Criticality.CRITICAL))
+
+    heartbeat_bound = bool(slac_serial) or last_sync_utc is not None
+    if not heartbeat_chain:
+        if heartbeat_bound and not options.allow_untrusted_roots:
+            issues.append(_issue("HEARTBEAT_CHAIN_MISSING", f"Missing SLAC heartbeat chain for device {device_id}.", Criticality.WARNING))
+    elif requires_attestation or heartbeat_bound:
+        if not last_sync_utc:
+            issues.append(_issue("HEARTBEAT_VERIFICATION_FAILED", f"Device {device_id} failed SLAC heartbeat verification: Missing trusted heartbeat timestamp", Criticality.CRITICAL))
+        elif timestamp is not None and last_sync_utc > timestamp:
+            issues.append(_issue("LAST_SYNC_AFTER_RECORD", f"Device {device_id} reports last_sync_utc {last_sync_utc} after record timestamp {timestamp}.", Criticality.CRITICAL))
+        else:
+            result = verify_heartbeat_attestation(
+                HeartbeatAttestationInputs(
+                    id=device_id,
+                    key=public_key,
+                    slac_serial=slac_serial,
+                    certificate_chain=heartbeat_chain,
+                    created=heartbeat_created,
+                    trust_profile=options.trust_profile,
+                    allow_untrusted_roots=options.allow_untrusted_roots,
+                ),
+                revocation_manager=options.revocation_manager,
+            )
+            if not result.ok:
+                if result.alg_unsupported:
+                    issues.append(_issue("RECORD_ALG_UNSUPPORTED", f"Device {device_id} SLAC chain is not ML-DSA-65: {result.reason}", Criticality.CRITICAL))
+                issues.append(_issue("HEARTBEAT_VERIFICATION_FAILED", f"Device {device_id} failed SLAC heartbeat verification: {result.reason}", Criticality.CRITICAL))
+    return issues
+
+
 def _recompute_record_canonical_string(
     record: dict[str, Any],
     record_type: str,
@@ -1645,6 +1576,7 @@ def _recompute_record_canonical_string(
             _canonical_content_string(profile_fields, payload),
             _canonical_numeric_array(payload.get("metrics")),
             str(record.get("previous_signature", "")),
+            *_identity_binding_suffix(record),
         ])
 
     if record_type == "environment":
@@ -1668,6 +1600,7 @@ def _recompute_record_canonical_string(
             *_firmware_slot(payload),
             _canonical_content_string(fields, content_source),
             str(record.get("previous_signature", "")),
+            *_identity_binding_suffix(record),
         ])
 
     if record_type == "biometric":
@@ -1682,6 +1615,7 @@ def _recompute_record_canonical_string(
             _canonical_scalar(payload.get("firmware")),
             _canonical_content_string(_BIOMETRIC_CONTENT_FIELDS, payload),
             str(record.get("previous_signature", "")),
+            *_identity_binding_suffix(record),
         ])
 
     external_identity = record.get("external_identity") if isinstance(record.get("external_identity"), dict) else {}
@@ -1699,6 +1633,7 @@ def _recompute_record_canonical_string(
             *_firmware_slot(record),
             _canonical_content_string(_ATTACHMENT_CONTENT_FIELDS, record),
             external_signature,
+            *_identity_binding_suffix(record),
         ])
 
     if record_type == "location":
@@ -1712,6 +1647,7 @@ def _recompute_record_canonical_string(
             *_firmware_slot(record),
             _canonical_content_string(_LOCATION_CONTENT_FIELDS, record),
             external_signature,
+            *_identity_binding_suffix(record),
         ])
 
     if record_type == "custody":
@@ -1726,6 +1662,7 @@ def _recompute_record_canonical_string(
             *_firmware_slot(record),
             _canonical_content_string(_CUSTODY_CONTENT_FIELDS, payload),
             external_signature,
+            *_identity_binding_suffix(record),
         ])
 
     if record_type == "verification":
@@ -1899,7 +1836,7 @@ def _evaluate_verification_record(
             issues.append(_issue("RECORD_VERIFICATION_COLLECTOR_ATTESTATION_SIGNATURE_MISMATCH", f"verification record {record_id} collector signature/algorithm differs from top-level fields.", Criticality.CRITICAL))
         ca_device_id = str(collector.get("device_id") or "")
         canonical = _recompute_record_canonical_string(record, "verification", block_device_id, block_public_key)
-        if ca_alg != "ED25519" or ca_device_id != block_device_id or not canonical or not block_public_key:
+        if ca_alg != MLDSA65_ALG or ca_device_id != block_device_id or not canonical or not block_public_key:
             collector_verified = False
             issues.append(_issue("RECORD_VERIFICATION_COLLECTOR_ATTESTATION_INVALID", f"verification record {record_id} collector key cannot be established for offline verification.", Criticality.CRITICAL))
         else:
