@@ -1245,7 +1245,7 @@ public enum LukuFile {
             extra: extra
         )
         let manifestRaw = try serializeJSONObject(manifest.jsonObject(), pretty: true)
-        let manifestSig = try detachedSignatureBase64(privateKey: signer.privateKey, payload: Data(manifestRaw.utf8))
+        let manifestSig = try detachedSignatureBase64(secretKey: signer.secretKey, payload: Data(manifestRaw.utf8))
         let sealsRaw = try ArchiveSeals.create(manifest: Data(manifestRaw.utf8), timestamp: Int64(timestamp))
 
         return LukuArchive(
