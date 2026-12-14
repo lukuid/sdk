@@ -425,7 +425,8 @@ final class BleSession: NSObject, CBPeripheralDelegate, LukuDevice {
             networkParticipationEnabled: parsed.info.networkParticipationEnabled,
             lastSync: parsed.info.lastSync,
             counter: parsed.info.counter,
-            syncRequired: parsed.info.syncRequired
+            syncRequired: parsed.info.syncRequired,
+            alg: parsed.info.alg
         )
         
         // Automatic Heartbeat if verified
@@ -535,6 +536,11 @@ final class BleSession: NSObject, CBPeripheralDelegate, LukuDevice {
         let counter = (map["counter"] as? NSNumber)?.uint64Value ?? 0
         let syncRequired = (map["sync_required"] as? Bool) ?? false
 
+        // The device key's registry algorithm (DeviceInfoResponse.alg). Firmware that predates the
+        // field sends none, and its key is always ML-DSA-65.
+        let attestationAlg = (map["alg"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            ?? SignatureAlgorithms.legacyUndeclaredAlgorithmName
+
         let info = DeviceInfo(
             transportId: transportId,
             transport: .ble,
@@ -559,11 +565,11 @@ final class BleSession: NSObject, CBPeripheralDelegate, LukuDevice {
             networkParticipationEnabled: map["network_participation_enabled"] as? Bool ?? false,
             lastSync: lastSync,
             counter: counter,
-            syncRequired: syncRequired
+            syncRequired: syncRequired,
+            alg: attestationAlg
         )
 
         let attestationSig = infoFieldBase64(map["signature"])
-        let attestationAlg = map["attestationAlg"] as? String ?? "ML-DSA-65"
         let attestationPayloadVersion = 1
 
         let attestation = attestationSig.map {

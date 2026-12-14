@@ -46,8 +46,9 @@ public enum Capture {
             .replacingOccurrences(of: "/", with: "_")
     }
 
-    /// Checks a `capture` reply: the record's ML-DSA-65 signature over its canonical string must
-    /// verify with the device key, and with a token the signed canonical string and the payload
+    /// Checks a `capture` reply: the record's signature over its canonical string must verify with
+    /// the device key, using the record's registry `alg` (absent: ML-DSA-65, firmware that predates
+    /// `alg`; not in the registry: RECORD_ALG_UNSUPPORTED), and with a token the signed canonical string and the payload
     /// must both carry it as the nonce. Field-by-field canonical recomputation and certificate
     /// chains are checked when the record is exported or verified as evidence.
     public static func verifyReply(_ reply: Any, publicKey: String, token: String?) throws -> CaptureResult {
@@ -61,9 +62,13 @@ public enum Capture {
         let type = scan != nil ? "scan" : "environment"
         let canonical = record["canonical_string"] as? String ?? ""
         let signature: Data? = (record["signature"] as? Data) ?? (record["signature"] as? String).flatMap { Data(base64Encoded: $0) }
+        let algName = (record["alg"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? SignatureAlgorithms.legacyUndeclaredAlgorithmName
+        guard let alg = SignatureAlgorithms.named(algName) else {
+            throw CaptureError(code: "RECORD_ALG_UNSUPPORTED", message: "The captured record uses algorithm \(algName), which is not in the signature algorithm registry")
+        }
         guard !canonical.isEmpty, let signature,
-              let keyData = LukuMLDSA.decodePublicKey(publicKey),
-              LukuMLDSA.verify(publicKey: keyData, message: Data(canonical.utf8), signature: signature) else {
+              let keyData = alg.decodePublicKey(publicKey),
+              alg.verify(publicKey: keyData, signature: signature, message: Data(canonical.utf8)) else {
             throw CaptureError(code: "RECORD_SIGNATURE_INVALID", message: "The captured record signature does not verify with the device key")
         }
         let nonce = ((record["payload"] as? [String: Any])?["nonce"] as? String) ?? ""

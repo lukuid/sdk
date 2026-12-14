@@ -6,11 +6,15 @@
 #ifndef MLD_CONFIG_H
 #define MLD_CONFIG_H
 
+/* LukuID: multi-level build (ML-DSA-65 and ML-DSA-87), see mldsa_native_multilevel.c.
+ * Level-specific symbols are PQCP_MLDSA_NATIVE_MLDSA65_* and PQCP_MLDSA_NATIVE_MLDSA87_*.
+ * The default level only lets mldsa_native.h be parsed on its own. */
 #ifndef MLD_CONFIG_PARAMETER_SET
 #define MLD_CONFIG_PARAMETER_SET 65
 #endif
 
-#define MLD_CONFIG_NAMESPACE_PREFIX PQCP_MLDSA_NATIVE_MLDSA65
+#define MLD_CONFIG_MULTILEVEL_BUILD
+#define MLD_CONFIG_NAMESPACE_PREFIX PQCP_MLDSA_NATIVE_MLDSA
 #define MLD_CONFIG_NO_SUPERCOP
 
 /* Use standard C library for memory management */

@@ -1313,6 +1313,13 @@ nonisolated struct LukuIDDeviceInfoResponse: @unchecked Sendable {
     set {_uniqueStorage()._autoUpdateEnabled = newValue}
   }
 
+  /// Signature Algorithm Registry name of the device key (e.g. "ML-DSA-65"). Empty from
+  /// firmware that predates this field, whose key is always ML-DSA-65.
+  var alg: String {
+    get {_storage._alg}
+    set {_uniqueStorage()._alg = newValue}
+  }
+
   var unknownFields = SwiftProtobuf.UnknownStorage()
 
   init() {}
@@ -4507,7 +4514,7 @@ nonisolated extension LukuIDCommandRequest: SwiftProtobuf.Message, SwiftProtobuf
 
 nonisolated extension LukuIDDeviceInfoResponse: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   static let protoMessageName: String = _protobuf_package + ".DeviceInfoResponse"
-  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}handshake\0\u{3}uptime_ms\0\u{1}token\0\u{1}battery\0\u{1}voltage\0\u{1}vbus\0\u{1}counter\0\u{3}sync_required\0\u{1}name\0\u{1}id\0\u{1}product\0\u{1}model\0\u{1}firmware\0\u{1}revision\0\u{1}pairing\0\u{3}custom_heartbeat_url\0\u{3}network_participation_enabled\0\u{3}managed_by\0\u{3}attestation_dac_der\0\u{3}attestation_manufacturer_der\0\u{3}attestation_intermediate_der\0\u{3}attestation_root_fingerprint\0\u{3}heartbeat_slac_der\0\u{3}heartbeat_der\0\u{3}heartbeat_intermediate_der\0\u{3}heartbeat_root_fingerprint\0\u{1}signature\0\u{1}key\0\u{3}upload_mode\0\u{3}upload_destination\0\u{3}upload_auth\0\u{3}auto_update_enabled\0")
+  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}handshake\0\u{3}uptime_ms\0\u{1}token\0\u{1}battery\0\u{1}voltage\0\u{1}vbus\0\u{1}counter\0\u{3}sync_required\0\u{1}name\0\u{1}id\0\u{1}product\0\u{1}model\0\u{1}firmware\0\u{1}revision\0\u{1}pairing\0\u{3}custom_heartbeat_url\0\u{3}network_participation_enabled\0\u{3}managed_by\0\u{3}attestation_dac_der\0\u{3}attestation_manufacturer_der\0\u{3}attestation_intermediate_der\0\u{3}attestation_root_fingerprint\0\u{3}heartbeat_slac_der\0\u{3}heartbeat_der\0\u{3}heartbeat_intermediate_der\0\u{3}heartbeat_root_fingerprint\0\u{1}signature\0\u{1}key\0\u{3}upload_mode\0\u{3}upload_destination\0\u{3}upload_auth\0\u{3}auto_update_enabled\0\u{1}alg\0")
 
   fileprivate class _StorageClass {
     var _handshake: String = String()
@@ -4542,6 +4549,7 @@ nonisolated extension LukuIDDeviceInfoResponse: SwiftProtobuf.Message, SwiftProt
     var _uploadDestination: String = String()
     var _uploadAuth: LukuIDUploadAuth = .none
     var _autoUpdateEnabled: Bool = false
+    var _alg: String = String()
 
       // This property is used as the initial default value for new instances of the type.
       // The type itself is protecting the reference to its storage via CoW semantics.
@@ -4584,6 +4592,7 @@ nonisolated extension LukuIDDeviceInfoResponse: SwiftProtobuf.Message, SwiftProt
       _uploadDestination = source._uploadDestination
       _uploadAuth = source._uploadAuth
       _autoUpdateEnabled = source._autoUpdateEnabled
+      _alg = source._alg
     }
   }
 
@@ -4634,6 +4643,7 @@ nonisolated extension LukuIDDeviceInfoResponse: SwiftProtobuf.Message, SwiftProt
         case 30: try { try decoder.decodeSingularStringField(value: &_storage._uploadDestination) }()
         case 31: try { try decoder.decodeSingularEnumField(value: &_storage._uploadAuth) }()
         case 32: try { try decoder.decodeSingularBoolField(value: &_storage._autoUpdateEnabled) }()
+        case 33: try { try decoder.decodeSingularStringField(value: &_storage._alg) }()
         default: break
         }
       }
@@ -4738,6 +4748,9 @@ nonisolated extension LukuIDDeviceInfoResponse: SwiftProtobuf.Message, SwiftProt
       if _storage._autoUpdateEnabled != false {
         try visitor.visitSingularBoolField(value: _storage._autoUpdateEnabled, fieldNumber: 32)
       }
+      if !_storage._alg.isEmpty {
+        try visitor.visitSingularStringField(value: _storage._alg, fieldNumber: 33)
+      }
     }
     try unknownFields.traverse(visitor: &visitor)
   }
@@ -4779,6 +4792,7 @@ nonisolated extension LukuIDDeviceInfoResponse: SwiftProtobuf.Message, SwiftProt
         if _storage._uploadDestination != rhs_storage._uploadDestination {return false}
         if _storage._uploadAuth != rhs_storage._uploadAuth {return false}
         if _storage._autoUpdateEnabled != rhs_storage._autoUpdateEnabled {return false}
+        if _storage._alg != rhs_storage._alg {return false}
         return true
       }
       if !storagesAreEqual {return false}

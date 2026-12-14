@@ -22,7 +22,9 @@ let package = Package(
         .target(
             name: "MLDSANative",
             path: "Sources/MLDSANative",
-            exclude: ["src"],
+            // mldsa_native_multilevel.c compiles the vendored mldsa_native.c once per level
+            // (ML-DSA-65, ML-DSA-87); the vendored file is not compiled on its own.
+            exclude: ["src", "mldsa_native.c"],
             cSettings: [
                 .headerSearchPath("include"),
                 .headerSearchPath("src"),

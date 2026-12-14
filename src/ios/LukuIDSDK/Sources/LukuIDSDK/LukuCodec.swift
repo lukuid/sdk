@@ -397,6 +397,7 @@ final class LukuCodec {
             dict["heartbeat_root_fingerprint"] = info.heartbeatRootFingerprint
             dict["signature"] = info.signature
             dict["key"] = info.key
+            dict["alg"] = info.alg
         case .networkConfig(let config):
             dict["wifi_ssid"] = config.wifiSsid
             dict["wifi_password_set"] = config.wifiPasswordSet

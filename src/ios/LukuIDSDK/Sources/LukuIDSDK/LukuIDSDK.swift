@@ -63,8 +63,7 @@ public final class LukuIDClient: NSObject, CBCentralManagerDelegate {
     public static func selfTest() -> [SelfTestResult] {
         var results: [SelfTestResult] = []
 
-        // LukuID signs and verifies with ML-DSA-65 only (dotluku "Signature Algorithm Profile");
-        // Ed25519 and P-256 are no longer part of the trust model and have no self-test.
+        // Every Signature Algorithm Registry entry (SignatureAlgorithms.swift) and SHA-256.
 
         // 1. SHA-256 (FIPS 180-4 "abc")
         let inputData = "abc".data(using: .utf8)!
@@ -76,32 +75,8 @@ public final class LukuIDClient: NSObject, CBCentralManagerDelegate {
         let passed = hex == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         results.append(SelfTestResult(alg: "SHA-256", operation: "HASH", passed: passed, id: "NIST-KAT-SHA256-01"))
 
-        // 2. ML-DSA-65 (Sign, Verify, Reject): pure mode, empty context
-        var pk = [UInt8](repeating: 0, count: mldsa65PublicKeyBytes)
-        var sk = [UInt8](repeating: 0, count: mldsa65SecretKeyBytes)
-        var seed = [UInt8](repeating: 0, count: mldsaSeedBytes)
-        seed[0] = 1 // Fixed seed for KAT
-        
-        let keyGenResult = mldsa65KeypairInternal(publicKey: &pk, secretKey: &sk, seed: &seed)
-        if keyGenResult == 0 {
-            let msg = [UInt8]("abc".utf8)
-            let badMsg = [UInt8]("abd".utf8)
-            var sig = [UInt8](repeating: 0, count: mldsa65Bytes)
-            var sigLen: Int = 0
-            
-            let signResult = mldsa65Signature(signature: &sig, signatureLength: &sigLen, message: msg, secretKey: &sk)
-            results.append(SelfTestResult(alg: "ML-DSA-65", operation: "SIGN", passed: signResult == 0, id: "NIST-KAT-MLDSA-SIGN-01"))
-            
-            let verifyResult = mldsa65Verify(signature: sig, message: msg, publicKey: pk)
-            results.append(SelfTestResult(alg: "ML-DSA-65", operation: "VERIFY", passed: verifyResult == 0, id: "NIST-KAT-MLDSA-VERIFY-01"))
-            
-            let rejectResult = mldsa65Verify(signature: sig, message: badMsg, publicKey: pk)
-            results.append(SelfTestResult(alg: "ML-DSA-65", operation: "REJECT", passed: rejectResult != 0, id: "NIST-KAT-MLDSA-REJECT-01"))
-        } else {
-            results.append(SelfTestResult(alg: "ML-DSA-65", operation: "SIGN", passed: false, id: "NIST-KAT-MLDSA-SIGN-01"))
-            results.append(SelfTestResult(alg: "ML-DSA-65", operation: "VERIFY", passed: false, id: "NIST-KAT-MLDSA-VERIFY-01"))
-            results.append(SelfTestResult(alg: "ML-DSA-65", operation: "REJECT", passed: false, id: "NIST-KAT-MLDSA-REJECT-01"))
-        }
+        // 2. Known-answer tests of every registry signature algorithm.
+        results.append(contentsOf: SignatureAlgorithms.selfTestResults())
 
         return results
     }

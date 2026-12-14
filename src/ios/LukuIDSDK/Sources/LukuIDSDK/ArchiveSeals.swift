@@ -12,41 +12,45 @@ enum ArchiveSeals {
         Data("LUKUID-ARCHIVE-SEAL-V1\nmanifest_hash_alg=SHA-256\nmanifest_hash=\(manifestHash)\ncreated_at_utc=\(timestamp)".utf8)
     }
 
-    static func create(manifest: Data, timestamp: Int64) throws -> String {
+    /// seals.json with one self seal per algorithm in [algs] (default: the registry default), each
+    /// with a fresh throwaway key: a self seal makes no identity claim.
+    static func create(manifest: Data, timestamp: Int64, algs: [String] = [SignatureAlgorithms.defaultAlgorithmName]) throws -> String {
         guard timestamp >= 0 else { throw error("Archive seal timestamp is negative") }
-        var seed = [UInt8](repeating: 0, count: mldsaSeedBytes)
-        let randomStatus = seed.withUnsafeMutableBytes { bytes in
-            SecRandomCopyBytes(kSecRandomDefault, bytes.count, bytes.baseAddress!)
-        }
-        guard randomStatus == errSecSuccess else { throw error("Secure randomness unavailable for ML-DSA-65 seal") }
-        var publicKey = [UInt8](repeating: 0, count: mldsa65PublicKeyBytes)
-        var secretKey = [UInt8](repeating: 0, count: mldsa65SecretKeyBytes)
-        defer {
-            for index in seed.indices { seed[index] = 0 }
-            for index in secretKey.indices { secretKey[index] = 0 }
-        }
-        guard mldsa65KeypairInternal(publicKey: &publicKey, secretKey: &secretKey, seed: &seed) == 0 else {
-            throw error("ML-DSA-65 key generation failed")
-        }
+        guard !algs.isEmpty else { throw error("At least one self seal algorithm is required") }
         let manifestHash = hash(manifest)
-        var signature = [UInt8](repeating: 0, count: mldsa65Bytes)
-        var signatureLength = 0
-        guard mldsa65Signature(signature: &signature, signatureLength: &signatureLength,
-                               message: [UInt8](payload(manifestHash, timestamp)), secretKey: &secretKey) == 0,
-              signatureLength == mldsa65Bytes else {
-            throw error("ML-DSA-65 archive signing failed")
+        let message = payload(manifestHash, timestamp)
+        var seals: [[String: Any]] = []
+        for name in algs {
+            guard let alg = SignatureAlgorithms.named(name) else { throw error("Self seal algorithm \(name) is not in the signature algorithm registry") }
+            let pair = try alg.generateKeyPair()
+            let signature = try alg.sign(secretKey: pair.secretKey, message: message)
+            seals.append([
+                "type": "self", "alg": alg.name, "created_at_utc": timestamp,
+                "public_key": pair.publicKey.base64EncodedString(),
+                "signature": signature.base64EncodedString()
+            ])
         }
         let object: [String: Any] = [
             "version": 1,
             "manifest_hash": ["alg": "SHA-256", "value": manifestHash],
-            "seals": [[
-                "type": "self", "alg": "ML-DSA-65", "created_at_utc": timestamp,
-                "public_key": Data(publicKey).base64EncodedString(),
-                "signature": Data(signature).base64EncodedString()
-            ]]
+            "seals": seals
         ]
         let encoded = try JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys])
         return String(decoding: encoded, as: UTF8.self)
+    }
+
+    /// Registry algorithm names of the self seals in [raw], in order, without duplicates.
+    static func selfSealAlgorithms(raw: String?) -> [String] {
+        guard let raw,
+              let root = (try? JSONSerialization.jsonObject(with: Data(raw.utf8))) as? [String: Any],
+              let seals = root["seals"] as? [[String: Any]] else { return [] }
+        var names: [String] = []
+        for seal in seals where seal["type"] as? String == "self" {
+            if let alg = SignatureAlgorithms.named(seal["alg"] as? String), !names.contains(alg.name) {
+                names.append(alg.name)
+            }
+        }
+        return names
     }
 
     static func verify(raw: String?, manifest: Data) -> [VerificationIssue] {
@@ -85,16 +89,15 @@ enum ArchiveSeals {
             sharedTimestamp = timestamp
             switch type {
             case "self":
-                guard seal["alg"] as? String == "ML-DSA-65",
-                      let keyString = seal["public_key"] as? String,
-                      let signatureString = seal["signature"] as? String,
-                      let key = Data(base64Encoded: keyString), key.count == mldsa65PublicKeyBytes,
-                      let signature = Data(base64Encoded: signatureString), signature.count == mldsa65Bytes,
-                      key.base64EncodedString() == keyString,
-                      signature.base64EncodedString() == signatureString,
-                      mldsa65Verify(signature: [UInt8](signature), message: [UInt8](payload(expectedHash, timestamp)),
-                                    publicKey: [UInt8](key)) == 0 else {
-                    issues.append(critical("ARCHIVE_SELF_SEAL_INVALID", "A required ML-DSA-65 self seal failed cryptographic verification."))
+                // Each self seal names its registry algorithm; one seals.json may mix algorithms.
+                guard let alg = SignatureAlgorithms.named(seal["alg"] as? String) else {
+                    let declared = (seal["alg"] as? String) ?? "(missing)"
+                    issues.append(critical("ARCHIVE_SELF_SEAL_INVALID", "A self seal uses algorithm \(declared), which is not in the signature algorithm registry."))
+                    continue
+                }
+                guard alg.verifyBase64(publicKeyBase64: seal["public_key"] as? String, signatureBase64: seal["signature"] as? String,
+                                       message: payload(expectedHash, timestamp)) else {
+                    issues.append(critical("ARCHIVE_SELF_SEAL_INVALID", "A required \(alg.name) self seal failed cryptographic verification."))
                     continue
                 }
                 validSelf = true
@@ -115,6 +118,7 @@ enum ArchiveSeals {
                 }
             case "authority":
                 if ["alg", "key_id", "root_fingerprint", "signature"].contains(where: { (seal[$0] as? String)?.isEmpty != false })
+                    || SignatureAlgorithms.named(seal["alg"] as? String) == nil
                     || !(seal["certificate_chain"] is [String]) {
                     issues.append(critical("ARCHIVE_SEALS_MALFORMED", "An authority seal has invalid required fields."))
                 } else {
@@ -124,7 +128,7 @@ enum ArchiveSeals {
                 issues.append(critical("ARCHIVE_SEALS_MALFORMED", "Unknown seal type."))
             }
         }
-        if !validSelf { issues.append(critical("ARCHIVE_SELF_SEAL_MISSING", "The archive has no valid ML-DSA-65 self seal.")) }
+        if !validSelf { issues.append(critical("ARCHIVE_SELF_SEAL_MISSING", "The archive has no valid self seal.")) }
         return issues
     }
 

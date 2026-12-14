@@ -30,6 +30,8 @@ public struct DeviceInfo: @unchecked Sendable {
     public let lastSync: UInt64?
     public let counter: UInt64
     public let syncRequired: Bool
+    /// Signature Algorithm Registry name of the device key (`ML-DSA-65` when the firmware predates `alg`).
+    public let alg: String
     
         public init(transportId: String,
                     transport: TransportType,
@@ -54,7 +56,8 @@ public struct DeviceInfo: @unchecked Sendable {
                     networkParticipationEnabled: Bool = false,
                     lastSync: UInt64? = nil,
                     counter: UInt64 = 0,
-                    syncRequired: Bool = false) {
+                    syncRequired: Bool = false,
+                    alg: String = SignatureAlgorithms.legacyUndeclaredAlgorithmName) {
             self.transportId = transportId
             self.transport = transport
             self.name = name
@@ -79,6 +82,7 @@ public struct DeviceInfo: @unchecked Sendable {
             self.lastSync = lastSync
             self.counter = counter
             self.syncRequired = syncRequired
+            self.alg = alg
         }
     }
     

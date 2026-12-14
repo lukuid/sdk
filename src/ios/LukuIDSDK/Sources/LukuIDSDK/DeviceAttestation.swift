@@ -202,16 +202,18 @@ private let TRUSTED_ROOT_CERTS_PEM = [
     """
 ]
 
-/// The hard-pinned LukuID offline ML-DSA-65 root(s).
+/// The hard-pinned LukuID offline root(s).
 let pinnedRootCertificates: [SecCertificate] = TRUSTED_ROOT_CERTS_PEM.flatMap { parsePEMChain($0) }
 
 private func trustFailure(_ id: String, _ reason: String) -> Result<Void, DeviceTrustError> {
     .failure(DeviceTrustError(id: id, reason: reason, attemptedKeyIds: []))
 }
 
-/// Verifies a device `info` attestation: the ML-DSA-65 device signature over "{device_id}:{public_key}"
-/// (or the record binding payload), a valid ML-DSA-65 DAC chain to the pinned root, and a DAC leaf whose
-/// public key is the device key. There is no fallback to any other key or algorithm.
+/// Verifies a device `info` attestation: the device signature over "{device_id}:{public_key}" (or the
+/// record binding payload) with the device key's registry algorithm (`attestationAlg`, exact name; nil
+/// or empty: the DAC leaf key's algorithm), a valid registry-algorithm DAC chain to the pinned root,
+/// and a DAC leaf whose key is the device key of that same algorithm. There is no fallback to any
+/// other key or algorithm.
 func verifyDeviceAttestation(
     _ inputs: DeviceAttestationInputs,
     revocationManager: RevocationManager? = nil,
@@ -220,18 +222,25 @@ func verifyDeviceAttestation(
     if inputs.attestationSig.isEmpty {
         return trustFailure(inputs.id, "attestationSig missing")
     }
-    guard let signatureData = LukuMLDSA.decodeBase64Strict(inputs.attestationSig) else {
+    guard let signatureData = SignatureAlgorithms.decodeBase64Strict(inputs.attestationSig) else {
         return trustFailure(inputs.id, "attestationSig is not valid base64")
     }
-    if let algorithm = inputs.attestationAlg, !algorithm.isEmpty,
-       algorithm.caseInsensitiveCompare(LukuMLDSA.alg) != .orderedSame {
-        return trustFailure(inputs.id, "Unsupported attestation algorithm \(algorithm); only ML-DSA-65 is accepted")
+    var declared: SignatureAlgorithm?
+    if let algorithm = inputs.attestationAlg, !algorithm.isEmpty {
+        guard let entry = SignatureAlgorithms.named(algorithm) else {
+            return trustFailure(inputs.id, "RECORD_ALG_UNSUPPORTED: Unsupported attestation algorithm \(algorithm); only \(SignatureAlgorithms.namesDescription) are accepted")
+        }
+        declared = entry
     }
-    guard signatureData.count == LukuMLDSA.signatureBytes else {
-        return trustFailure(inputs.id, "attestationSig is not a 3309-byte ML-DSA-65 signature")
+    if let declared {
+        guard signatureData.count == declared.signatureBytes else {
+            return trustFailure(inputs.id, "attestationSig is not a \(declared.signatureBytes)-byte \(declared.name) signature")
+        }
+    } else if !SignatureAlgorithms.all.contains(where: { $0.signatureBytes == signatureData.count }) {
+        return trustFailure(inputs.id, "attestationSig is not a signature of a registry algorithm")
     }
-    guard let devicePublicKey = LukuMLDSA.decodePublicKey(inputs.key) else {
-        return trustFailure(inputs.id, "Device public key is not a 1952-byte ML-DSA-65 key")
+    guard SignatureAlgorithms.isRegistryPublicKey(inputs.key, alg: declared) else {
+        return trustFailure(inputs.id, declared.map { "Device public key is not a \($0.publicKeyBytes)-byte \($0.name) key" } ?? "Device public key is not a key of a registry algorithm")
     }
     guard let chainPEM = inputs.certificateChain, !chainPEM.isEmpty else {
         return trustFailure(inputs.id, "DAC certificate chain missing")
@@ -245,10 +254,17 @@ func verifyDeviceAttestation(
         validityAnchor: .dacNotBeforePlusGrace,
         trustedRoots: trustedRoots
     )
-    guard chainResult.ok, let leaf = chainResult.certificates.first else {
+    guard chainResult.ok, let leaf = chainResult.certificates.first, let leafCertificate = registryCertificate(leaf) else {
         return trustFailure(inputs.id, chainResult.reason ?? "Invalid certificate chain")
     }
-    guard publicKeyMatchesCertificateLeaf(leaf, publicKeyBase64: inputs.key) else {
+    let alg = declared ?? leafCertificate.keyAlgorithm
+    guard leafCertificate.keyAlgorithm == alg else {
+        return trustFailure(inputs.id, "RECORD_ALG_UNSUPPORTED: DAC leaf key is \(leafCertificate.keyAlgorithm.name), not the declared device algorithm \(alg.name)")
+    }
+    guard let devicePublicKey = alg.decodePublicKey(inputs.key), signatureData.count == alg.signatureBytes else {
+        return trustFailure(inputs.id, "Device key or attestationSig is not of the DAC leaf algorithm \(alg.name)")
+    }
+    guard leafCertificate.publicKey == devicePublicKey else {
         return trustFailure(inputs.id, "DAC leaf public key does not match the device public key")
     }
     if let vendor = inputs.vendor, !certificateSubjectValues(leaf).contains(vendor) {
@@ -263,18 +279,22 @@ func verifyDeviceAttestation(
             "\(inputs.id):\(inputs.key)"
         ]))
     for payloadString in payloadStrings {
-        if LukuMLDSA.verify(publicKey: devicePublicKey, message: Data(payloadString.utf8), signature: signatureData) {
+        if alg.verify(publicKey: devicePublicKey, signature: signatureData, message: Data(payloadString.utf8)) {
             return .success(())
         }
     }
     return trustFailure(inputs.id, "Attestation verification failed")
 }
 
-/// dotluku "Identity Binding Suffix", DAC side: a valid ML-DSA-65 DAC chain (evaluated at the DAC
-/// anchor), a DAC leaf whose public key equals the record public_key, and a DAC serial equal to the
-/// bound identity.dac_serial. Replaces the removed detached dac_signature.
+/// dotluku "Identity Binding Suffix", DAC side: a valid registry-algorithm DAC chain (evaluated at
+/// the DAC anchor), a DAC leaf whose key algorithm is the record `alg` ([alg]; nil: the leaf's own,
+/// used when the record alg is not in the registry and is already rejected) and whose public key
+/// equals the record public_key, and a DAC serial equal to the bound identity.dac_serial. Replaces
+/// the removed detached dac_signature. A reason starting `RECORD_ALG_UNSUPPORTED:` is an algorithm
+/// mismatch.
 func verifyDACBinding(
     publicKeyBase64: String,
+    alg: String? = nil,
     dacSerial: String?,
     certificateChain: String,
     vendor: String?,
@@ -283,8 +303,9 @@ func verifyDACBinding(
     trustedRoots: [SecCertificate] = pinnedRootCertificates
 ) -> Result<Void, DeviceTrustError> {
     let id = ""
-    guard LukuMLDSA.decodePublicKey(publicKeyBase64) != nil else {
-        return trustFailure(id, "record public_key is not a 1952-byte ML-DSA-65 key")
+    let declared = SignatureAlgorithms.named(alg)
+    guard SignatureAlgorithms.isRegistryPublicKey(publicKeyBase64, alg: declared) else {
+        return trustFailure(id, declared.map { "record public_key is not a \($0.publicKeyBytes)-byte \($0.name) key" } ?? "record public_key is not a key of a registry algorithm")
     }
     guard let dacSerial, !dacSerial.isEmpty else {
         return trustFailure(id, "record does not bind a DAC serial (identity.dac_serial)")
@@ -295,6 +316,9 @@ func verifyDACBinding(
     )
     guard chainResult.ok, let leaf = chainResult.certificates.first else {
         return trustFailure(id, chainResult.reason ?? "Invalid certificate chain")
+    }
+    if let failure = leafAlgorithmMismatch(leaf, declared: declared, role: "DAC") {
+        return trustFailure(id, failure)
     }
     guard publicKeyMatchesCertificateLeaf(leaf, publicKeyBase64: publicKeyBase64) else {
         return trustFailure(id, "DAC leaf public key does not match the record public_key")
@@ -308,11 +332,13 @@ func verifyDACBinding(
     return .success(())
 }
 
-/// dotluku "Identity Binding Suffix", heartbeat side: a valid ML-DSA-65 SLAC chain, a SLAC leaf whose
-/// public key equals the record public_key, and a SLAC serial equal to identity.slac_serial.
-/// [created] is the record time for the chain validity window (nil skips it).
+/// dotluku "Identity Binding Suffix", heartbeat side: a valid registry-algorithm SLAC chain, a SLAC
+/// leaf whose key algorithm is the record `alg` ([alg], as for the DAC) and whose public key equals
+/// the record public_key, and a SLAC serial equal to identity.slac_serial. [created] is the record
+/// time for the chain validity window (nil skips it).
 func verifySLACBinding(
     publicKeyBase64: String,
+    alg: String? = nil,
     slacSerial: String?,
     certificateChain: String,
     created: Int64?,
@@ -321,8 +347,9 @@ func verifySLACBinding(
     trustedRoots: [SecCertificate] = pinnedRootCertificates
 ) -> Result<Void, DeviceTrustError> {
     let id = ""
-    guard LukuMLDSA.decodePublicKey(publicKeyBase64) != nil else {
-        return trustFailure(id, "record public_key is not a 1952-byte ML-DSA-65 key")
+    let declared = SignatureAlgorithms.named(alg)
+    guard SignatureAlgorithms.isRegistryPublicKey(publicKeyBase64, alg: declared) else {
+        return trustFailure(id, declared.map { "record public_key is not a \($0.publicKeyBytes)-byte \($0.name) key" } ?? "record public_key is not a key of a registry algorithm")
     }
     guard let slacSerial, !slacSerial.isEmpty else {
         return trustFailure(id, "record does not bind a SLAC serial (identity.slac_serial)")
@@ -333,6 +360,9 @@ func verifySLACBinding(
     )
     guard chainResult.ok, let leaf = chainResult.certificates.first else {
         return trustFailure(id, chainResult.reason ?? "Invalid certificate chain")
+    }
+    if let failure = leafAlgorithmMismatch(leaf, declared: declared, role: "SLAC") {
+        return trustFailure(id, failure)
     }
     guard publicKeyMatchesCertificateLeaf(leaf, publicKeyBase64: publicKeyBase64) else {
         return trustFailure(id, "SLAC leaf public key does not match the record public_key")
@@ -350,19 +380,15 @@ func certificateSerialHex(_ certificate: SecCertificate) -> String? {
     return algorithms.serialNumber.map { String(format: "%02x", $0) }.joined()
 }
 
-/// The raw 1952-byte key of an ML-DSA-65 certificate whose key and signature are both ML-DSA-65
-/// with absent parameters (RFC 9881), else nil.
-func mldsa65CertificatePublicKey(_ certificate: SecCertificate) -> Data? {
-    guard let data = SecCertificateCopyData(certificate) as Data?,
-          let algorithms = try? ASN1Parser.extractCertificateAlgorithms(data),
-          algorithms.signatureAlgorithm == LukuMLDSA.algorithmIdentifierDER,
-          algorithms.tbsSignatureAlgorithm == LukuMLDSA.algorithmIdentifierDER,
-          algorithms.publicKeyAlgorithm == LukuMLDSA.algorithmIdentifierDER,
-          algorithms.publicKeyUnusedBits == 0,
-          algorithms.publicKey.count == LukuMLDSA.publicKeyBytes else {
-        return nil
+/// `RECORD_ALG_UNSUPPORTED: ...` when the leaf key algorithm is not [declared], else nil.
+private func leafAlgorithmMismatch(_ leaf: SecCertificate, declared: SignatureAlgorithm?, role: String) -> String? {
+    guard let leafCertificate = registryCertificate(leaf) else {
+        return "RECORD_ALG_UNSUPPORTED: \(role) leaf key is not a registry algorithm"
     }
-    return algorithms.publicKey
+    if let declared, leafCertificate.keyAlgorithm != declared {
+        return "RECORD_ALG_UNSUPPORTED: \(role) leaf key is \(leafCertificate.keyAlgorithm.name), not the declared device algorithm \(declared.name)"
+    }
+    return nil
 }
 
 private var certValidationCache: [String: CertificateChainValidationResult] = [:]
@@ -423,9 +449,10 @@ func validateCertificateChainInner(
         return CertificateChainValidationResult(ok: false, reason: "Invalid certificate chain", certificates: [])
     }
 
-    // dotluku "Signature Algorithm Profile": every certificate carries an ML-DSA-65 key and signature.
-    for (index, cert) in certs.enumerated() where mldsa65CertificatePublicKey(cert) == nil {
-        return CertificateChainValidationResult(ok: false, reason: "Certificate at level \(index) is not ML-DSA-65 (key and signature must use OID \(LukuMLDSA.oid))", certificates: [])
+    // dotluku "Signature Algorithms": every certificate's key and signature algorithm are registry
+    // algorithms (they may differ per level; a signature algorithm is its issuer key's).
+    for (index, cert) in certs.enumerated() where registryCertificate(cert) == nil {
+        return CertificateChainValidationResult(ok: false, reason: "RECORD_ALG_UNSUPPORTED: Certificate at level \(index) does not use a registry signature algorithm (\(SignatureAlgorithms.namesDescription)) for its key and signature", certificates: [])
     }
 
     let requiredOU: String
@@ -455,13 +482,13 @@ func validateCertificateChainInner(
         let current = certs[i]
         var verified = false
         if i + 1 < certs.count {
-            if let issuerKey = mldsa65CertificatePublicKey(certs[i + 1]) {
-                verified = verifyCertificateSignature(current, issuerPublicKey: issuerKey)
+            if let issuer = registryCertificate(certs[i + 1]) {
+                verified = verifyCertificateSignature(current, issuer: issuer)
             }
         } else {
             verified = trustedRoots.contains { root in
-                guard let rootKey = mldsa65CertificatePublicKey(root) else { return false }
-                return verifyCertificateSignature(current, issuerPublicKey: rootKey)
+                guard let rootCertificate = registryCertificate(root) else { return false }
+                return verifyCertificateSignature(current, issuer: rootCertificate)
             }
         }
 
@@ -506,36 +533,40 @@ func validateCertificateChainInner(
     return CertificateChainValidationResult(ok: true, reason: nil, certificates: certs)
 }
 
-/// ML-DSA-65 only: the certificate's TBS is verified with the issuer's raw ML-DSA-65 key.
-private func verifyCertificateSignature(_ certificate: SecCertificate, issuerPublicKey: Data) -> Bool {
-    guard let certData = SecCertificateCopyData(certificate) as Data?,
-          let algorithms = try? ASN1Parser.extractCertificateAlgorithms(certData),
-          algorithms.signatureAlgorithm == LukuMLDSA.algorithmIdentifierDER,
+/// The certificate's TBS verified with the issuer key's registry algorithm; the certificate's
+/// signatureAlgorithm must be exactly that algorithm.
+private func verifyCertificateSignature(_ certificate: SecCertificate, issuer: RegistryCertificate) -> Bool {
+    guard let subject = registryCertificate(certificate),
+          subject.signatureAlgorithm == issuer.keyAlgorithm,
+          let certData = SecCertificateCopyData(certificate) as Data?,
           let fields = try? ASN1Parser.extractCertificateFields(certData) else {
         return false
     }
-    return LukuMLDSA.verify(publicKey: issuerPublicKey, message: Data(fields.tbs), signature: Data(fields.signature))
+    return issuer.keyAlgorithm.verify(publicKey: issuer.publicKey, signature: Data(fields.signature), message: Data(fields.tbs))
 }
 
-/// True when the certificate's ML-DSA-65 public key equals the raw key in [publicKeyBase64].
+/// True when the certificate's registry-algorithm public key equals the raw key in [publicKeyBase64].
 func publicKeyMatchesCertificateLeaf(_ certificate: SecCertificate, publicKeyBase64: String) -> Bool {
-    guard let expected = LukuMLDSA.decodePublicKey(publicKeyBase64),
-          let actual = mldsa65CertificatePublicKey(certificate) else {
+    guard let actual = registryCertificate(certificate),
+          let expected = actual.keyAlgorithm.decodePublicKey(publicKeyBase64) else {
         return false
     }
-    return actual == expected
+    return actual.publicKey == expected
 }
 
+/// An authority signature (e.g. the signed CRL) verified with the certificate key's registry algorithm.
 func verifyPayloadSignatureWithCertificate(
     _ certificate: SecCertificate,
     signatureBase64: String,
     payload: String
 ) -> Result<Void, DeviceTrustError> {
-    guard let signature = LukuMLDSA.decodeBase64Strict(signatureBase64),
-          let publicKey = mldsa65CertificatePublicKey(certificate) else {
-        return trustFailure("", "signature is not valid base64")
+    guard let authority = registryCertificate(certificate) else {
+        return trustFailure("", "RECORD_ALG_UNSUPPORTED: authority certificate key is not a registry signature algorithm")
     }
-    if LukuMLDSA.verify(publicKey: publicKey, message: Data(payload.utf8), signature: signature) {
+    guard let signature = authority.keyAlgorithm.decodeSignature(signatureBase64) else {
+        return trustFailure("", "Signature is not a \(authority.keyAlgorithm.signatureBytes)-byte \(authority.keyAlgorithm.name) signature")
+    }
+    if authority.keyAlgorithm.verify(publicKey: authority.publicKey, signature: signature, message: Data(payload.utf8)) {
         return .success(())
     }
     return trustFailure("", "Signature verification failed against certificate public key")
@@ -587,19 +618,19 @@ func verifyExternalIdentity(_ inputs: ExternalIdentityInputs, revocationManager:
     }
     if lukuRoot {
         // Lukuroot exception: only for a leaf carrying the LukuID external-identity OID (unless the
-        // auditor listed the root), and the whole chain under the LukuID root is ML-DSA-65.
+        // auditor listed the root), and the whole chain under the LukuID root uses registry algorithms.
         guard explicitlyTrusted || certificateHasOID(certs[0], oid: "1.3.6.1.4.1.65432.1.4") else {
             return trustFailure(inputs.endorserID, "Root fingerprint \(actualRootFingerprint) is not in the trusted list")
         }
         for (index, cert) in certs.enumerated() {
             let issuer = index + 1 < certs.count ? certs[index + 1] : cert
-            guard mldsa65CertificatePublicKey(cert) != nil, let issuerKey = mldsa65CertificatePublicKey(issuer),
-                  verifyCertificateSignature(cert, issuerPublicKey: issuerKey) else {
-                return trustFailure(inputs.endorserID, "External identity certificate at level \(index) is not a valid ML-DSA-65 certificate")
+            guard let issuerCertificate = registryCertificate(issuer),
+                  verifyCertificateSignature(cert, issuer: issuerCertificate) else {
+                return trustFailure(inputs.endorserID, "External identity certificate at level \(index) is not a valid registry-algorithm certificate")
             }
         }
-        guard let leafKey = mldsa65CertificatePublicKey(certs[0]),
-              LukuMLDSA.verify(publicKey: leafKey, message: payload, signature: signature) else {
+        guard let leaf = registryCertificate(certs[0]),
+              leaf.keyAlgorithm.verify(publicKey: leaf.publicKey, signature: signature, message: payload) else {
             return trustFailure(inputs.endorserID, "External identity signature verification failed")
         }
         return .success(())
@@ -621,8 +652,8 @@ func verifyExternalIdentity(_ inputs: ExternalIdentityInputs, revocationManager:
 /// Third-party external identities only: the algorithm comes from the certificate key, never from
 /// the signature length. LukuID evidence never uses this path.
 private func verifyThirdPartySignature(signature: Data, payload: Data, certificate: SecCertificate) -> Bool {
-    if let mldsaKey = mldsa65CertificatePublicKey(certificate) {
-        return LukuMLDSA.verify(publicKey: mldsaKey, message: payload, signature: signature)
+    if let registry = registryCertificate(certificate) {
+        return registry.keyAlgorithm.verify(publicKey: registry.publicKey, signature: signature, message: payload)
     }
     guard let certData = SecCertificateCopyData(certificate) as Data?,
           let algorithms = try? ASN1Parser.extractCertificateAlgorithms(certData) else { return false }

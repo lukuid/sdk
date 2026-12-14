@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import CryptoKit
 import Foundation
+import Security
 #if canImport(CoreGraphics)
 import CoreGraphics
 #endif
@@ -13,6 +14,9 @@ public struct LukuParseResult: Sendable {
     public let verified: Bool
     public let items: [LukuItemResult]
     public let issues: [VerificationIssue]
+    /// Registry algorithms named by the archive's self seals, in order, without duplicates (for
+    /// display; whether they verified is in [issues]).
+    public let sealAlgorithms: [String]
 }
 
 public struct LukuItemResult: Sendable {
@@ -253,6 +257,9 @@ public struct LukuVerifyOptions: Sendable {
     public let requireContinuity: Bool
     public let attachments: [String: Data]?
     public let revocationManager: RevocationManager?
+    /// TEST ONLY: DER root certificates trusted in addition to the pinned LukuID roots (e.g. the
+    /// throwaway root of samples/dotluku/mixed-alg). Never set this from untrusted input.
+    public let trustedRoots: [Data]
 
     public init(allowUntrustedRoots: Bool = false,
                 skipCertificateTemporalChecks: Bool = false,
@@ -261,7 +268,8 @@ public struct LukuVerifyOptions: Sendable {
                 policy: LukuPolicy? = nil,
                 requireContinuity: Bool = false,
                 attachments: [String: Data]? = nil,
-                revocationManager: RevocationManager? = nil) {
+                revocationManager: RevocationManager? = nil,
+                trustedRoots: [Data] = []) {
         self.allowUntrustedRoots = allowUntrustedRoots
         self.skipCertificateTemporalChecks = skipCertificateTemporalChecks
         self.trustedExternalFingerprints = trustedExternalFingerprints
@@ -270,6 +278,12 @@ public struct LukuVerifyOptions: Sendable {
         self.requireContinuity = requireContinuity
         self.attachments = attachments
         self.revocationManager = revocationManager
+        self.trustedRoots = trustedRoots
+    }
+
+    /// The pinned LukuID roots plus [trustedRoots].
+    var rootCertificates: [SecCertificate] {
+        pinnedRootCertificates + trustedRoots.compactMap { SecCertificateCreateWithData(nil, $0 as CFData) }
     }
 }
 
@@ -291,24 +305,42 @@ public struct LukuExportOptions: Sendable {
     }
 }
 
-/// The exporter key that signs `manifest.sig`: a raw ML-DSA-65 secret key (mldsa-native encoding,
-/// 4032 bytes) and the standard base64 of its raw 1952-byte public key (dotluku "manifest.sig").
+/// The exporter key that signs `manifest.sig` (dotluku "manifest.sig"): its registry algorithm
+/// `alg`, its raw secret key (mldsa-native encoding) and the standard base64 of its raw public key.
+/// Exports publish `exporter_alg` = `alg` and `exporter_public_key`.
 public struct LukuSigner {
+    public let alg: String
     public let secretKey: Data
     public let publicKeyBase64: String
 
-    public init(secretKey: Data, publicKeyBase64: String) throws {
-        guard secretKey.count == mldsa65SecretKeyBytes, LukuMLDSA.decodePublicKey(publicKeyBase64) != nil else {
-            throw NSError(domain: "lukuid", code: -96, userInfo: [NSLocalizedDescriptionKey: "exporter key must be an ML-DSA-65 key pair (4032-byte secret key, base64 raw 1952-byte public key)"])
+    /// [alg] defaults to ML-DSA-65, the algorithm of exporter keys created before `alg` existed.
+    public init(secretKey: Data, publicKeyBase64: String, alg: String = SignatureAlgorithms.legacyUndeclaredAlgorithmName) throws {
+        guard let entry = SignatureAlgorithms.named(alg) else {
+            throw NSError(domain: "lukuid", code: -96, userInfo: [NSLocalizedDescriptionKey: "exporter algorithm \(alg) is not in the signature algorithm registry"])
         }
+        guard secretKey.count == entry.secretKeyBytes, entry.decodePublicKey(publicKeyBase64) != nil else {
+            throw NSError(domain: "lukuid", code: -96, userInfo: [NSLocalizedDescriptionKey: "exporter key must be an \(entry.name) key pair (\(entry.secretKeyBytes)-byte secret key, base64 raw \(entry.publicKeyBytes)-byte public key)"])
+        }
+        self.alg = entry.name
         self.secretKey = secretKey
         self.publicKeyBase64 = publicKeyBase64
     }
 
-    /// A fresh ML-DSA-65 exporter key.
-    public static func generate() throws -> LukuSigner {
-        let pair = try LukuMLDSA.generateKeyPair()
-        return try LukuSigner(secretKey: pair.secretKey, publicKeyBase64: pair.publicKey.base64EncodedString())
+    /// A fresh exporter key of [alg] (default: the registry default).
+    public static func generate(alg: String = SignatureAlgorithms.defaultAlgorithmName) throws -> LukuSigner {
+        guard let entry = SignatureAlgorithms.named(alg) else {
+            throw NSError(domain: "lukuid", code: -96, userInfo: [NSLocalizedDescriptionKey: "exporter algorithm \(alg) is not in the signature algorithm registry"])
+        }
+        let pair = try entry.generateKeyPair()
+        return try LukuSigner(secretKey: pair.secretKey, publicKeyBase64: pair.publicKey.base64EncodedString(), alg: entry.name)
+    }
+
+    /// Signs [payload] with this key's algorithm; base64 of the raw signature.
+    func signBase64(_ payload: Data) throws -> String {
+        guard let entry = SignatureAlgorithms.named(alg) else {
+            throw NSError(domain: "lukuid", code: -96, userInfo: [NSLocalizedDescriptionKey: "exporter algorithm \(alg) is not in the signature algorithm registry"])
+        }
+        return try entry.sign(secretKey: secretKey, message: payload).base64EncodedString()
     }
 }
 
@@ -440,11 +472,15 @@ public final class LukuArchive {
         let exporterAlg = manifest.extra["exporter_alg"] as? String
         if manifestSig.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             issues.append(issue("MANIFEST_SIGNATURE_MISSING", "The manifest.sig file is empty or missing.", .critical))
+        } else if manifest.extra["exporter_alg"] != nil && SignatureAlgorithms.named(exporterAlg) == nil {
+            issues.append(issue("RECORD_ALG_UNSUPPORTED", "manifest.json exporter_alg \(exporterAlg ?? "(not a string)") is not in the signature algorithm registry; manifest.sig cannot be verified.", .critical))
         } else if exporterPublicKey == nil || exporterPublicKey?.isEmpty == true {
             issues.append(issue("EXPORTER_KEY_MISSING", "Archive does not publish an exporter_public_key; manifest/block signatures cannot be checked offline.", .warning))
-        } else if (manifest.extra["exporter_alg"] != nil && exporterAlg != LukuMLDSA.alg) || LukuMLDSA.decodePublicKey(exporterPublicKey) == nil {
-            issues.append(issue("RECORD_ALG_UNSUPPORTED", "The manifest exporter key is not ML-DSA-65 (exporter_alg \(exporterAlg ?? "absent")); legacy exporter signatures are not accepted.", .critical))
-        } else if !verifyDetachedSignature(publicKeyBase64: exporterPublicKey ?? "", payload: Data(manifestRaw.utf8), signatureBase64: manifestSig) {
+        } else if exporterAlg == nil {
+            issues.append(issue("RECORD_ALG_UNSUPPORTED", "manifest.json publishes exporter_public_key without exporter_alg; manifest.sig cannot be verified.", .critical))
+        } else if SignatureAlgorithms.named(exporterAlg)?.decodePublicKey(exporterPublicKey) == nil {
+            issues.append(issue("RECORD_ALG_UNSUPPORTED", "manifest.json exporter_public_key is not a raw \(exporterAlg ?? "") public key; manifest.sig cannot be verified.", .critical))
+        } else if !verifyDetachedSignature(alg: exporterAlg, publicKeyBase64: exporterPublicKey ?? "", payload: Data(manifestRaw.utf8), signatureBase64: manifestSig) {
             issues.append(issue("MANIFEST_SIGNATURE_INVALID", "The manifest signature does not verify against the exporter key.", .critical))
         }
 
@@ -497,6 +533,7 @@ public final class LukuArchive {
 
         let policy = options.policy ?? manifestPolicy(manifest)
         let continuityTypes = Set(["environment"])
+        let roots = options.rootCertificates
 
         for block in blocks {
             // Device -> Signature Digest Link of its last native record.
@@ -588,10 +625,12 @@ public final class LukuArchive {
                     }
                 }
 
-                // dotluku "Signature Algorithm Profile": ML-DSA-65 only. Legacy Ed25519/ECDSA records and
-                // records carrying the removed detached DAC/heartbeat signatures are rejected, not verified.
+                // dotluku "Signature Algorithms": the record's `alg` must be a registry algorithm matching its
+                // key and signature. Legacy Ed25519/ECDSA records and records carrying the removed detached
+                // DAC/heartbeat signatures are rejected, not verified.
+                let recordAlg = record["alg"] as? String
                 var algUnsupported = false
-                if !skipsDeviceSignature, let algIssue = recordAlgorithmIssue(record, identity: identity, publicKey: publicKey, recordType: recordType, location: " on device \(deviceID)") {
+                if !skipsDeviceSignature, let algIssue = recordAlgorithmIssue(record, identity: identity, publicKey: publicKey, signature: signature, recordType: recordType, location: " on device \(deviceID)") {
                     issues.append(algIssue)
                     algUnsupported = true
                 }
@@ -621,7 +660,10 @@ public final class LukuArchive {
                             issues.append(issue("ATTESTATION_FAILED", "Device \(deviceID) failed DAC attestation: record does not bind a DAC serial (identity.dac_serial)", .critical))
                         }
                     } else if requiresDeviceAttestation || !dacSerial.isEmpty {
-                        if case .failure(let error) = verifyDACBinding(publicKeyBase64: publicKey, dacSerial: dacSerial, certificateChain: attestationChain, vendor: vendor, trustProfile: options.trustProfile, revocationManager: options.revocationManager) {
+                        if case .failure(let error) = verifyDACBinding(publicKeyBase64: publicKey, alg: recordAlg, dacSerial: dacSerial, certificateChain: attestationChain, vendor: vendor, trustProfile: options.trustProfile, revocationManager: options.revocationManager, trustedRoots: roots) {
+                            if error.reason.hasPrefix("RECORD_ALG_UNSUPPORTED") {
+                                issues.append(issue("RECORD_ALG_UNSUPPORTED", "Device \(deviceID) DAC chain does not match the registry or the record alg: \(error.reason)", .critical))
+                            }
                             issues.append(issue("ATTESTATION_FAILED", "Device \(deviceID) failed DAC attestation: \(error.reason)", .critical))
                         }
                     }
@@ -638,7 +680,10 @@ public final class LukuArchive {
                     let recordTime = recordTimestamp(from: record).map { Int64($0) }
 
                     if !heartbeatChain.isEmpty && !slacSerial.isEmpty {
-                        if case .failure(let error) = verifySLACBinding(publicKeyBase64: publicKey, slacSerial: slacSerial, certificateChain: heartbeatChain, created: nil, trustProfile: options.trustProfile, revocationManager: options.revocationManager) {
+                        if case .failure(let error) = verifySLACBinding(publicKeyBase64: publicKey, alg: recordAlg, slacSerial: slacSerial, certificateChain: heartbeatChain, created: nil, trustProfile: options.trustProfile, revocationManager: options.revocationManager, trustedRoots: roots) {
+                            if error.reason.hasPrefix("RECORD_ALG_UNSUPPORTED") {
+                                issues.append(issue("RECORD_ALG_UNSUPPORTED", "Device \(deviceID) SLAC chain does not match the registry or the record alg: \(error.reason)", .critical))
+                            }
                             issues.append(issue("HEARTBEAT_VERIFICATION_FAILED", "Device \(deviceID) failed SLAC heartbeat verification: \(error.reason)", .critical))
                         } else if lastSyncUtc == nil || lastSyncUtc! <= 0 {
                             issues.append(issue("HEARTBEAT_VERIFICATION_FAILED", "Device \(deviceID) failed SLAC heartbeat verification: Missing trusted heartbeat timestamp", .critical))
@@ -659,14 +704,14 @@ public final class LukuArchive {
                 } else if signature.isEmpty {
                     issues.append(issue("RECORD_SIGNATURE_MISSING", "Record type \(recordType) on device \(deviceID) is missing a signature.", isCompatAttachment ? .warning : .critical))
                 } else if algUnsupported {
-                    // Already rejected as RECORD_ALG_UNSUPPORTED: a non-ML-DSA-65 signature is never checked.
-                } else if !verifyDetachedSignature(publicKeyBase64: publicKey, payload: Data(canonicalString.utf8), signatureBase64: signature) {
+                    // Already rejected as RECORD_ALG_UNSUPPORTED: a signature of an unknown or mismatched algorithm is never checked.
+                } else if !verifyDetachedSignature(alg: recordAlg, publicKeyBase64: publicKey, payload: Data(canonicalString.utf8), signatureBase64: signature) {
                     issues.append(issue("RECORD_SIGNATURE_INVALID", "Invalid signature for record type \(recordType) on device \(deviceID).", .critical))
                 }
 
                 if !isNonChainAdvancing, !signature.isEmpty {
                     // A signature that is not base64 cannot be linked to (nil): any successor is a broken link.
-                    lastSignatures[deviceID] = .some(LukuMLDSA.digestLink(signature))
+                    lastSignatures[deviceID] = .some(SignatureAlgorithms.digestLink(signature))
                 }
                 if !isNonChainAdvancing, let counter {
                     lastCounters[deviceID] = counter
@@ -776,10 +821,10 @@ public final class LukuArchive {
         manifest.createdAtUTC = timestamp
         // The manifest is re-signed by this exporter, so it publishes this exporter's key.
         manifest.extra["exporter_public_key"] = signer.publicKeyBase64
-        manifest.extra["exporter_alg"] = LukuMLDSA.alg
+        manifest.extra["exporter_alg"] = signer.alg
         manifestRaw = try serializeJSONObject(manifest.jsonObject(), pretty: true)
         blocksRaw = currentBlocksRaw
-        manifestSig = try detachedSignatureBase64(secretKey: signer.secretKey, payload: Data(manifestRaw.utf8))
+        manifestSig = try signer.signBase64(Data(manifestRaw.utf8))
         sealsRaw = try ArchiveSeals.create(manifest: Data(manifestRaw.utf8), timestamp: Int64(timestamp))
     }
 
@@ -953,10 +998,13 @@ public enum LukuFile {
         }
 
         let identity = envelope["identity"] as? [String: Any]
-        // dotluku "Signature Algorithm Profile": ML-DSA-65 only; the detached DAC/heartbeat signatures
-        // were removed (the record signature binds the identity serials instead).
+        // dotluku "Signature Algorithms": the envelope's `alg` must be a registry algorithm matching its
+        // key and signature; the detached DAC/heartbeat signatures were removed (the record signature
+        // binds the identity serials instead).
+        let recordAlg = envelope["alg"] as? String
+        let roots = options.rootCertificates
         var algUnsupported = false
-        if let algIssue = recordAlgorithmIssue(envelope, identity: identity, publicKey: publicKey, recordType: recordType, location: "") {
+        if let algIssue = recordAlgorithmIssue(envelope, identity: identity, publicKey: publicKey, signature: signature, recordType: recordType, location: "") {
             issues.append(algIssue)
             algUnsupported = true
         }
@@ -990,7 +1038,10 @@ public enum LukuFile {
                 if dacSerial == nil {
                     issues.append(VerificationIssue(code: "ATTESTATION_FAILED", message: "Device \(deviceId) failed DAC attestation: record does not bind a DAC serial (identity.dac_serial)", criticality: .critical))
                 }
-            } else if case .failure(let error) = verifyDACBinding(publicKeyBase64: publicKey, dacSerial: dacSerial, certificateChain: attestationChain, vendor: vendor, trustProfile: options.trustProfile, revocationManager: options.revocationManager) {
+            } else if case .failure(let error) = verifyDACBinding(publicKeyBase64: publicKey, alg: recordAlg, dacSerial: dacSerial, certificateChain: attestationChain, vendor: vendor, trustProfile: options.trustProfile, revocationManager: options.revocationManager, trustedRoots: roots) {
+                if error.reason.hasPrefix("RECORD_ALG_UNSUPPORTED") {
+                    issues.append(VerificationIssue(code: "RECORD_ALG_UNSUPPORTED", message: "Device \(deviceId) DAC chain does not match the registry or the record alg: \(error.reason)", criticality: .critical))
+                }
                 issues.append(VerificationIssue(code: "ATTESTATION_FAILED", message: "Device \(deviceId) failed DAC attestation: \(error.reason)", criticality: .critical))
             }
 
@@ -1017,13 +1068,18 @@ public enum LukuFile {
                 let lastSyncUtc = (identity?["last_sync_utc"] as? NSNumber)?.int64Value ?? (envelope["last_sync_utc"] as? NSNumber)?.int64Value
                 let result = verifySLACBinding(
                     publicKeyBase64: publicKey,
+                    alg: recordAlg,
                     slacSerial: slacSerial,
                     certificateChain: slacChain,
                     created: options.skipCertificateTemporalChecks ? nil : timestamp.map(Int64.init),
                     trustProfile: options.trustProfile,
-                    revocationManager: options.revocationManager
+                    revocationManager: options.revocationManager,
+                    trustedRoots: roots
                 )
                 if case .failure(let error) = result {
+                    if error.reason.hasPrefix("RECORD_ALG_UNSUPPORTED") {
+                        issues.append(VerificationIssue(code: "RECORD_ALG_UNSUPPORTED", message: "Device \(deviceId) SLAC chain does not match the registry or the record alg: \(error.reason)", criticality: .critical))
+                    }
                     issues.append(VerificationIssue(code: "HEARTBEAT_VERIFICATION_FAILED", message: "Device \(deviceId) failed SLAC (heartbeat) verification: \(error.reason)", criticality: .critical))
                 } else if lastSyncUtc == nil || lastSyncUtc! <= 0 {
                     issues.append(VerificationIssue(code: "HEARTBEAT_VERIFICATION_FAILED", message: "Device \(deviceId) failed SLAC (heartbeat) verification: Missing trusted heartbeat timestamp", criticality: .critical))
@@ -1041,7 +1097,7 @@ public enum LukuFile {
             issues.append(VerificationIssue(code: "RECORD_SIGNATURE_MISSING", message: "Record type \(recordType) is missing a signature.", criticality: .critical))
         } else if !publicKey.isEmpty && !algUnsupported {
             if let data = canonicalStringValue.data(using: .utf8) {
-                let isSigValid = verifyDetachedSignature(publicKeyBase64: publicKey, payload: data, signatureBase64: signature)
+                let isSigValid = verifyDetachedSignature(alg: recordAlg, publicKeyBase64: publicKey, payload: data, signatureBase64: signature)
                 if !isSigValid {
                     issues.append(VerificationIssue(code: "RECORD_SIGNATURE_INVALID", message: "Invalid signature for record type \(recordType).", criticality: .critical))
                 }
@@ -1111,7 +1167,8 @@ public enum LukuFile {
                 )
             }
         }
-        return LukuParseResult(verified: verified, items: items, issues: issues)
+        return LukuParseResult(verified: verified, items: items, issues: issues,
+                               sealAlgorithms: ArchiveSeals.selfSealAlgorithms(raw: archive.sealsRaw))
     }
 
     public static func export(records: [[String: Any]],
@@ -1177,7 +1234,7 @@ public enum LukuFile {
             currentBatch.append(record)
             if !isNonChainAdvancing {
                 if !signature.isEmpty {
-                    lastSignatureLink = LukuMLDSA.digestLink(signature)
+                    lastSignatureLink = SignatureAlgorithms.digestLink(signature)
                 }
                 if let timestamp {
                     lastNativeTimestamp = timestamp
@@ -1224,7 +1281,7 @@ public enum LukuFile {
         var extra = manifestExtra
         // manifest.sig is produced by this exporter key, so the manifest publishes exactly that key.
         extra["exporter_public_key"] = signer.publicKeyBase64
-        extra["exporter_alg"] = LukuMLDSA.alg
+        extra["exporter_alg"] = signer.alg
 
         if let policy = options.policy {
             var policyJson: [String: Any] = ["name": policy.name]
@@ -1245,7 +1302,7 @@ public enum LukuFile {
             extra: extra
         )
         let manifestRaw = try serializeJSONObject(manifest.jsonObject(), pretty: true)
-        let manifestSig = try detachedSignatureBase64(secretKey: signer.secretKey, payload: Data(manifestRaw.utf8))
+        let manifestSig = try signer.signBase64(Data(manifestRaw.utf8))
         let sealsRaw = try ArchiveSeals.create(manifest: Data(manifestRaw.utf8), timestamp: Int64(timestamp))
 
         return LukuArchive(
@@ -1405,13 +1462,11 @@ private func serializeJSONObject(_ json: [String: Any], pretty: Bool) throws -> 
 
 
 
-private func detachedSignatureBase64(secretKey: Data, payload: Data) throws -> String {
-    try LukuMLDSA.sign(secretKey: secretKey, message: payload).base64EncodedString()
-}
-
-/// ML-DSA-65 (pure, empty context) over [payload]; any other key or signature fails.
-private func verifyDetachedSignature(publicKeyBase64: String, payload: Data, signatureBase64: String) -> Bool {
-    LukuMLDSA.verifyBase64(publicKeyBase64: publicKeyBase64, message: payload, signatureBase64: signatureBase64)
+/// A signature over [payload] with the declared registry algorithm [alg]; an unknown algorithm or a
+/// key/signature of another size fails.
+private func verifyDetachedSignature(alg: String?, publicKeyBase64: String, payload: Data, signatureBase64: String) -> Bool {
+    guard let entry = SignatureAlgorithms.named(alg) else { return false }
+    return entry.verifyBase64(publicKeyBase64: publicKeyBase64, signatureBase64: signatureBase64, message: payload)
 }
 
 private let deviceSignedRecordTypes: Set<String> = ["scan", "environment", "biometric", "attachment", "location", "custody"]
@@ -1438,24 +1493,29 @@ func recomputeSignedCanonicalString(_ record: [String: Any], deviceID: String, p
     return deviceSignedRecordTypes.contains(type) ? structural + identityBindingSuffix(record["identity"] as? [String: Any]) : structural
 }
 
-/// RECORD_ALG_UNSUPPORTED when a device-signed record's `alg` is missing or not ML-DSA-65 (an
-/// `identity.alg`, when present, must also be ML-DSA-65) or its public key is not a raw 1952-byte key.
-func recordAlgorithmIssue(_ record: [String: Any], identity: [String: Any]?, publicKey: String, recordType: String, location: String) -> VerificationIssue? {
+/// RECORD_ALG_UNSUPPORTED when a device-signed record's `alg` is missing or not in the Signature
+/// Algorithm Registry, an `identity.alg` (when present) differs from it, or its public key or
+/// signature does not have that algorithm's size.
+func recordAlgorithmIssue(_ record: [String: Any], identity: [String: Any]?, publicKey: String, signature: String, recordType: String, location: String) -> VerificationIssue? {
     let recordAlg = record["alg"] as? String ?? ""
-    let identityAlg = identity?["alg"] as? String ?? ""
     let reason: String
     if recordAlg.isEmpty {
         reason = "does not declare alg"
-    } else if recordAlg != LukuMLDSA.alg {
-        reason = "declares alg \(recordAlg)"
-    } else if !identityAlg.isEmpty && identityAlg != LukuMLDSA.alg {
-        reason = "declares identity alg \(identityAlg)"
-    } else if LukuMLDSA.decodePublicKey(publicKey) == nil {
-        reason = "has a public key that is not a raw 1952-byte ML-DSA-65 key"
+    } else if let identityAlg = identity?["alg"], !(identityAlg is NSNull), (identityAlg as? String).map({ !$0.isEmpty && $0 != recordAlg }) ?? true {
+        // An empty identity.alg (protobuf default from firmware) makes no claim.
+        reason = "declares identity alg \(identityAlg) that differs from the record alg \(recordAlg)"
+    } else if let alg = SignatureAlgorithms.named(recordAlg) {
+        if alg.decodePublicKey(publicKey) == nil {
+            reason = "has a public key that is not a raw \(alg.publicKeyBytes)-byte \(alg.name) key"
+        } else if let raw = SignatureAlgorithms.decodeBase64Strict(signature), raw.count != alg.signatureBytes {
+            reason = "has a \(raw.count)-byte signature, not a \(alg.signatureBytes)-byte \(alg.name) signature"
+        } else {
+            return nil
+        }
     } else {
-        return nil
+        reason = "declares alg \(recordAlg), which is not in the signature algorithm registry"
     }
-    return VerificationIssue(code: "RECORD_ALG_UNSUPPORTED", message: "Record type \(recordType)\(location) \(reason); only ML-DSA-65 is accepted.", criticality: .critical)
+    return VerificationIssue(code: "RECORD_ALG_UNSUPPORTED", message: "Record type \(recordType)\(location) \(reason); accepted algorithms: \(SignatureAlgorithms.namesDescription).", criticality: .critical)
 }
 
 /// RECORD_ALG_UNSUPPORTED when a record still carries the removed detached DAC/heartbeat signatures.
@@ -1730,8 +1790,12 @@ private func evaluateVerificationRecord(
         let signature = collector["signature"] as? String ?? ""
         let algorithm = collector["alg"] as? String ?? ""
         let signerID = collector["device_id"] as? String ?? ""
-        let valid = signature == (record["signature"] as? String ?? "") && algorithm == (record["alg"] as? String ?? "") && algorithm == LukuMLDSA.alg && signerID == blockDeviceID &&
-            verifyDetachedSignature(publicKeyBase64: blockPublicKey, payload: Data(verificationSignaturePayload(record, signerID: signerID).utf8), signatureBase64: signature)
+        let supported = SignatureAlgorithms.named(algorithm) != nil
+        if !supported {
+            issues.append(issue("RECORD_VERIFICATION_COLLECTOR_ATTESTATION_ALG_UNSUPPORTED", "verification record \(id) collector_attestation uses unsupported alg '\(algorithm.isEmpty ? "missing" : algorithm)'.", .critical))
+        }
+        let valid = supported && signature == (record["signature"] as? String ?? "") && algorithm == (record["alg"] as? String ?? "") && signerID == blockDeviceID &&
+            verifyDetachedSignature(alg: algorithm, publicKeyBase64: blockPublicKey, payload: Data(verificationSignaturePayload(record, signerID: signerID).utf8), signatureBase64: signature)
         collectorVerified = valid
         if !valid { issues.append(issue("RECORD_VERIFICATION_COLLECTOR_ATTESTATION_INVALID", "verification record \(id) collector signature could not be authenticated.", .critical)) }
     } else if record["signature"] != nil || record["alg"] != nil {
