@@ -68,15 +68,20 @@ class SignatureAlgorithm internal constructor(
         return SignatureKeyPair(name, secretKey, publicKey)
     }
 
-    /** Hedged (randomized) signature over the exact message bytes. */
-    fun sign(secretKey: ByteArray, message: ByteArray): ByteArray = signRaw(secretKey, message, SecureRandom())
+    /** Hedged (randomized) signature over the exact message bytes with a raw key pair of this algorithm. */
+    fun sign(keyPair: SignatureKeyPair, message: ByteArray): ByteArray = signRaw(keyPair, message, SecureRandom())
 
     /** Deterministic signature (no randomness), for known-answer self-tests only. */
-    fun signDeterministic(secretKey: ByteArray, message: ByteArray): ByteArray = signRaw(secretKey, message, null)
+    fun signDeterministic(keyPair: SignatureKeyPair, message: ByteArray): ByteArray = signRaw(keyPair, message, null)
 
-    private fun signRaw(secretKey: ByteArray, message: ByteArray, random: SecureRandom?): ByteArray {
-        require(secretKey.size == secretKeyBytes) { "$name secret key must be $secretKeyBytes bytes" }
-        val key = MLDSAPrivateKeyParameters(parameters, secretKey)
+    private fun signRaw(keyPair: SignatureKeyPair, message: ByteArray, random: SecureRandom?): ByteArray {
+        require(keyPair.alg == name) { "The key pair is ${keyPair.alg}, not $name" }
+        require(keyPair.secretKey.size == secretKeyBytes) { "$name secret key must be $secretKeyBytes bytes" }
+        require(keyPair.publicKey.size == publicKeyBytes) { "$name public key must be $publicKeyBytes bytes" }
+        // BouncyCastle 1.79 only rebuilds a working signing key from the raw secret key when it is
+        // given the public key too (the secret-key-only constructor produces signatures that do
+        // not verify).
+        val key = MLDSAPrivateKeyParameters(parameters, keyPair.secretKey, MLDSAPublicKeyParameters(parameters, keyPair.publicKey))
         // Without a random source BouncyCastle uses the all-zero rnd: the FIPS 204 deterministic variant.
         val params: CipherParameters = if (random == null) key else ParametersWithRandom(key, random)
         val signer = MLDSASigner()

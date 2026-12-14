@@ -34,7 +34,7 @@ internal object ArchiveSeals {
             .put("alg", algorithm.name)
             .put("created_at_utc", timestamp)
             .put("public_key", SignatureAlgorithms.encodeBase64(keyPair.publicKey))
-            .put("signature", SignatureAlgorithms.encodeBase64(algorithm.sign(keyPair.secretKey, payload(manifestHash, timestamp))))
+            .put("signature", SignatureAlgorithms.encodeBase64(algorithm.sign(keyPair, payload(manifestHash, timestamp))))
         val seals = JSONArray().put(seal)
         try {
             platform(

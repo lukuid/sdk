@@ -133,7 +133,7 @@ class SignatureAlgorithmsTest {
             val pair = alg.generate(ByteArray(32) { it.toByte() })
             assertEquals(known!!.publicKeySha256, sha256(pair.publicKey))
             assertEquals(known.secretKeySha256, sha256(pair.secretKey))
-            assertEquals(known.signatureSha256, sha256(alg.signDeterministic(pair.secretKey, "LUKUID-KAT-${alg.name}".toByteArray(StandardCharsets.UTF_8))))
+            assertEquals(known.signatureSha256, sha256(alg.signDeterministic(pair, "LUKUID-KAT-${alg.name}".toByteArray(StandardCharsets.UTF_8))))
         }
     }
 
@@ -153,7 +153,7 @@ class SignatureAlgorithmsTest {
     fun signatureDigestLinksAndGenesisCoverEveryRegistrySize() {
         for (alg in SignatureAlgorithms.all) {
             val pair = alg.generate()
-            val signature = SignatureAlgorithms.encodeBase64(alg.sign(pair.secretKey, "x".toByteArray()))
+            val signature = SignatureAlgorithms.encodeBase64(alg.sign(pair, "x".toByteArray()))
             assertEquals(44, SignatureAlgorithms.digestLink(signature)!!.length)
             assertNotNull(SignatureAlgorithms.genesisLink(SignatureAlgorithms.encodeBase64(pair.publicKey)))
         }
@@ -319,7 +319,7 @@ class SignatureAlgorithmsTest {
                 val pair = alg.generate()
                 seals.put(JSONObject().put("type", "self").put("alg", name).put("created_at_utc", createdAtUtc)
                     .put("public_key", SignatureAlgorithms.encodeBase64(pair.publicKey))
-                    .put("signature", SignatureAlgorithms.encodeBase64(alg.sign(pair.secretKey, payload))))
+                    .put("signature", SignatureAlgorithms.encodeBase64(alg.sign(pair, payload))))
             }
             return JSONObject().put("version", 1).put("manifest_hash", JSONObject().put("alg", "SHA-256").put("value", manifestHash)).put("seals", seals).toString()
         }

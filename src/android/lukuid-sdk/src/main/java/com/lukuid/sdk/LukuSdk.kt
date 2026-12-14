@@ -478,7 +478,7 @@ class LukuSdk(
                     val pair = alg.generate(seed)
                     results.add(SelfTestResult(alg.name, "KEYGEN",
                         sha256Hex(pair.publicKey) == known.publicKeySha256 && sha256Hex(pair.secretKey) == known.secretKeySha256, keygenId))
-                    val signature = alg.signDeterministic(pair.secretKey, message)
+                    val signature = alg.signDeterministic(pair, message)
                     results.add(SelfTestResult(alg.name, "SIGN",
                         signature.size == alg.signatureBytes && sha256Hex(signature) == known.signatureSha256, signId))
                     results.add(SelfTestResult(alg.name, "VERIFY", alg.verify(pair.publicKey, signature, message), verifyId))

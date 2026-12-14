@@ -20,7 +20,13 @@ other platform SDKs.
     "src/ios/LukuIDSDK/Sources/MLDSANative/*.c",
     "src/ios/LukuIDSDK/Sources/MLDSANative/include/*.h"
   ]
-  s.preserve_paths   = "src/ios/LukuIDSDK/Sources/MLDSANative/src/**/*"
+  # mldsa_native_multilevel.c #includes mldsa_native.c once per ML-DSA level, so the
+  # vendored file is kept as a source but not compiled on its own.
+  s.exclude_files    = "src/ios/LukuIDSDK/Sources/MLDSANative/mldsa_native.c"
+  s.preserve_paths   = [
+    "src/ios/LukuIDSDK/Sources/MLDSANative/src/**/*",
+    "src/ios/LukuIDSDK/Sources/MLDSANative/mldsa_native.c"
+  ]
   s.public_header_files = "src/ios/LukuIDSDK/Sources/MLDSANative/include/*.h"
   s.pod_target_xcconfig = {
     "HEADER_SEARCH_PATHS" => %(
