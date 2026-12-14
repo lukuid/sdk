@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "description": "LukuID signature algorithm registry. Every SDK, the firmware and the API carry exactly this table; tests compare against this file. To add or swap an algorithm, edit this file first (see CRYPTO_AGILITY.md in the monorepo).",
+  "default": "ML-DSA-65",
+  "algorithms": [
+    {
+      "name": "ML-DSA-65",
+      "standard": "FIPS 204 ML-DSA-65, pure, empty context",
+      "oid": "2.16.840.1.101.3.4.3.18",
+      "public_key_bytes": 1952,
+      "signature_bytes": 3309
+    },
+    {
+      "name": "ML-DSA-87",
+      "standard": "FIPS 204 ML-DSA-87, pure, empty context",
+      "oid": "2.16.840.1.101.3.4.3.19",
+      "public_key_bytes": 2592,
+      "signature_bytes": 4627
+    }
+  ]
+}

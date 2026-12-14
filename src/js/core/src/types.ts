@@ -24,6 +24,8 @@ export interface DeviceDescriptor {
 export interface DeviceInfo extends DeviceDescriptor {
   id: string;
   key: string;
+  /** Signature Algorithm Registry name of the device key, e.g. `ML-DSA-65`. */
+  alg?: string;
   capabilities: string[];
   firmware?: string;
   model?: string;

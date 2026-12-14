@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
-// Test-only ML-DSA-65 helpers: device/exporter keys, record signing, Signature Digest Links,
-// and a throwaway root -> intermediate -> authority -> DAC/SLAC PKI. The root is passed to the
+// Test-only ML-DSA helpers: device/exporter keys, record signing, Signature Digest Links,
+// and a throwaway root -> intermediate -> authority -> DAC/SLAC PKI. Keys default to ML-DSA-65;
+// pass a registry `alg` (e.g. 'ML-DSA-87') for mixed-algorithm tests. The root is passed to the
 // SDK only through the opt-in `testOnlyTrustedRootsPem` option; production trusts only the
 // pinned LukuID root.
 import { createHash, randomBytes } from 'node:crypto';
-import { ml_dsa65 } from '@noble/post-quantum/ml-dsa.js';
+import { ml_dsa65, ml_dsa87 } from '@noble/post-quantum/ml-dsa.js';
 import {
   generateExporterSigner,
   recomputeRecordCanonicalString,
@@ -12,20 +13,30 @@ import {
   type LukuExporterSigner
 } from '../../src/index.js';
 
+export type TestAlg = 'ML-DSA-65' | 'ML-DSA-87';
+
+const IMPL = { 'ML-DSA-65': ml_dsa65, 'ML-DSA-87': ml_dsa87 } as const;
+const OIDS = { 'ML-DSA-65': '2.16.840.1.101.3.4.3.18', 'ML-DSA-87': '2.16.840.1.101.3.4.3.19' } as const;
+/** Secret key length identifies the algorithm (4032 = ML-DSA-65, 4896 = ML-DSA-87). */
+function algOfSecretKey(secretKey: Uint8Array): TestAlg {
+  return secretKey.length === 4896 ? 'ML-DSA-87' : 'ML-DSA-65';
+}
+
 export interface MlDsaKey {
+  alg: TestAlg;
   publicKey: Uint8Array;
   secretKey: Uint8Array;
   publicKeyBase64: string;
 }
 
-export function mldsaKey(): MlDsaKey {
-  const pair = ml_dsa65.keygen();
-  return { publicKey: pair.publicKey, secretKey: pair.secretKey, publicKeyBase64: Buffer.from(pair.publicKey).toString('base64') };
+export function mldsaKey(alg: TestAlg = 'ML-DSA-65'): MlDsaKey {
+  const pair = IMPL[alg].keygen();
+  return { alg, publicKey: pair.publicKey, secretKey: pair.secretKey, publicKeyBase64: Buffer.from(pair.publicKey).toString('base64') };
 }
 
 export function signText(secretKey: Uint8Array, text: string | Uint8Array): string {
   const message = typeof text === 'string' ? new TextEncoder().encode(text) : text;
-  return Buffer.from(ml_dsa65.sign(message, secretKey)).toString('base64');
+  return Buffer.from(IMPL[algOfSecretKey(secretKey)].sign(message, secretKey)).toString('base64');
 }
 
 /** dotluku Signature Digest Link: base64(SHA-256(raw signature bytes)). */
@@ -38,8 +49,8 @@ export function genesisLink(publicKeyBase64: string): string {
   return createHash('sha256').update(Buffer.from(publicKeyBase64, 'base64')).digest('base64');
 }
 
-export function exporterSigner(): LukuExporterSigner {
-  return generateExporterSigner();
+export function exporterSigner(alg?: TestAlg): LukuExporterSigner {
+  return generateExporterSigner(undefined, alg);
 }
 
 /** A well-formed 3309-byte ML-DSA-65 signature that verifies for nothing. */
@@ -59,7 +70,7 @@ export function identitySuffix(identity?: { dac_serial?: string; slac_serial?: s
 export function signRecord(record: JsonObject, device: { deviceId: string; key: MlDsaKey }): JsonObject {
   const canonical = recomputeRecordCanonicalString(record, String(record.type), device.deviceId, device.key.publicKeyBase64);
   if (canonical === null) throw new Error(`cannot build canonical string for ${String(record.type)}`);
-  record.alg = 'ML-DSA-65';
+  record.alg = device.key.alg;
   record.canonical_string = canonical;
   record.signature = signText(device.key.secretKey, canonical);
   return record;
@@ -104,11 +115,12 @@ function generalizedTime(date: string): Uint8Array {
   return tlv(0x18, new TextEncoder().encode(date));
 }
 
-const ML_DSA_65_ALG_ID = seq(oid('2.16.840.1.101.3.4.3.18'));
-const ML_DSA_65_SPKI_PREFIX = Buffer.from('308207b2300b0609608648016503040312038207a100', 'hex');
+const algId = (alg: TestAlg): Uint8Array => seq(oid(OIDS[alg]));
 
+/** SubjectPublicKeyInfo for a raw ML-DSA key; the key length picks the algorithm. */
 export function mldsaSpki(publicKey: Uint8Array): Uint8Array {
-  return concat(ML_DSA_65_SPKI_PREFIX, publicKey);
+  const alg: TestAlg = publicKey.length === 2592 ? 'ML-DSA-87' : 'ML-DSA-65';
+  return seq(algId(alg), tlv(0x03, Uint8Array.of(0), publicKey));
 }
 
 /** A positive DER INTEGER serial; `leadingZero` forces a 0x00 pad octet (high bit set). */
@@ -143,7 +155,8 @@ export interface IssuedCert {
 
 export function issueCert(options: CertOptions): IssuedCert {
   const serial = serialNumber(options.leadingZeroSerial ?? false);
-  const algorithm = options.signatureAlgorithm ?? ML_DSA_65_ALG_ID;
+  const issuerAlg = algOfSecretKey(options.issuerSecretKey);
+  const algorithm = options.signatureAlgorithm ?? algId(issuerAlg);
   const parts = [
     tlv(0xa0, tlv(0x02, Uint8Array.of(2))),
     serial.der,
@@ -155,7 +168,7 @@ export function issueCert(options: CertOptions): IssuedCert {
   ];
   if (options.extensions?.length) parts.push(tlv(0xa3, seq(...options.extensions)));
   const tbs = seq(...parts);
-  const signature = ml_dsa65.sign(tbs, options.issuerSecretKey);
+  const signature = IMPL[issuerAlg].sign(tbs, options.issuerSecretKey);
   const der = seq(tbs, algorithm, tlv(0x03, Uint8Array.of(0), signature));
   const base64 = Buffer.from(der).toString('base64');
   return { der, base64, pem: `-----BEGIN CERTIFICATE-----\n${base64.replace(/.{1,64}/g, '$&\n')}-----END CERTIFICATE-----\n`, serialHex: serial.hex };
@@ -180,22 +193,29 @@ export interface TestPki {
   ou: string;
 }
 
-/** A throwaway ML-DSA-65 PKI whose intermediate carries `ou` (lukuid-dev/test/production). */
-export function createTestPki(ou = 'lukuid-dev'): TestPki {
-  const root = mldsaKey();
+/** Per-level key algorithms for {@link createTestPki}; each defaults to ML-DSA-65. */
+export interface TestPkiAlgs {
+  root?: TestAlg;
+  intermediate?: TestAlg;
+  authorities?: TestAlg;
+}
+
+/** A throwaway ML-DSA PKI whose intermediate carries `ou` (lukuid-dev/test/production). */
+export function createTestPki(ou = 'lukuid-dev', algs: TestPkiAlgs = {}): TestPki {
+  const root = mldsaKey(algs.root);
   const rootName: Array<[string, string]> = [['2.5.4.10', 'LukuID'], ['2.5.4.3', 'Test ML-DSA Root']];
   const rootCert = issueCert({ subject: rootName, issuer: rootName, publicKey: root.publicKey, issuerSecretKey: root.secretKey });
-  const intermediate = mldsaKey();
+  const intermediate = mldsaKey(algs.intermediate);
   const intermediateName: Array<[string, string]> = [['2.5.4.10', 'LukuID'], ['2.5.4.11', ou], ['2.5.4.3', 'Test Intermediate']];
   const intermediateCert = issueCert({ subject: intermediateName, issuer: rootName, publicKey: intermediate.publicKey, issuerSecretKey: root.secretKey });
-  const manufacturer = mldsaKey();
+  const manufacturer = mldsaKey(algs.authorities);
   const manufacturerCert = issueCert({
     subject: [['2.5.4.10', 'LukuID'], ['2.5.4.3', 'Test Manufacturer Authority']],
     issuer: intermediateName,
     publicKey: manufacturer.publicKey,
     issuerSecretKey: intermediate.secretKey
   });
-  const heartbeat = mldsaKey();
+  const heartbeat = mldsaKey(algs.authorities);
   const heartbeatCert = issueCert({
     subject: [['2.5.4.10', 'LukuID'], ['2.5.4.3', 'Test Heartbeat Authority']],
     issuer: intermediateName,
@@ -241,8 +261,8 @@ export interface TestDevice {
 }
 
 /** A device key with a DAC and SLAC issued by `pki`. `deviceId` defaults to the key-derived id. */
-export function createTestDevice(pki: TestPki, options: { deviceId?: string; vendor?: string; lastSyncUtc?: number } = {}): TestDevice {
-  const key = mldsaKey();
+export function createTestDevice(pki: TestPki, options: { deviceId?: string; vendor?: string; lastSyncUtc?: number; alg?: TestAlg } = {}): TestDevice {
+  const key = mldsaKey(options.alg);
   const vendor = options.vendor ?? 'LUKUID';
   const dac = issueDac(pki, key.publicKey, vendor);
   const slac = issueSlac(pki, key.publicKey);

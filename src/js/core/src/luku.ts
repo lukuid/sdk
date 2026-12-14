@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { strFromU8, strToU8, unzipSync, zipSync, type Zippable } from 'fflate';
 import { PDFDocument, PDFName, PDFDict, PDFArray, PDFRawStream, decodePDFRawStream } from 'pdf-lib';
-import { ml_dsa65 } from '@noble/post-quantum/ml-dsa.js';
 import {
   verifyDeviceAttestation,
   verifyHeartbeatAttestation,
@@ -9,16 +8,14 @@ import {
 } from './attestation.js';
 import {
   ML_DSA_65,
-  ML_DSA_65_PUBLIC_KEY_BYTES,
-  ML_DSA_65_SECRET_KEY_BYTES,
-  ML_DSA_65_SIGNATURE_BYTES,
-  decodeMlDsa65PublicKey,
+  decodePublicKey,
   genesisLinkForPublicKey,
-  signMlDsa65,
+  signWith,
   signatureDigestLink,
-  verifyMlDsa65,
-  verifyMlDsa65Raw
+  verifyRaw,
+  verifySignature
 } from './mldsa.js';
+import { DEFAULT_SIGNATURE_ALG, SIGNATURE_ALGORITHMS, signatureAlgorithm, type SignatureAlgorithm } from './algorithms.js';
 import type { SelfTestResult } from './types.js';
 import type { RevocationManager } from './revocation.js';
 
@@ -83,7 +80,7 @@ export interface LukuVerifyOptions {
   attachments?: Map<string, Uint8Array>;
   revocationManager?: RevocationManager;
   /**
-   * TEST ONLY. Extra self-signed ML-DSA-65 root certificates (PEM) accepted next to the pinned
+   * TEST ONLY. Extra self-signed registry-algorithm root certificates (PEM) accepted next to the pinned
    * LukuID root for DAC/SLAC chains and Lukuroot external identities, so tests can build a
    * throwaway PKI. Never set in production; the default (unset) trusts only the pinned root.
    */
@@ -95,47 +92,77 @@ export interface LukuPolicy {
   native_continuity_gap_seconds?: number;
 }
 
+/**
+ * Self-test known answers per registry algorithm: SHA-256 of the key pair from seed 0x00..0x1f and
+ * of the deterministic signature of `LUKUID-KAT-<alg>`. Same values as
+ * samples/algorithms/vectors.json `known_answers`; add one when adding an algorithm.
+ */
+export const SELF_TEST_KNOWN_ANSWERS: Readonly<Record<string, { publicKey: string; secretKey: string; signature: string }>> = {
+  'ML-DSA-65': {
+    publicKey: 'd666806e11cee19a7c989f7445f90dd419cf4d2d51db8c0fdb4c0f0a542238c9',
+    secretKey: '9f1e24f47795fe50040384e3d6183988047170fa2d866406b70fe0a3f8216063',
+    signature: 'dd5fdf658eb483bc82157c47cdafa0bc4ef69f75dd9e7b385c134bc08629f298'
+  },
+  'ML-DSA-87': {
+    publicKey: '91dc389cfaa01470b7f66eee45a4ae9026d154817c754dfe22298b3fa241ffcd',
+    secretKey: '764d3e223ed90c07bc91a0ab6ecd170e5c66ffe39f7039298596039a36005435',
+    signature: '1ee7e21bf31712465d91f6b81a2b5cdfe16b35c3add50fc620b2fb5975a3c18b'
+  }
+};
+
 export interface LukuExportOptions {
   policy?: LukuPolicy;
 }
 
 /**
- * The exporter's ML-DSA-65 signing key for `manifest.sig` (dotluku "manifest.sig"). Its public
- * key is published as `manifest.exporter_public_key` with `exporter_alg: "ML-DSA-65"`.
+ * The exporter's signing key for `manifest.sig` (dotluku "manifest.sig"). Its public key is
+ * published as `manifest.exporter_public_key` with `exporter_alg` set to `alg`.
  */
 export interface LukuExporterSigner {
-  /** Raw 4032-byte ML-DSA-65 secret key (FIPS 204 encoding). */
+  /** Registry algorithm of this key (dotluku "Signature Algorithms"). Absent means ML-DSA-65. */
+  alg?: string;
+  /** Raw secret key of `alg`. */
   secretKey: Uint8Array;
-  /** Raw 1952-byte ML-DSA-65 public key. */
+  /** Raw public key of `alg`. */
   publicKey: Uint8Array;
 }
 
 /**
- * Creates an ML-DSA-65 exporter key. With a 32-byte `seed` (e.g. the seed held in an ML-DSA-65
- * PKCS#8/JWK private key) the key is derived deterministically (FIPS 204 ML-DSA.KeyGen_internal).
+ * Creates an exporter key of `alg` (default: the registry default). With a 32-byte `seed` (e.g. the
+ * seed held in an ML-DSA PKCS#8/JWK private key) the key is derived deterministically.
  */
-export function generateExporterSigner(seed?: Uint8Array): LukuExporterSigner {
-  if (seed !== undefined && seed.length !== 32) {
-    throw new Error('ML-DSA-65 exporter seed must be 32 bytes');
+export function generateExporterSigner(seed?: Uint8Array, alg: string = DEFAULT_SIGNATURE_ALG): LukuExporterSigner {
+  const entry = signatureAlgorithm(alg);
+  if (!entry) {
+    throw new Error(`Exporter algorithm ${alg} is not in the signature algorithm registry`);
   }
-  const pair = ml_dsa65.keygen(seed);
-  return { secretKey: pair.secretKey, publicKey: pair.publicKey };
+  return entry.generate(seed);
 }
 
-/** The exporter's `exporter_public_key` value; throws unless `signer` is an ML-DSA-65 key pair. */
-function exporterPublicKeyBase64(signer: LukuExporterSigner): string {
-  if (!(signer?.secretKey instanceof Uint8Array) || signer.secretKey.length !== ML_DSA_65_SECRET_KEY_BYTES
-      || !(signer.publicKey instanceof Uint8Array) || signer.publicKey.length !== ML_DSA_65_PUBLIC_KEY_BYTES) {
-    throw new Error('The exporter signer must be an ML-DSA-65 key pair (4032-byte secretKey, 1952-byte publicKey)');
+/** The exporter key's registry algorithm; throws unless `signer` is a well-formed key pair of it. */
+function exporterAlgorithm(signer: LukuExporterSigner): SignatureAlgorithm {
+  const entry = signatureAlgorithm(signer?.alg ?? ML_DSA_65);
+  if (!entry) {
+    throw new Error(`Exporter algorithm ${String(signer?.alg)} is not in the signature algorithm registry`);
   }
-  return encodeBase64(signer.publicKey);
+  if (!(signer.secretKey instanceof Uint8Array) || signer.secretKey.length !== entry.secretKeyBytes
+      || !(signer.publicKey instanceof Uint8Array) || signer.publicKey.length !== entry.publicKeyBytes) {
+    throw new Error(`The exporter signer must be an ${entry.name} key pair (${entry.secretKeyBytes}-byte secretKey, ${entry.publicKeyBytes}-byte publicKey)`);
+  }
+  return entry;
+}
+
+/** Sets `exporter_alg` / `exporter_public_key` on `manifest` from the exporter key. */
+function applyExporterKey(manifest: JsonObject, signer: LukuExporterSigner): void {
+  manifest.exporter_alg = exporterAlgorithm(signer).name;
+  manifest.exporter_public_key = encodeBase64(signer.publicKey);
 }
 
 /** Signs `manifestRaw` with the exporter key and checks the result before it is published. */
 function signManifest(signer: LukuExporterSigner, manifestRaw: string): string {
-  exporterPublicKeyBase64(signer);
-  const signature = signMlDsa65(signer.secretKey, manifestRaw);
-  if (!verifyMlDsa65Raw(signer.publicKey, signature, manifestRaw)) {
+  const alg = exporterAlgorithm(signer);
+  const signature = signWith(alg, signer.secretKey, manifestRaw);
+  if (!verifyRaw(alg, signer.publicKey, signature, manifestRaw)) {
     throw new Error('The exporter secretKey does not match its publicKey');
   }
   return encodeBase64(signature);
@@ -282,21 +309,28 @@ function archiveSealPayload(manifestHash: string, createdAtUtc: number): Uint8Ar
   return utf8(`LUKUID-ARCHIVE-SEAL-V1\nmanifest_hash_alg=SHA-256\nmanifest_hash=${manifestHash}\ncreated_at_utc=${createdAtUtc}`);
 }
 
-async function createSelfSealFile(manifestRaw: string): Promise<string> {
+/** seals.json with one self seal per algorithm in `algs` (default: the registry default). */
+async function createSelfSealFile(manifestRaw: string, algs: string[] = [DEFAULT_SIGNATURE_ALG]): Promise<string> {
   const manifestHash = await sha256Hex(utf8(manifestRaw));
   const createdAtUtc = Math.floor(Date.now() / 1000);
-  const pair = ml_dsa65.keygen();
-  const signature = ml_dsa65.sign(archiveSealPayload(manifestHash, createdAtUtc), pair.secretKey);
+  const payload = archiveSealPayload(manifestHash, createdAtUtc);
+  if (algs.length === 0) throw new Error('At least one self seal algorithm is required');
   return JSON.stringify({
     version: 1,
     manifest_hash: { alg: 'SHA-256', value: manifestHash },
-    seals: [{
-      type: 'self',
-      alg: 'ML-DSA-65',
-      created_at_utc: createdAtUtc,
-      public_key: encodeBase64(pair.publicKey),
-      signature: encodeBase64(signature)
-    }]
+    seals: algs.map((name) => {
+      const alg = signatureAlgorithm(name);
+      if (!alg) throw new Error(`Self seal algorithm ${name} is not in the signature algorithm registry`);
+      // A fresh throwaway key per seal: the self seal makes no identity claim.
+      const pair = alg.generate();
+      return {
+        type: 'self',
+        alg: alg.name,
+        created_at_utc: createdAtUtc,
+        public_key: encodeBase64(pair.publicKey),
+        signature: encodeBase64(alg.sign(pair.secretKey, payload))
+      };
+    })
   }, null, 2);
 }
 
@@ -331,7 +365,7 @@ async function verifySelfSeals(sealsRaw: string | undefined, manifestRaw: string
       }
       sharedTimestamp = createdAtUtc;
       if (type === 'authority') {
-        if (asString(seal.alg) !== 'ML-DSA-65' || !asString(seal.key_id) || !asString(seal.root_fingerprint) || !asJsonArray(seal.certificate_chain) || !asString(seal.signature)) {
+        if (!signatureAlgorithm(seal.alg) || !asString(seal.key_id) || !asString(seal.root_fingerprint) || !asJsonArray(seal.certificate_chain) || !asString(seal.signature)) {
           throw new Error('An authority seal has invalid required fields');
         }
         issues.push(issue('ARCHIVE_AUTHORITY_SEAL_UNSUPPORTED', 'Authority seals are reserved and are not trusted by this implementation.', 'warning'));
@@ -356,21 +390,22 @@ async function verifySelfSeals(sealsRaw: string | undefined, manifestRaw: string
         issues.push(issue('ARCHIVE_PLATFORM_SEAL_UNSUPPORTED', 'This implementation cannot independently validate this platform seal.', 'warning'));
         continue;
       }
-      if (type !== 'self' || asString(seal.alg) !== 'ML-DSA-65') {
-        throw new Error('A seal has an unsupported type or algorithm');
+      if (type !== 'self') {
+        throw new Error('A seal has an unsupported type');
       }
-      const publicKey = decodeBase64(asString(seal.public_key) ?? '');
-      const signature = decodeBase64(asString(seal.signature) ?? '');
-      if (!publicKey || !signature || publicKey.length !== 1952 || signature.length !== 3309 ||
-          encodeBase64(publicKey) !== seal.public_key || encodeBase64(signature) !== seal.signature ||
-          !ml_dsa65.verify(signature, archiveSealPayload(actualHash, createdAtUtc), publicKey)) {
-        issues.push(issue('ARCHIVE_SELF_SEAL_INVALID', 'A required ML-DSA-65 self seal failed cryptographic verification.', 'critical'));
+      const alg = signatureAlgorithm(seal.alg);
+      if (!alg) {
+        issues.push(issue('ARCHIVE_SELF_SEAL_INVALID', `A self seal uses algorithm ${JSON.stringify(seal.alg)}, which is not in the signature algorithm registry.`, 'critical'));
+        continue;
+      }
+      if (!verifySignature(alg, asString(seal.public_key) ?? '', asString(seal.signature) ?? '', archiveSealPayload(actualHash, createdAtUtc))) {
+        issues.push(issue('ARCHIVE_SELF_SEAL_INVALID', `A required ${alg.name} self seal failed cryptographic verification.`, 'critical'));
       } else {
         validSelfSeal = true;
       }
     }
     if (!validSelfSeal) {
-      issues.push(issue('ARCHIVE_SELF_SEAL_MISSING', 'The archive has no valid ML-DSA-65 self seal.', 'critical'));
+      issues.push(issue('ARCHIVE_SELF_SEAL_MISSING', 'The archive has no valid self seal.', 'critical'));
     }
   } catch (error) {
     issues.push(issue('ARCHIVE_SEALS_MALFORMED', `seals.json is malformed: ${String(error)}`, 'critical'));
@@ -378,30 +413,31 @@ async function verifySelfSeals(sealsRaw: string | undefined, manifestRaw: string
 }
 
 /**
- * Verifies a record's ML-DSA-65 `signature` (raw 3309 bytes, standard base64) over the exact
- * UTF-8 bytes of its stored canonical string with the device's raw 1952-byte public key.
- * Any other key or signature length is rejected.
+ * Verifies a record's `signature` (standard base64) over the exact UTF-8 bytes of its stored
+ * canonical string with the device's raw public key, using the record's declared `alg`
+ * (dotluku "Signature Algorithms"; default ML-DSA-65 for callers that predate `alg`). A key or
+ * signature whose length does not match `alg` is rejected.
  */
-export async function verifyRecordSignature(publicKeyBase64: string, signatureBase64: string, canonicalString: string): Promise<boolean> {
-  return verifyMlDsa65(publicKeyBase64, signatureBase64, canonicalString);
+export async function verifyRecordSignature(publicKeyBase64: string, signatureBase64: string, canonicalString: string, alg: string = ML_DSA_65): Promise<boolean> {
+  return verifySignature(alg, publicKeyBase64, signatureBase64, canonicalString);
 }
 
 /**
- * dotluku "Signature Algorithm Profile (ML-DSA-65)": a device-signed record (or envelope) must
- * be ML-DSA-65 throughout. Returns RECORD_ALG_UNSUPPORTED for a declared `alg` other than
- * ML-DSA-65, a key or signature of another algorithm's size (e.g. legacy Ed25519), or a
- * record that still carries the removed detached `dac_signature`/`heartbeat_signature`.
+ * dotluku "Signature Algorithms": a device-signed record (or envelope) declares its `alg`, which
+ * must be in the registry, and its key and signature must have that algorithm's sizes. Returns
+ * RECORD_ALG_UNSUPPORTED otherwise, or for a record that still carries the removed detached
+ * `dac_signature`/`heartbeat_signature`.
  */
 function recordAlgIssue(record: JsonObject, publicKey: string | undefined, signature: string, where: string): VerificationIssue | null {
   const reasons: string[] = [];
   const identity = asJsonObject(record.identity);
-  // The spec requires every device-signed record to declare alg ML-DSA-65; a
-  // missing alg fails closed like a wrong one.
-  if (record.alg !== ML_DSA_65) {
-    reasons.push(record.alg === undefined ? 'alg is missing' : `alg ${JSON.stringify(record.alg)} is not ${ML_DSA_65}`);
+  // A missing alg fails closed like an unknown one.
+  const alg = signatureAlgorithm(record.alg);
+  if (!alg) {
+    reasons.push(record.alg === undefined ? 'alg is missing' : `alg ${JSON.stringify(record.alg)} is not in the signature algorithm registry`);
   }
-  if (identity?.alg !== undefined && identity.alg !== ML_DSA_65) {
-    reasons.push(`identity.alg ${JSON.stringify(identity.alg)} is not ${ML_DSA_65}`);
+  if (identity?.alg !== undefined && identity.alg !== record.alg) {
+    reasons.push(`identity.alg ${JSON.stringify(identity.alg)} does not match the record alg ${JSON.stringify(record.alg)}`);
   }
   for (const [holder, field, label] of [
     [identity, 'dac_signature', 'identity.dac_signature'],
@@ -414,17 +450,17 @@ function recordAlgIssue(record: JsonObject, publicKey: string | undefined, signa
     }
   }
   const keyLength = publicKey ? base64DecodedLength(publicKey) : null;
-  if (publicKey && keyLength !== ML_DSA_65_PUBLIC_KEY_BYTES) {
+  if (alg && publicKey && keyLength !== alg.publicKeyBytes) {
     reasons.push(keyLength === null
       ? 'its public key is not base64'
-      : `its public key is ${keyLength} bytes, not a ${ML_DSA_65_PUBLIC_KEY_BYTES}-byte ${ML_DSA_65} key`);
+      : `its public key is ${keyLength} bytes, not a ${alg.publicKeyBytes}-byte ${alg.name} key`);
   }
   const signatureLength = signature.length > 0 ? base64DecodedLength(signature) : null;
-  if (signatureLength !== null && signatureLength !== ML_DSA_65_SIGNATURE_BYTES) {
-    reasons.push(`its signature is ${signatureLength} bytes, not a ${ML_DSA_65_SIGNATURE_BYTES}-byte ${ML_DSA_65} signature`);
+  if (alg && signatureLength !== null && signatureLength !== alg.signatureBytes) {
+    reasons.push(`its signature is ${signatureLength} bytes, not a ${alg.signatureBytes}-byte ${alg.name} signature`);
   }
   if (reasons.length === 0) return null;
-  return issue('RECORD_ALG_UNSUPPORTED', `Record${where} is not ${ML_DSA_65} evidence: ${reasons.join('; ')}.`, 'critical');
+  return issue('RECORD_ALG_UNSUPPORTED', `Record${where} does not match its declared signature algorithm: ${reasons.join('; ')}.`, 'critical');
 }
 
 function normalizeRecordBatch(records: JsonObject[]): JsonObject[] {
@@ -537,7 +573,7 @@ function issue(code: string, message: string, criticality: Criticality): Verific
 }
 
 // Genesis record (dotluku "Genesis Anchoring"): a native record is the Genesis Record iff its
-// previous_signature equals base64(SHA-256(raw 1952-byte ML-DSA-65 public key)); every link is
+// previous_signature equals base64(SHA-256(raw public key, any registry algorithm)); every link is
 // 32 bytes, so a Genesis Record is identified by this equality, never by length. genesis_hash,
 // when present on it, must be that same value. The anchor survives DAC reissue.
 // `firstForDevice`: the first native record for the device in this archive (or an envelope),
@@ -552,7 +588,7 @@ async function genesisRecordIssue(
   const anchor = publicKeyBase64 ? await genesisLinkForPublicKey(publicKeyBase64) : null;
   if (!anchor) {
     return firstForDevice
-      ? issue('GENESIS_HASH_MISMATCH', `First record for device ${deviceId} cannot be anchored: device public key missing or not a 1952-byte ML-DSA-65 key.`, 'critical')
+      ? issue('GENESIS_HASH_MISMATCH', `First record for device ${deviceId} cannot be anchored: device public key missing or not a key of a registry signature algorithm (${SIGNATURE_ALGORITHMS.map((alg) => `${alg.publicKeyBytes}-byte ${alg.name}`).join(', ')}).`, 'critical')
       : null;
   }
   if (previousSignature !== anchor) {
@@ -1404,7 +1440,7 @@ async function evaluateVerificationRecord(
         'critical'
       ));
     }
-    if (caAlg !== ML_DSA_65) {
+    if (!signatureAlgorithm(caAlg)) {
       collectorAttestationVerified = false;
       issues.push(issue(
         'RECORD_VERIFICATION_COLLECTOR_ATTESTATION_ALG_UNSUPPORTED',
@@ -1413,7 +1449,7 @@ async function evaluateVerificationRecord(
       ));
     } else if (caSignature && blockPublicKey && !!caDeviceId && !!blockDeviceId && caDeviceId === blockDeviceId) {
       const canonical = recomputeVerificationCanonicalString(record);
-      const verified = await verifyRecordSignature(blockPublicKey, caSignature, canonical);
+      const verified = await verifyRecordSignature(blockPublicKey, caSignature, canonical, caAlg);
       collectorAttestationVerified = verified;
       if (!verified) {
         issues.push(issue(
@@ -1684,7 +1720,7 @@ interface IdentityBindingContext {
 /**
  * dotluku "Identity Binding Suffix": the record signature binds `identity.dac_serial`,
  * `identity.slac_serial` and `identity.last_sync_utc`; this checks that those bound values
- * belong to this device. DAC: chain valid (ML-DSA-65, pinned root, profile OU, DAC anchor
+ * belong to this device. DAC: chain valid (registry algorithms, pinned root, profile OU, DAC anchor
  * time), leaf key == record key, leaf serial == dac_serial, else ATTESTATION_FAILED. SLAC:
  * chain valid, leaf key == record key, leaf serial == slac_serial, trusted time present and
  * not after the record, else HEARTBEAT_VERIFICATION_FAILED. A bound serial without its chain
@@ -1714,6 +1750,9 @@ async function identityBindingIssues(context: IdentityBindingContext): Promise<V
       const result = await verifyDeviceAttestation({
         id: deviceId,
         key: context.publicKey,
+        // An alg outside the registry is already RECORD_ALG_UNSUPPORTED; the chain is then
+        // checked with its own leaf algorithm.
+        attestationAlg: signatureAlgorithm(context.record.alg)?.name,
         dacSerial,
         vendor: context.vendor,
         certificateChain: context.dacChain,
@@ -1722,7 +1761,7 @@ async function identityBindingIssues(context: IdentityBindingContext): Promise<V
       }, context.revocationManager);
       if (!result.ok) {
         if (result.algUnsupported) {
-          issues.push(issue('RECORD_ALG_UNSUPPORTED', `Device ${deviceId} DAC chain is not ${ML_DSA_65}: ${result.reason ?? 'unknown error'}`, 'critical'));
+          issues.push(issue('RECORD_ALG_UNSUPPORTED', `Device ${deviceId} DAC chain does not match the registry or the record alg: ${result.reason ?? 'unknown error'}`, 'critical'));
         }
         issues.push(issue('ATTESTATION_FAILED', `Device ${deviceId} failed DAC attestation: ${result.reason ?? 'unknown error'}`, 'critical'));
       }
@@ -1745,6 +1784,7 @@ async function identityBindingIssues(context: IdentityBindingContext): Promise<V
       const result = await verifyHeartbeatAttestation({
         id: deviceId,
         key: context.publicKey,
+        alg: signatureAlgorithm(context.record.alg)?.name,
         slacSerial,
         lastSyncUtc,
         certificateChain: context.slacChain,
@@ -1754,7 +1794,7 @@ async function identityBindingIssues(context: IdentityBindingContext): Promise<V
       }, context.revocationManager);
       if (!result.ok) {
         if (result.algUnsupported) {
-          issues.push(issue('RECORD_ALG_UNSUPPORTED', `Device ${deviceId} SLAC chain is not ${ML_DSA_65}: ${result.reason ?? 'unknown error'}`, 'critical'));
+          issues.push(issue('RECORD_ALG_UNSUPPORTED', `Device ${deviceId} SLAC chain does not match the registry or the record alg: ${result.reason ?? 'unknown error'}`, 'critical'));
         }
         issues.push(issue('HEARTBEAT_VERIFICATION_FAILED', `Device ${deviceId} failed SLAC heartbeat verification: ${result.reason ?? 'unknown error'}`, 'critical'));
       }
@@ -2021,7 +2061,7 @@ export class LukuFile {
     } else if (signature.length === 0) {
       issues.push(issue('RECORD_SIGNATURE_MISSING', `Record type ${recordType} is missing a signature.`, 'critical'));
     } else if (publicKey && !algIssue) {
-      const verified = await verifyRecordSignature(publicKey, signature, canonicalForSignature);
+      const verified = await verifyRecordSignature(publicKey, signature, canonicalForSignature, asString(envelope.alg));
       if (!verified) {
         issues.push(issue('RECORD_SIGNATURE_INVALID', `Invalid signature for record type ${recordType}.`, 'critical'));
       }
@@ -2257,8 +2297,7 @@ export class LukuFile {
     };
 
     // The exporter key always describes itself, so any third party can check manifest.sig.
-    manifest.exporter_public_key = exporterPublicKeyBase64(signer);
-    manifest.exporter_alg = ML_DSA_65;
+    applyExporterKey(manifest as unknown as JsonObject, signer);
 
     const manifestRaw = JSON.stringify(manifest, null, 2);
     const manifestSig = signManifest(signer, manifestRaw);
@@ -2381,8 +2420,7 @@ export class LukuFile {
     const blocksRaw = `${this.blocks.map((block) => JSON.stringify(block)).join('\n')}\n`;
     this.manifest.blocks_hash = await sha256Hex(utf8(blocksRaw));
     this.manifest.created_at_utc = timestampUtc;
-    this.manifest.exporter_public_key = exporterPublicKeyBase64(signer);
-    this.manifest.exporter_alg = ML_DSA_65;
+    applyExporterKey(this.manifest as unknown as JsonObject, signer);
     this.manifestRaw = JSON.stringify(this.manifest, null, 2);
     this.blocksRaw = blocksRaw;
     this.manifestSig = signManifest(signer, this.manifestRaw);
@@ -2442,8 +2480,7 @@ export class LukuFile {
     const blocksRaw = `${this.blocks.map((block) => JSON.stringify(block)).join('\n')}\n`;
     this.manifest.blocks_hash = await sha256Hex(utf8(blocksRaw));
     this.manifest.created_at_utc = timestampUtc;
-    this.manifest.exporter_public_key = exporterPublicKeyBase64(signer);
-    this.manifest.exporter_alg = ML_DSA_65;
+    applyExporterKey(this.manifest as unknown as JsonObject, signer);
     this.manifestRaw = JSON.stringify(this.manifest, null, 2);
     this.blocksRaw = blocksRaw;
     this.manifestSig = signManifest(signer, this.manifestRaw);
@@ -2499,13 +2536,16 @@ export class LukuFile {
     } else {
       const exporterPublicKey = asString(this.manifest.exporter_public_key);
       const exporterAlg = this.manifest.exporter_alg;
-      if (exporterAlg !== undefined && exporterAlg !== ML_DSA_65) {
-        issues.push(issue('RECORD_ALG_UNSUPPORTED', `manifest.json exporter_alg ${JSON.stringify(exporterAlg)} is not ${ML_DSA_65}; manifest.sig cannot be verified.`, 'critical'));
+      const exporterEntry = signatureAlgorithm(exporterAlg);
+      if (exporterAlg !== undefined && !exporterEntry) {
+        issues.push(issue('RECORD_ALG_UNSUPPORTED', `manifest.json exporter_alg ${JSON.stringify(exporterAlg)} is not in the signature algorithm registry; manifest.sig cannot be verified.`, 'critical'));
       } else if (!exporterPublicKey) {
         issues.push(issue('EXPORTER_KEY_MISSING', 'Archive does not publish an exporter_public_key; manifest/block signatures cannot be checked offline.', 'warning'));
-      } else if (!decodeMlDsa65PublicKey(exporterPublicKey)) {
-        issues.push(issue('RECORD_ALG_UNSUPPORTED', `manifest.json exporter_public_key is not a raw ${ML_DSA_65_PUBLIC_KEY_BYTES}-byte ${ML_DSA_65} key; manifest.sig cannot be verified.`, 'critical'));
-      } else if (!verifyMlDsa65(exporterPublicKey, this.manifestSig, this.manifestRaw)) {
+      } else if (!exporterEntry) {
+        issues.push(issue('RECORD_ALG_UNSUPPORTED', 'manifest.json publishes exporter_public_key without exporter_alg; manifest.sig cannot be verified.', 'critical'));
+      } else if (!decodePublicKey(exporterEntry, exporterPublicKey)) {
+        issues.push(issue('RECORD_ALG_UNSUPPORTED', `manifest.json exporter_public_key is not a raw ${exporterEntry.publicKeyBytes}-byte ${exporterEntry.name} key; manifest.sig cannot be verified.`, 'critical'));
+      } else if (!verifySignature(exporterEntry, exporterPublicKey, this.manifestSig, this.manifestRaw)) {
         issues.push(issue('MANIFEST_SIGNATURE_INVALID', 'The manifest signature does not verify against the exporter key.', 'critical'));
       }
     }
@@ -2570,7 +2610,7 @@ export class LukuFile {
       const blockSlacChain = pemChain(block.heartbeat_slac_der, block.heartbeat_der, block.heartbeat_intermediate_der);
       const legacyBlock = block as unknown as JsonObject;
       if ((legacyBlock.attestation_dac_signature ?? null) !== null || (legacyBlock.heartbeat_signature ?? null) !== null) {
-        issues.push(issue('RECORD_ALG_UNSUPPORTED', `Block ${block.block_id} carries a removed detached attestation_dac_signature/heartbeat_signature; ${ML_DSA_65} records bind their identity in the record signature.`, 'critical'));
+        issues.push(issue('RECORD_ALG_UNSUPPORTED', `Block ${block.block_id} carries a removed detached attestation_dac_signature/heartbeat_signature; records bind their identity in the record signature.`, 'critical'));
       }
 
       for (const record of block.batch) {
@@ -2698,7 +2738,7 @@ export class LukuFile {
         } else if (signature.length === 0) {
           issues.push(issue('RECORD_SIGNATURE_MISSING', `Record type ${recordType} on device ${deviceId} is missing a signature.`, isCompatAttachment ? 'warning' : 'critical'));
         } else if (!algIssue) {
-          const verified = await verifyRecordSignature(publicKey, signature, canonicalForSignature);
+          const verified = await verifyRecordSignature(publicKey, signature, canonicalForSignature, asString(record.alg));
           if (!verified) {
             issues.push(issue('RECORD_SIGNATURE_INVALID', `Invalid signature for record type ${recordType} on device ${deviceId}.`, 'critical'));
           }
@@ -2841,50 +2881,57 @@ export class LukuFile {
     }
 
   /**
-   * Power-on style self-test of the only algorithms this verifier relies on: ML-DSA-65
-   * (FIPS 204, pure, empty context) and SHA-256. The ML-DSA-65 known answers were derived
-   * from seed 0x00..0x1f and cross-checked against OpenSSL 3.5: key generation and
-   * deterministic signing must reproduce them, the signature must verify, and a changed
-   * message or a flipped signature bit must be rejected.
+   * Power-on style self-test of every algorithm this verifier relies on: each Signature
+   * Algorithm Registry entry (./algorithms.ts) and SHA-256. Each registry algorithm needs a known
+   * answer in SELF_TEST_KNOWN_ANSWERS (the same values as samples/algorithms/vectors.json,
+   * cross-checked against OpenSSL 3.5): key generation from seed 0x00..0x1f and deterministic
+   * signing must reproduce them, the signature must verify, and a changed message or a flipped
+   * signature bit must be rejected. An algorithm without a known answer fails.
    */
   static async selfTest(): Promise<SelfTestResult[]> {
     const results: SelfTestResult[] = [];
     const hex = async (bytes: Uint8Array): Promise<string> => sha256Hex(bytes);
 
-    // 1. ML-DSA-65 known-answer tests.
-    try {
-      const seed = Uint8Array.from({ length: 32 }, (_, index) => index);
-      const message = utf8('LUKUID-KAT-ML-DSA-65');
-      const pair = ml_dsa65.keygen(seed);
-      results.push({
-        alg: 'ML-DSA-65',
-        operation: 'KEYGEN',
-        passed: (await hex(pair.publicKey)) === 'd666806e11cee19a7c989f7445f90dd419cf4d2d51db8c0fdb4c0f0a542238c9'
-          && (await hex(pair.secretKey)) === '9f1e24f47795fe50040384e3d6183988047170fa2d866406b70fe0a3f8216063',
-        id: 'LUKUID-KAT-MLDSA65-KEYGEN-01'
-      });
-      const signature = ml_dsa65.sign(message, pair.secretKey, { extraEntropy: false });
-      results.push({
-        alg: 'ML-DSA-65',
-        operation: 'SIGN',
-        passed: signature.length === ML_DSA_65_SIGNATURE_BYTES
-          && (await hex(signature)) === 'dd5fdf658eb483bc82157c47cdafa0bc4ef69f75dd9e7b385c134bc08629f298',
-        id: 'LUKUID-KAT-MLDSA65-SIGN-01'
-      });
-      results.push({ alg: 'ML-DSA-65', operation: 'VERIFY', passed: verifyMlDsa65Raw(pair.publicKey, signature, message), id: 'LUKUID-KAT-MLDSA65-VERIFY-01' });
-      results.push({ alg: 'ML-DSA-65', operation: 'REJECT', passed: !verifyMlDsa65Raw(pair.publicKey, signature, utf8('LUKUID-KAT-ML-DSA-66')), id: 'LUKUID-KAT-MLDSA65-REJECT-MSG-01' });
-      const tampered = signature.slice();
-      tampered[100] ^= 0x01;
-      results.push({ alg: 'ML-DSA-65', operation: 'REJECT', passed: !verifyMlDsa65Raw(pair.publicKey, tampered, message), id: 'LUKUID-KAT-MLDSA65-REJECT-SIG-01' });
-    } catch {
-      for (const [operation, id] of [
-        ['KEYGEN', 'LUKUID-KAT-MLDSA65-KEYGEN-01'],
-        ['SIGN', 'LUKUID-KAT-MLDSA65-SIGN-01'],
-        ['VERIFY', 'LUKUID-KAT-MLDSA65-VERIFY-01'],
-        ['REJECT', 'LUKUID-KAT-MLDSA65-REJECT-MSG-01'],
-        ['REJECT', 'LUKUID-KAT-MLDSA65-REJECT-SIG-01']
-      ] as const) {
-        results.push({ alg: 'ML-DSA-65', operation, passed: false, id });
+    // 1. Signature algorithm known-answer tests.
+    for (const alg of SIGNATURE_ALGORITHMS) {
+      const tag = alg.name.replace(/-/g, '');
+      const ids = {
+        keygen: `LUKUID-KAT-${tag}-KEYGEN-01`,
+        sign: `LUKUID-KAT-${tag}-SIGN-01`,
+        verify: `LUKUID-KAT-${tag}-VERIFY-01`,
+        rejectMessage: `LUKUID-KAT-${tag}-REJECT-MSG-01`,
+        rejectSignature: `LUKUID-KAT-${tag}-REJECT-SIG-01`
+      };
+      try {
+        const known = SELF_TEST_KNOWN_ANSWERS[alg.name];
+        if (!known) throw new Error(`No known answer for ${alg.name}`);
+        const seed = Uint8Array.from({ length: 32 }, (_, index) => index);
+        const message = utf8(`LUKUID-KAT-${alg.name}`);
+        const pair = alg.generate(seed);
+        results.push({
+          alg: alg.name,
+          operation: 'KEYGEN',
+          passed: (await hex(pair.publicKey)) === known.publicKey && (await hex(pair.secretKey)) === known.secretKey,
+          id: ids.keygen
+        });
+        const signature = alg.signDeterministic(pair.secretKey, message);
+        results.push({
+          alg: alg.name,
+          operation: 'SIGN',
+          passed: signature.length === alg.signatureBytes && (await hex(signature)) === known.signature,
+          id: ids.sign
+        });
+        results.push({ alg: alg.name, operation: 'VERIFY', passed: alg.verify(pair.publicKey, signature, message), id: ids.verify });
+        results.push({ alg: alg.name, operation: 'REJECT', passed: !alg.verify(pair.publicKey, signature, utf8(`LUKUID-KAT-${alg.name}!`)), id: ids.rejectMessage });
+        const tampered = signature.slice();
+        tampered[100] ^= 0x01;
+        results.push({ alg: alg.name, operation: 'REJECT', passed: !alg.verify(pair.publicKey, tampered, message), id: ids.rejectSignature });
+      } catch {
+        results.push({ alg: alg.name, operation: 'KEYGEN', passed: false, id: ids.keygen });
+        results.push({ alg: alg.name, operation: 'SIGN', passed: false, id: ids.sign });
+        results.push({ alg: alg.name, operation: 'VERIFY', passed: false, id: ids.verify });
+        results.push({ alg: alg.name, operation: 'REJECT', passed: false, id: ids.rejectMessage });
+        results.push({ alg: alg.name, operation: 'REJECT', passed: false, id: ids.rejectSignature });
       }
     }
 

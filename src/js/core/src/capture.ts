@@ -4,7 +4,8 @@
 // was made after the token was issued.
 import type { DeviceInfo } from './types.js';
 import { type JsonObject, recomputeRecordCanonicalString, verifyRecordSignature } from './luku.js';
-import { decodeMlDsa65PublicKey, decodeMlDsa65Signature } from './mldsa.js';
+import { decodePublicKey, decodeSignature } from './mldsa.js';
+import { LEGACY_UNDECLARED_DEVICE_ALG, signatureAlgorithm } from './algorithms.js';
 import { encodeBase64 } from './codec.js';
 
 /** How long the Animal Reader waits for a tag after `capture`. */
@@ -60,7 +61,7 @@ export function createChallengeToken(): string {
 
 /**
  * Checks a `capture` reply before it is handed to the app: the record's canonical
- * string must recompute from its own fields, its ML-DSA-65 signature must verify with
+ * string must recompute from its own fields, its signature must verify with
  * the device key, and, when a token was sent, its signed nonce must equal the token.
  * Certificate chains are verified when the record is exported or checked as evidence.
  */
@@ -86,10 +87,13 @@ export async function verifyCaptureReply(reply: unknown, info: Pick<DeviceInfo, 
   if (!canonical || recomputed !== canonical) {
     throw new CaptureError('RECORD_CANONICAL_MISMATCH', 'The captured record does not match its signed canonical string');
   }
-  if (!decodeMlDsa65PublicKey(info.key) || !decodeMlDsa65Signature(signature)) {
-    throw new CaptureError('RECORD_ALG_UNSUPPORTED', 'The captured record is not ML-DSA-65 evidence (device key or signature size)');
+  // The record names its algorithm; a reply without one comes from firmware that predates `alg`.
+  const algName = typeof record.alg === 'string' && record.alg.length > 0 ? record.alg : LEGACY_UNDECLARED_DEVICE_ALG;
+  const alg = signatureAlgorithm(algName);
+  if (!alg || !decodePublicKey(alg, info.key) || !decodeSignature(alg, signature)) {
+    throw new CaptureError('RECORD_ALG_UNSUPPORTED', `The captured record does not match a registry signature algorithm (${algName}: device key or signature size)`);
   }
-  if (!(await verifyRecordSignature(info.key, signature, canonical))) {
+  if (!(await verifyRecordSignature(info.key, signature, canonical, alg.name))) {
     throw new CaptureError('RECORD_SIGNATURE_INVALID', 'The captured record signature does not verify with the device key');
   }
   const nonce = typeof payload.nonce === 'string' ? payload.nonce : '';

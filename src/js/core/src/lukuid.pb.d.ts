@@ -3371,6 +3371,9 @@ export namespace lukuid {
 
         /** DeviceInfoResponse autoUpdateEnabled */
         autoUpdateEnabled?: (boolean|null);
+
+        /** DeviceInfoResponse alg */
+        alg?: (string|null);
     }
 
     /** Represents a DeviceInfoResponse. */
@@ -3477,6 +3480,9 @@ export namespace lukuid {
 
         /** DeviceInfoResponse autoUpdateEnabled. */
         public autoUpdateEnabled: boolean;
+
+        /** DeviceInfoResponse alg. */
+        public alg: string;
 
         /**
          * Creates a new DeviceInfoResponse instance using the specified properties.

@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
-// ML-DSA-65 (FIPS 204, pure mode, empty context) primitives shared by every LukuID
-// signature check in this package (dotluku "Signature Algorithm Profile (ML-DSA-65)").
-// There is deliberately no other signature algorithm for LukuID evidence or trust chains.
-import { ml_dsa65 } from '@noble/post-quantum/ml-dsa.js';
+// Signature helpers shared by every LukuID signature check in this package. Which algorithms
+// exist lives only in ./algorithms.ts (the Signature Algorithm Registry); the functions here take
+// the algorithm name declared by the evidence. The ML_DSA_65_* names are kept for compatibility.
+import { SIGNATURE_ALGORITHMS, signatureAlgorithm, type SignatureAlgorithm } from './algorithms.js';
 
 export const ML_DSA_65 = 'ML-DSA-65';
 /** OID 2.16.840.1.101.3.4.3.18, used for both the SPKI algorithm and the signatureAlgorithm (RFC 9881). */
@@ -55,47 +55,71 @@ export function decodeBase64Strict(value: string): Uint8Array | null {
   }
 }
 
-/** The raw 1952-byte ML-DSA-65 public key in `value`, or null for any other length/encoding. */
-export function decodeMlDsa65PublicKey(value: string | null | undefined): Uint8Array | null {
-  const bytes = typeof value === 'string' ? decodeBase64Strict(value) : null;
-  return bytes && bytes.length === ML_DSA_65_PUBLIC_KEY_BYTES ? bytes : null;
+function resolve(alg: string | SignatureAlgorithm): SignatureAlgorithm | null {
+  return typeof alg === 'string' ? signatureAlgorithm(alg) : alg;
 }
 
-/** The raw 3309-byte ML-DSA-65 signature in `value`, or null for any other length/encoding. */
-export function decodeMlDsa65Signature(value: string | null | undefined): Uint8Array | null {
-  const bytes = typeof value === 'string' ? decodeBase64Strict(value) : null;
-  return bytes && bytes.length === ML_DSA_65_SIGNATURE_BYTES ? bytes : null;
+/** The raw public key of algorithm `alg` in base64 `value`, or null (unknown alg, wrong length or encoding). */
+export function decodePublicKey(alg: string | SignatureAlgorithm, value: string | null | undefined): Uint8Array | null {
+  const entry = resolve(alg);
+  const bytes = entry && typeof value === 'string' ? decodeBase64Strict(value) : null;
+  return entry && bytes && bytes.length === entry.publicKeyBytes ? bytes : null;
+}
+
+/** The raw signature of algorithm `alg` in base64 `value`, or null (unknown alg, wrong length or encoding). */
+export function decodeSignature(alg: string | SignatureAlgorithm, value: string | null | undefined): Uint8Array | null {
+  const entry = resolve(alg);
+  const bytes = entry && typeof value === 'string' ? decodeBase64Strict(value) : null;
+  return entry && bytes && bytes.length === entry.signatureBytes ? bytes : null;
 }
 
 function utf8Bytes(message: string | Uint8Array): Uint8Array {
   return typeof message === 'string' ? new TextEncoder().encode(message) : message;
 }
 
+/** Verifies raw `signature` over `message` with raw `publicKey` using `alg`; false for anything malformed or unknown. */
+export function verifyRaw(alg: string | SignatureAlgorithm, publicKey: Uint8Array, signature: Uint8Array, message: string | Uint8Array): boolean {
+  const entry = resolve(alg);
+  return Boolean(entry && entry.verify(publicKey, signature, utf8Bytes(message)));
+}
+
+/** Verifies base64 `signature` over `message` with base64 raw `publicKey` using the declared `alg`. */
+export function verifySignature(alg: string | SignatureAlgorithm, publicKeyBase64: string, signatureBase64: string, message: string | Uint8Array): boolean {
+  const publicKey = decodePublicKey(alg, publicKeyBase64);
+  const signature = decodeSignature(alg, signatureBase64);
+  return Boolean(publicKey && signature && verifyRaw(alg, publicKey, signature, message));
+}
+
+/** Hedged (randomized) signature with `alg` over `message`. Throws for an unknown alg or wrong key size. */
+export function signWith(alg: string | SignatureAlgorithm, secretKey: Uint8Array, message: string | Uint8Array): Uint8Array {
+  const entry = resolve(alg);
+  if (!entry) throw new Error(`Signature algorithm ${String(alg)} is not in the registry`);
+  return entry.sign(secretKey, utf8Bytes(message));
+}
+
+/** The raw 1952-byte ML-DSA-65 public key in `value`, or null for any other length/encoding. */
+export function decodeMlDsa65PublicKey(value: string | null | undefined): Uint8Array | null {
+  return decodePublicKey(ML_DSA_65, value);
+}
+
+/** The raw 3309-byte ML-DSA-65 signature in `value`, or null for any other length/encoding. */
+export function decodeMlDsa65Signature(value: string | null | undefined): Uint8Array | null {
+  return decodeSignature(ML_DSA_65, value);
+}
+
 /** ML-DSA-65 verification over raw bytes; false (never a throw) for malformed input. */
 export function verifyMlDsa65Raw(publicKey: Uint8Array, signature: Uint8Array, message: string | Uint8Array): boolean {
-  if (publicKey.length !== ML_DSA_65_PUBLIC_KEY_BYTES || signature.length !== ML_DSA_65_SIGNATURE_BYTES) {
-    return false;
-  }
-  try {
-    return ml_dsa65.verify(signature, utf8Bytes(message), publicKey);
-  } catch {
-    return false;
-  }
+  return verifyRaw(ML_DSA_65, publicKey, signature, message);
 }
 
 /** ML-DSA-65 verification of base64 `signature` over `message` with base64 raw `publicKey`. */
 export function verifyMlDsa65(publicKeyBase64: string, signatureBase64: string, message: string | Uint8Array): boolean {
-  const publicKey = decodeMlDsa65PublicKey(publicKeyBase64);
-  const signature = decodeMlDsa65Signature(signatureBase64);
-  return Boolean(publicKey && signature && verifyMlDsa65Raw(publicKey, signature, message));
+  return verifySignature(ML_DSA_65, publicKeyBase64, signatureBase64, message);
 }
 
 /** Hedged (FIPS 204 default, randomized) ML-DSA-65 signing over UTF-8 `message`. */
 export function signMlDsa65(secretKey: Uint8Array, message: string | Uint8Array): Uint8Array {
-  if (secretKey.length !== ML_DSA_65_SECRET_KEY_BYTES) {
-    throw new Error(`ML-DSA-65 secret key must be ${ML_DSA_65_SECRET_KEY_BYTES} bytes`);
-  }
-  return ml_dsa65.sign(utf8Bytes(message), secretKey);
+  return signWith(ML_DSA_65, secretKey, message);
 }
 
 /** Raw ML-DSA-65 key inside an SPKI DER, or null when the SPKI is any other algorithm/shape. */
@@ -118,19 +142,25 @@ export function bytesEqual(left: Uint8Array, right: Uint8Array): boolean {
 
 /**
  * dotluku "Signature Digest Link": base64(SHA-256(raw signature bytes)), the value a
- * `previous_signature` / `parent_signature` carries. Null when `signatureBase64` is not
- * a well-formed ML-DSA-65 signature (such a record can never be a valid link target).
+ * `previous_signature` / `parent_signature` carries, for a signature of any registry algorithm.
+ * Null when `signatureBase64` is not a well-formed signature of a registry algorithm's size
+ * (such a record can never be a valid link target).
  */
 export async function signatureDigestLink(signatureBase64: string): Promise<string | null> {
-  const signature = decodeMlDsa65Signature(signatureBase64);
-  if (!signature) return null;
+  const signature = decodeBase64Strict(signatureBase64);
+  if (!signature || !SIGNATURE_ALGORITHMS.some((alg) => alg.signatureBytes === signature.length)) return null;
   return sha256Base64(signature);
 }
 
-/** dotluku "Genesis Anchoring": base64(SHA-256(raw 1952-byte public key)), or null for an invalid key. */
-export async function genesisLinkForPublicKey(publicKeyBase64: string): Promise<string | null> {
-  const publicKey = decodeMlDsa65PublicKey(publicKeyBase64);
-  if (!publicKey) return null;
+/**
+ * dotluku "Genesis Anchoring": base64(SHA-256(raw public key)). With `alg`, the key must be that
+ * algorithm's size; without it, any registry algorithm's size. Null for an invalid key.
+ */
+export async function genesisLinkForPublicKey(publicKeyBase64: string, alg?: string): Promise<string | null> {
+  const publicKey = alg !== undefined
+    ? decodePublicKey(alg, publicKeyBase64)
+    : decodeBase64Strict(publicKeyBase64);
+  if (!publicKey || !SIGNATURE_ALGORITHMS.some((entry) => entry.publicKeyBytes === publicKey.length)) return null;
   return sha256Base64(publicKey);
 }
 

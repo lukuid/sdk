@@ -9,5 +9,6 @@ export * from './luku.js';
 export * from './parser.js';
 export * from './attestation.js';
 export * from './mldsa.js';
+export * from './algorithms.js';
 export * from './capture.js';
 

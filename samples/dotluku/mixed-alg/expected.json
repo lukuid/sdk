@@ -1,0 +1,27 @@
+{
+  "trust_profile": "dev",
+  "trusted_root": "test-root.crt.pem",
+  "mixed-algorithms.luku": {
+    "critical_codes": [],
+    "exporter_alg": "ML-DSA-87",
+    "blocks": [
+      {
+        "device_id": "8FD547C8",
+        "alg": "ML-DSA-65",
+        "public_key_bytes": 1952,
+        "records": 3
+      },
+      {
+        "device_id": "3DB502BD",
+        "alg": "ML-DSA-87",
+        "public_key_bytes": 2592,
+        "records": 3
+      }
+    ]
+  },
+  "mixed-algorithms-wrong-alg.luku": {
+    "critical_codes_include": [
+      "RECORD_ALG_UNSUPPORTED"
+    ]
+  }
+}

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+import { LEGACY_UNDECLARED_DEVICE_ALG } from './algorithms.js';
 import { encodeFrame, LukuDecoder, encodeBase64 } from './codec.js';
 import { TinyEventEmitter } from './events.js';
 import type { DeviceAttestationInputs } from './attestation.js';
@@ -773,11 +774,14 @@ export function parseInfoPayload(
   }
   const certificateChain = assembleCertificateChain(record);
 
-  // C code does not send capabilities or alg, assume defaults
+  // C code does not send capabilities, assume defaults
   const capabilities: string[] = []; 
-  
-  // The device key and INFO signature are ML-DSA-65 (dotluku "Signature Algorithm Profile").
-  const attestationAlg = 'ML-DSA-65';
+
+  // The device key's Signature Algorithm Registry name (dotluku "Signature Algorithms").
+  // Firmware that predates the `alg` field sends none, and its key is always ML-DSA-65.
+  const attestationAlg = typeof record.alg === 'string' && record.alg.length > 0
+    ? record.alg
+    : LEGACY_UNDECLARED_DEVICE_ALG;
 
   const slac = record.slac as Record<string, unknown> | undefined;
   const lastSync = typeof slac?.valid_from === 'number' ? slac.valid_from : undefined;
@@ -787,6 +791,7 @@ export function parseInfoPayload(
     ...descriptor,
     id,
     key,
+    alg: attestationAlg,
     capabilities,
     firmware: typeof record.firmware === 'string' ? record.firmware : undefined,
     model: typeof record.model === 'string' ? record.model : undefined,

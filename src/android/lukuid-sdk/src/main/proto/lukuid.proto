@@ -299,6 +299,9 @@ message DeviceInfoResponse {
   string upload_destination = 30;
   UploadAuth upload_auth = 31;
   bool auto_update_enabled = 32;
+  // Signature Algorithm Registry name of the device key (e.g. "ML-DSA-65"). Empty from
+  // firmware that predates this field, whose key is always ML-DSA-65.
+  string alg = 33;
 }
 
 message StatusResponse {

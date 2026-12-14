@@ -8994,6 +8994,7 @@ export const lukuid = $root.lukuid = (() => {
          * @property {string|null} [uploadDestination] DeviceInfoResponse uploadDestination
          * @property {lukuid.UploadAuth|null} [uploadAuth] DeviceInfoResponse uploadAuth
          * @property {boolean|null} [autoUpdateEnabled] DeviceInfoResponse autoUpdateEnabled
+         * @property {string|null} [alg] DeviceInfoResponse alg
          */
 
         /**
@@ -9268,6 +9269,14 @@ export const lukuid = $root.lukuid = (() => {
         DeviceInfoResponse.prototype.autoUpdateEnabled = false;
 
         /**
+         * DeviceInfoResponse alg.
+         * @member {string} alg
+         * @memberof lukuid.DeviceInfoResponse
+         * @instance
+         */
+        DeviceInfoResponse.prototype.alg = "";
+
+        /**
          * Creates a new DeviceInfoResponse instance using the specified properties.
          * @function create
          * @memberof lukuid.DeviceInfoResponse
@@ -9355,6 +9364,8 @@ export const lukuid = $root.lukuid = (() => {
                 writer.uint32(/* id 31, wireType 0 =*/248).int32(message.uploadAuth);
             if (message.autoUpdateEnabled != null && Object.hasOwnProperty.call(message, "autoUpdateEnabled"))
                 writer.uint32(/* id 32, wireType 0 =*/256).bool(message.autoUpdateEnabled);
+            if (message.alg != null && Object.hasOwnProperty.call(message, "alg"))
+                writer.uint32(/* id 33, wireType 2 =*/266).string(message.alg);
             return writer;
         };
 
@@ -9519,6 +9530,10 @@ export const lukuid = $root.lukuid = (() => {
                         message.autoUpdateEnabled = reader.bool();
                         break;
                     }
+                case 33: {
+                        message.alg = reader.string();
+                        break;
+                    }
                 default:
                     reader.skipType(tag & 7);
                     break;
@@ -9661,6 +9676,9 @@ export const lukuid = $root.lukuid = (() => {
             if (message.autoUpdateEnabled != null && message.hasOwnProperty("autoUpdateEnabled"))
                 if (typeof message.autoUpdateEnabled !== "boolean")
                     return "autoUpdateEnabled: boolean expected";
+            if (message.alg != null && message.hasOwnProperty("alg"))
+                if (!$util.isString(message.alg))
+                    return "alg: string expected";
             return null;
         };
 
@@ -9806,6 +9824,8 @@ export const lukuid = $root.lukuid = (() => {
             }
             if (object.autoUpdateEnabled != null)
                 message.autoUpdateEnabled = Boolean(object.autoUpdateEnabled);
+            if (object.alg != null)
+                message.alg = String(object.alg);
             return message;
         };
 
@@ -9913,6 +9933,7 @@ export const lukuid = $root.lukuid = (() => {
                 object.uploadDestination = "";
                 object.uploadAuth = options.enums === String ? "UPLOAD_AUTH_NONE" : 0;
                 object.autoUpdateEnabled = false;
+                object.alg = "";
             }
             if (message.handshake != null && message.hasOwnProperty("handshake"))
                 object.handshake = message.handshake;
@@ -9981,6 +10002,8 @@ export const lukuid = $root.lukuid = (() => {
                 object.uploadAuth = options.enums === String ? $root.lukuid.UploadAuth[message.uploadAuth] === undefined ? message.uploadAuth : $root.lukuid.UploadAuth[message.uploadAuth] : message.uploadAuth;
             if (message.autoUpdateEnabled != null && message.hasOwnProperty("autoUpdateEnabled"))
                 object.autoUpdateEnabled = message.autoUpdateEnabled;
+            if (message.alg != null && message.hasOwnProperty("alg"))
+                object.alg = message.alg;
             return object;
         };
 

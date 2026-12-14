@@ -1,0 +1,11 @@
+# Mixed signature algorithms (conformance sample)
+
+dotluku "Signature Algorithms": one `.luku` may carry several registry algorithms. Every SDK verifies these files (see `expected.json`).
+
+| File | Contents |
+|---|---|
+| `mixed-algorithms.luku` | ML-DSA-87 exporter key (`manifest.sig`); block 0 from an ML-DSA-65 device, block 1 from an ML-DSA-87 device (3 chained FDX-B scans each). Both devices' DAC and SLAC chains run root ML-DSA-65 → intermediate ML-DSA-87 (OU `lukuid-dev`) → authorities ML-DSA-65 → device. Verifies with no critical issue under the `dev` trust profile when `test-root.crt.pem` is trusted. |
+| `mixed-algorithms-wrong-alg.luku` | The same archive with block 1's first record relabelled `alg: "ML-DSA-65"` (its key and signature are ML-DSA-87). Must report `RECORD_ALG_UNSUPPORTED`. |
+| `test-root.crt.pem` | Throwaway ML-DSA-65 root ("Test ML-DSA Root"). It is not the LukuID root: trust it only in tests (JS `testOnlyTrustedRootsPem`, Rust `additional_trusted_roots_der`, Python trusted-root override, Android/iOS `trustedRoots`). With only the pinned LukuID root the archive must fail. |
+
+Regenerate: `node --import tsx test/helpers/generate-mixed-alg-sample.ts` in `src/js/core` (new keys each run; update `expected.json` device IDs).

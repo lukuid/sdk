@@ -1,23 +1,27 @@
 // SPDX-License-Identifier: Apache-2.0
 // LukuID certificate-chain and attestation verification. Every LukuID chain step (root ->
-// intermediate -> functional authority -> DAC/SLAC) is ML-DSA-65 only (dotluku "Signature
-// Algorithm Profile (ML-DSA-65)"): any other key or signature algorithm is rejected.
+// intermediate -> functional authority -> DAC/SLAC) uses a Signature Algorithm Registry
+// algorithm (./algorithms.ts, dotluku "Signature Algorithms"), checked with the issuer key's
+// algorithm; levels may differ. Any other key or signature algorithm is rejected.
 // Third-party `external_identity` roots keep their issuers' algorithms (out of scope).
 import type { RevocationManager } from './revocation.js';
 import {
-  ML_DSA_65,
-  ML_DSA_65_OID,
+  SIGNATURE_ALGORITHMS,
+  publicKeyFromSpki,
+  signatureAlgorithm,
+  signatureAlgorithmByOid
+} from './algorithms.js';
+import {
   bytesEqual,
   decodeBase64Strict,
-  decodeMlDsa65PublicKey,
-  decodeMlDsa65Signature,
-  mlDsa65PublicKeyFromSpki,
-  verifyMlDsa65Raw
+  decodePublicKey,
+  decodeSignature,
+  verifyRaw
 } from './mldsa.js';
 
 export interface DeviceAttestationInputs {
   id: string;
-  /** Standard base64 of the raw 1952-byte ML-DSA-65 device public key. */
+  /** Standard base64 of the raw device public key (algorithm `attestationAlg`). */
   key: string;
   /** PEM chain DAC -> manufacturer authority -> intermediate (root optional). */
   certificateChain?: string;
@@ -27,11 +31,15 @@ export interface DeviceAttestationInputs {
    */
   dacSerial?: string;
   /**
-   * Device-info self-signature: ML-DSA-65 by the device key over UTF-8 `"{id}:{key}"`.
+   * Device-info self-signature by the device key over UTF-8 `"{id}:{key}"`.
    * When given, it must verify.
    */
   attestationSig?: string;
-  /** When given, must be `ML-DSA-65`. */
+  /**
+   * Registry name of the device key's algorithm (record `alg`, device info `alg`); it must equal
+   * the DAC leaf key's algorithm. Absent: the DAC leaf key's algorithm is used. (Device info from
+   * firmware that predates `alg` is mapped to ML-DSA-65 by parseInfoPayload.)
+   */
   attestationAlg?: string;
   vendor?: string;
   trustProfile?: string;
@@ -42,7 +50,7 @@ export interface DeviceAttestationInputs {
 export interface DeviceAttestationResult {
   ok: boolean;
   reason?: string;
-  /** Set when a certificate in the chain is not ML-DSA-65 (RECORD_ALG_UNSUPPORTED). */
+  /** Set when a key or certificate is not a registry algorithm (RECORD_ALG_UNSUPPORTED). */
   algUnsupported?: boolean;
 }
 
@@ -52,7 +60,7 @@ export interface CertificateChainValidationInputs {
   trustProfile?: string;
   validityAnchor?: 'created' | 'dac_not_before_plus_grace';
   /**
-   * TEST ONLY. Additional self-signed ML-DSA-65 root certificates (PEM) accepted as chain
+   * TEST ONLY. Additional self-signed registry-algorithm root certificates (PEM) accepted as chain
    * anchors next to the pinned LukuID root, so tests can build throwaway PKIs. Empty by
    * default; production callers must never set it.
    */
@@ -64,11 +72,13 @@ export interface CertificateChainValidationResult {
   reason?: string;
   certSpkis?: Uint8Array[];
   leafVendor?: string;
-  /** Raw 1952-byte ML-DSA-65 public key of the leaf certificate. */
+  /** Raw public key of the leaf certificate. */
   leafPublicKey?: Uint8Array;
+  /** Registry algorithm of the leaf certificate's key. */
+  leafAlg?: string;
   /** Lowercase hex of the leaf DER serialNumber INTEGER content octets. */
   leafSerial?: string;
-  /** Set when a certificate in the chain is not ML-DSA-65 (RECORD_ALG_UNSUPPORTED). */
+  /** Set when a certificate in the chain is not a registry algorithm (RECORD_ALG_UNSUPPORTED). */
   algUnsupported?: boolean;
 }
 
@@ -502,18 +512,42 @@ async function sha256Hex(data: Uint8Array): Promise<string> {
 
 const DAC_VALIDITY_ANCHOR_GRACE_SECONDS = 3600;
 
-/** A certificate whose key and signature are both ML-DSA-65 with absent parameters (RFC 9881). */
-function isMlDsa65Certificate(cert: ParsedCertificate): boolean {
-  return cert.signatureAlgorithm.oid === ML_DSA_65_OID && cert.signatureAlgorithm.paramsAbsent
-    && cert.tbsSignatureAlgorithm.oid === ML_DSA_65_OID && cert.tbsSignatureAlgorithm.paramsAbsent
-    && cert.spkiAlgorithm.oid === ML_DSA_65_OID && cert.spkiAlgorithm.paramsAbsent
-    && mlDsa65PublicKeyFromSpki(cert.spkiDer) !== null;
+/**
+ * A certificate whose own key and signature algorithm are both registry algorithms with absent
+ * parameters (RFC 9881) and whose inner and outer signature algorithms agree. The key and
+ * signature algorithms may differ (the signature algorithm is the issuer's).
+ */
+function isRegistryCertificate(cert: ParsedCertificate): boolean {
+  return signatureAlgorithmByOid(cert.signatureAlgorithm.oid) !== null && cert.signatureAlgorithm.paramsAbsent
+    && cert.tbsSignatureAlgorithm.oid === cert.signatureAlgorithm.oid && cert.tbsSignatureAlgorithm.paramsAbsent
+    && cert.spkiAlgorithm.paramsAbsent
+    && publicKeyFromSpki(cert.spkiDer) !== null;
 }
 
-/** ML-DSA-65 check that `cert` was signed by the holder of `issuerSpkiDer`. */
+/** True when `cert` was signed by the holder of `issuerSpkiDer`, with the issuer key's algorithm. */
 function certificateSignedBy(cert: ParsedCertificate, issuerSpkiDer: Uint8Array): boolean {
-  const issuerKey = mlDsa65PublicKeyFromSpki(issuerSpkiDer);
-  return Boolean(issuerKey && isMlDsa65Certificate(cert) && verifyMlDsa65Raw(issuerKey, cert.signatureBits, cert.tbsDer));
+  const issuer = publicKeyFromSpki(issuerSpkiDer);
+  return Boolean(issuer && isRegistryCertificate(cert)
+    && cert.signatureAlgorithm.oid === issuer.alg.oid
+    && verifyRaw(issuer.alg, issuer.publicKey, cert.signatureBits, cert.tbsDer));
+}
+
+
+/** True when base64 `key` has the length of `alg`'s keys, or of any registry algorithm's keys without `alg`. */
+function isRegistryPublicKey(key: string, alg: string | undefined): boolean {
+  if (alg !== undefined) return decodePublicKey(alg, key) !== null;
+  const bytes = decodeBase64Strict(key);
+  return Boolean(bytes && SIGNATURE_ALGORITHMS.some((entry) => entry.publicKeyBytes === bytes.length));
+}
+
+/** A failed chain result as an attestation result; algorithm failures carry RECORD_ALG_UNSUPPORTED. */
+function chainFailure(chainResult: CertificateChainValidationResult): DeviceAttestationResult {
+  const reason = chainResult.reason ?? 'Chain processing error';
+  return {
+    ok: false,
+    reason: chainResult.algUnsupported ? `RECORD_ALG_UNSUPPORTED: ${reason}` : reason,
+    algUnsupported: chainResult.algUnsupported
+  };
 }
 
 function trustedRoots(testOnlyTrustedRootsPem: string[] | undefined): ParsedCertificate[] {
@@ -521,12 +555,12 @@ function trustedRoots(testOnlyTrustedRootsPem: string[] | undefined): ParsedCert
   for (const pem of testOnlyTrustedRootsPem ?? []) {
     roots.push(...parsePemChain(pem));
   }
-  // A root anchors a chain only if it is itself a valid self-signed ML-DSA-65 certificate.
+  // A root anchors a chain only if it is itself a valid self-signed registry-algorithm certificate.
   return roots.filter((root) => certificateSignedBy(root, root.spkiDer));
 }
 
 /**
- * Verifies the ML-DSA-65 device-info attestation or a record's DAC binding: the DAC chain
+ * Verifies the device-info attestation or a record's DAC binding: the DAC chain
  * validates to a pinned root under the DAC anchor time rule, the DAC leaf key equals `key`,
  * and the bound serial (record) and/or info self-signature (device info) match.
  */
@@ -534,12 +568,11 @@ export async function verifyDeviceAttestation(
   inputs: DeviceAttestationInputs,
   revocationManager?: RevocationManager
 ): Promise<DeviceAttestationResult> {
-  if (inputs.attestationAlg !== undefined && inputs.attestationAlg !== ML_DSA_65) {
-    return { ok: false, reason: `RECORD_ALG_UNSUPPORTED: attestation algorithm ${inputs.attestationAlg} is not ${ML_DSA_65}` };
+  if (inputs.attestationAlg !== undefined && !signatureAlgorithm(inputs.attestationAlg)) {
+    return { ok: false, reason: `RECORD_ALG_UNSUPPORTED: device algorithm ${JSON.stringify(inputs.attestationAlg)} is not in the signature algorithm registry` };
   }
-  const devicePublicKey = decodeMlDsa65PublicKey(inputs.key);
-  if (!devicePublicKey) {
-    return { ok: false, reason: 'RECORD_ALG_UNSUPPORTED: device public key is not a 1952-byte ML-DSA-65 key' };
+  if (!isRegistryPublicKey(inputs.key, inputs.attestationAlg)) {
+    return { ok: false, reason: 'RECORD_ALG_UNSUPPORTED: device public key is not a key of a registry signature algorithm' };
   }
   if (inputs.dacSerial === undefined && inputs.attestationSig === undefined) {
     return { ok: false, reason: 'Nothing is bound to the DAC (no dac_serial and no attestation signature)' };
@@ -555,7 +588,15 @@ export async function verifyDeviceAttestation(
     testOnlyTrustedRootsPem: inputs.testOnlyTrustedRootsPem
   }, revocationManager);
   if (!chainResult.ok) {
-    return { ok: false, reason: chainResult.reason ?? 'Chain processing error', algUnsupported: chainResult.algUnsupported };
+    return chainFailure(chainResult);
+  }
+  const alg = signatureAlgorithm(inputs.attestationAlg ?? chainResult.leafAlg);
+  if (!alg || chainResult.leafAlg !== alg.name) {
+    return { ok: false, algUnsupported: true, reason: `RECORD_ALG_UNSUPPORTED: DAC leaf key is ${chainResult.leafAlg ?? 'unknown'}, not the declared device algorithm ${inputs.attestationAlg}` };
+  }
+  const devicePublicKey = decodePublicKey(alg, inputs.key);
+  if (!devicePublicKey) {
+    return { ok: false, reason: `RECORD_ALG_UNSUPPORTED: device public key is not a ${alg.publicKeyBytes}-byte ${alg.name} key` };
   }
   if (!chainResult.leafPublicKey || !bytesEqual(chainResult.leafPublicKey, devicePublicKey)) {
     return { ok: false, reason: 'DAC leaf public key does not match the device public key' };
@@ -572,11 +613,11 @@ export async function verifyDeviceAttestation(
     }
   }
   if (inputs.attestationSig !== undefined) {
-    const signature = decodeMlDsa65Signature(inputs.attestationSig);
+    const signature = decodeSignature(alg, inputs.attestationSig);
     if (!signature) {
-      return { ok: false, reason: 'Attestation signature is not a 3309-byte ML-DSA-65 signature' };
+      return { ok: false, reason: `Attestation signature is not a ${alg.signatureBytes}-byte ${alg.name} signature` };
     }
-    if (!verifyMlDsa65Raw(devicePublicKey, signature, `${inputs.id}:${inputs.key}`)) {
+    if (!verifyRaw(alg, devicePublicKey, signature, `${inputs.id}:${inputs.key}`)) {
       return { ok: false, reason: 'Attestation signature verification failed against the device key' };
     }
   }
@@ -585,8 +626,10 @@ export async function verifyDeviceAttestation(
 
 export interface HeartbeatAttestationInputs {
   id: string;
-  /** Standard base64 of the raw 1952-byte ML-DSA-65 device public key. */
+  /** Standard base64 of the raw device public key (algorithm `alg`). */
   key: string;
+  /** Registry name of the device key's algorithm (record `alg`); absent: the SLAC leaf key's algorithm. */
+  alg?: string;
   /** The record's bound `identity.slac_serial`. */
   slacSerial: string;
   /** The record's bound `identity.last_sync_utc` (trusted heartbeat time). */
@@ -608,9 +651,11 @@ export async function verifyHeartbeatAttestation(
   inputs: HeartbeatAttestationInputs,
   revocationManager?: RevocationManager
 ): Promise<DeviceAttestationResult> {
-  const devicePublicKey = decodeMlDsa65PublicKey(inputs.key);
-  if (!devicePublicKey) {
-    return { ok: false, reason: 'RECORD_ALG_UNSUPPORTED: device public key is not a 1952-byte ML-DSA-65 key' };
+  if (inputs.alg !== undefined && !signatureAlgorithm(inputs.alg)) {
+    return { ok: false, reason: `RECORD_ALG_UNSUPPORTED: device algorithm ${JSON.stringify(inputs.alg)} is not in the signature algorithm registry` };
+  }
+  if (!isRegistryPublicKey(inputs.key, inputs.alg)) {
+    return { ok: false, reason: 'RECORD_ALG_UNSUPPORTED: device public key is not a key of a registry signature algorithm' };
   }
   if (!Number.isSafeInteger(inputs.lastSyncUtc) || inputs.lastSyncUtc <= 0) {
     return { ok: false, reason: 'Missing trusted heartbeat timestamp' };
@@ -625,7 +670,15 @@ export async function verifyHeartbeatAttestation(
     testOnlyTrustedRootsPem: inputs.testOnlyTrustedRootsPem
   }, revocationManager);
   if (!chainResult.ok) {
-    return { ok: false, reason: chainResult.reason ?? 'Chain processing error', algUnsupported: chainResult.algUnsupported };
+    return chainFailure(chainResult);
+  }
+  const alg = signatureAlgorithm(inputs.alg ?? chainResult.leafAlg);
+  if (!alg || chainResult.leafAlg !== alg.name) {
+    return { ok: false, algUnsupported: true, reason: `RECORD_ALG_UNSUPPORTED: SLAC leaf key is ${chainResult.leafAlg ?? 'unknown'}, not the declared device algorithm ${inputs.alg}` };
+  }
+  const devicePublicKey = decodePublicKey(alg, inputs.key);
+  if (!devicePublicKey) {
+    return { ok: false, reason: `RECORD_ALG_UNSUPPORTED: device public key is not a ${alg.publicKeyBytes}-byte ${alg.name} key` };
   }
   if (!chainResult.leafPublicKey || !bytesEqual(chainResult.leafPublicKey, devicePublicKey)) {
     return { ok: false, reason: 'SLAC leaf public key does not match the device public key' };
@@ -679,9 +732,9 @@ function validateCertificateChainInner(
     if (certs.length === 0) {
       return { ok: false, reason: 'Invalid certificate chain PEM' };
     }
-    const nonMlDsa = certs.findIndex((cert) => !isMlDsa65Certificate(cert));
-    if (nonMlDsa >= 0) {
-      return { ok: false, algUnsupported: true, reason: `certificate at level ${nonMlDsa} is not an ${ML_DSA_65} certificate` };
+    const unsupported = certs.findIndex((cert) => !isRegistryCertificate(cert));
+    if (unsupported >= 0) {
+      return { ok: false, algUnsupported: true, reason: `certificate at level ${unsupported} does not use a signature algorithm from the registry` };
     }
 
     // The environment OU belongs on the root-issued intermediate (the last certificate that is
@@ -736,7 +789,8 @@ function validateCertificateChainInner(
       ok: true,
       certSpkis: certs.map((cert) => cert.spkiDer),
       leafVendor: certs[0].subjectOrganization,
-      leafPublicKey: mlDsa65PublicKeyFromSpki(certs[0].spkiDer) ?? undefined,
+      leafPublicKey: publicKeyFromSpki(certs[0].spkiDer)?.publicKey,
+      leafAlg: publicKeyFromSpki(certs[0].spkiDer)?.alg.name,
       leafSerial: certs[0].serialHex
     };
   } catch (error) {
@@ -744,41 +798,44 @@ function validateCertificateChainInner(
   }
 }
 
-/** True when `spkiDer` is an ML-DSA-65 SPKI carrying exactly the raw key in `publicKeyBase64`. */
-export function spkiMatchesMlDsa65PublicKey(spkiDer: Uint8Array, publicKeyBase64: string): boolean {
-  const expected = decodeMlDsa65PublicKey(publicKeyBase64);
-  const actual = mlDsa65PublicKeyFromSpki(spkiDer);
-  return Boolean(expected && actual && bytesEqual(expected, actual));
+/** True when `spkiDer` is a registry SPKI carrying exactly the raw key in `publicKeyBase64`. */
+export function spkiMatchesPublicKey(spkiDer: Uint8Array, publicKeyBase64: string): boolean {
+  const actual = publicKeyFromSpki(spkiDer);
+  const expected = actual ? decodePublicKey(actual.alg, publicKeyBase64) : null;
+  return Boolean(expected && actual && bytesEqual(expected, actual.publicKey));
 }
 
+/** @deprecated Use {@link spkiMatchesPublicKey}; kept for compatibility. */
+export const spkiMatchesMlDsa65PublicKey = spkiMatchesPublicKey;
+
 /**
- * Verifies a LukuID authority signature (e.g. the signed CRL): raw 3309-byte ML-DSA-65 over
- * the UTF-8 payload, by the ML-DSA-65 key in `spkiDer`. Any other key algorithm is rejected.
+ * Verifies a LukuID authority signature (e.g. the signed CRL) over the UTF-8 payload, with the
+ * registry algorithm of the key in `spkiDer`. Any other key algorithm is rejected.
  */
 export async function verifyPayloadSignatureWithSpki(
   spkiDer: Uint8Array,
   signatureBase64: string,
   payloadString: string
 ): Promise<DeviceAttestationResult> {
-  const publicKey = mlDsa65PublicKeyFromSpki(spkiDer);
-  if (!publicKey) {
-    return { ok: false, reason: `RECORD_ALG_UNSUPPORTED: authority certificate key is not ${ML_DSA_65}` };
+  const authority = publicKeyFromSpki(spkiDer);
+  if (!authority) {
+    return { ok: false, reason: 'RECORD_ALG_UNSUPPORTED: authority certificate key is not a registry signature algorithm' };
   }
-  const signature = decodeMlDsa65Signature(signatureBase64);
+  const signature = decodeSignature(authority.alg, signatureBase64);
   if (!signature) {
-    return { ok: false, reason: 'Signature is not a 3309-byte ML-DSA-65 signature' };
+    return { ok: false, reason: `Signature is not a ${authority.alg.signatureBytes}-byte ${authority.alg.name} signature` };
   }
-  return verifyMlDsa65Raw(publicKey, signature, payloadString)
+  return verifyRaw(authority.alg, authority.publicKey, signature, payloadString)
     ? { ok: true }
     : { ok: false, reason: 'Signature verification failed against authority certificate' };
 }
 
 /**
  * Verifies an `external_identity` endorsement. A chain under the pinned LukuID root (the
- * Lukuroot exception) must be ML-DSA-65 end to end and is verified link by link. A
+ * Lukuroot exception) must use registry algorithms end to end and is verified link by link. A
  * third-party root keeps its issuer's algorithm (dotluku "Out of scope"): it must be in
- * `trustedFingerprints`, and the leaf signature is verified with the leaf key (Ed25519 or
- * ML-DSA-65).
+ * `trustedFingerprints`, and the leaf signature is verified with the leaf key (Ed25519 or a
+ * registry algorithm).
  */
 export async function verifyExternalIdentity(
   inputs: ExternalIdentityInputs,
@@ -834,25 +891,25 @@ export async function verifyExternalIdentity(
   }
 
   if (lukuRooted) {
-    // LukuID-issued identity: ML-DSA-65 only, every link verified up to the pinned root.
+    // LukuID-issued identity: registry algorithms only, every link verified up to the pinned root.
     for (let i = 0; i + 1 < certs.length; i += 1) {
       if (!certificateSignedBy(certs[i], certs[i + 1].spkiDer)) {
         return { ok: false, reason: `LukuID external identity chain verification failed at level ${i}` };
       }
     }
-    const leafKey = mlDsa65PublicKeyFromSpki(leaf.spkiDer);
-    if (!leafKey || !isMlDsa65Certificate(leaf)) {
-      return { ok: false, reason: `RECORD_ALG_UNSUPPORTED: LukuID external identity leaf is not ${ML_DSA_65}` };
+    const leafKey = publicKeyFromSpki(leaf.spkiDer);
+    if (!leafKey || !isRegistryCertificate(leaf)) {
+      return { ok: false, reason: 'RECORD_ALG_UNSUPPORTED: LukuID external identity leaf is not a registry signature algorithm' };
     }
-    return verifyMlDsa65Raw(leafKey, signatureBytes, inputs.expectedPayload)
+    return verifyRaw(leafKey.alg, leafKey.publicKey, signatureBytes, inputs.expectedPayload)
       ? { ok: true }
       : { ok: false, reason: 'External identity signature verification failed' };
   }
 
   // Third-party root: the issuer's own algorithm.
-  const leafMlDsaKey = mlDsa65PublicKeyFromSpki(leaf.spkiDer);
-  if (leafMlDsaKey) {
-    return verifyMlDsa65Raw(leafMlDsaKey, signatureBytes, inputs.expectedPayload)
+  const leafRegistryKey = publicKeyFromSpki(leaf.spkiDer);
+  if (leafRegistryKey) {
+    return verifyRaw(leafRegistryKey.alg, leafRegistryKey.publicKey, signatureBytes, inputs.expectedPayload)
       ? { ok: true }
       : { ok: false, reason: 'External identity signature verification failed' };
   }
