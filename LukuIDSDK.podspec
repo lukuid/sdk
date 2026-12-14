@@ -17,12 +17,12 @@ other platform SDKs.
   s.osx.deployment_target = "12.0"
   s.source_files     = [
     "src/ios/LukuIDSDK/Sources/LukuIDSDK/**/*.swift",
-    "src/ios/LukuIDSDK/Sources/MLDSANative/*.c",
+    "src/ios/LukuIDSDK/Sources/MLDSANative/mldsa_native_multilevel.c",
+    "src/ios/LukuIDSDK/Sources/MLDSANative/randombytes_apple.c",
     "src/ios/LukuIDSDK/Sources/MLDSANative/include/*.h"
   ]
-  # mldsa_native_multilevel.c #includes mldsa_native.c once per ML-DSA level, so the
-  # vendored file is kept as a source but not compiled on its own.
-  s.exclude_files    = "src/ios/LukuIDSDK/Sources/MLDSANative/mldsa_native.c"
+  # mldsa_native_multilevel.c #includes the vendored mldsa_native.c once per ML-DSA level, so
+  # that file is preserved (not compiled on its own).
   s.preserve_paths   = [
     "src/ios/LukuIDSDK/Sources/MLDSANative/src/**/*",
     "src/ios/LukuIDSDK/Sources/MLDSANative/mldsa_native.c"
