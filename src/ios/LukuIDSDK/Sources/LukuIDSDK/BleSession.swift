@@ -494,7 +494,9 @@ final class BleSession: NSObject, CBPeripheralDelegate, LukuDevice {
                                 source: source,
                                 networkParticipationEnabled: finalInfo.networkParticipationEnabled,
                                 customURL: finalInfo.customHeartbeatURL,
-                                firmware: finalInfo.firmware
+                                firmware: finalInfo.firmware,
+                                // Algorithm Binding: relayed only when the device reports it (it then signs it).
+                                alg: (hbInit["alg"] as? String).flatMap { $0.isEmpty ? nil : $0 }
                             )
                             let payload: [String: Any] = [
                                 "slac_der": hbResp["slac_der"] as? String ?? "",
@@ -538,8 +540,8 @@ final class BleSession: NSObject, CBPeripheralDelegate, LukuDevice {
 
         // The device key's registry algorithm (DeviceInfoResponse.alg). Firmware that predates the
         // field sends none, and its key is always ML-DSA-65.
-        let attestationAlg = (map["alg"] as? String).flatMap { $0.isEmpty ? nil : $0 }
-            ?? SignatureAlgorithms.legacyUndeclaredAlgorithmName
+        let reportedAlg = (map["alg"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        let attestationAlg = reportedAlg ?? SignatureAlgorithms.legacyUndeclaredAlgorithmName
 
         let info = DeviceInfo(
             transportId: transportId,
@@ -579,7 +581,9 @@ final class BleSession: NSObject, CBPeripheralDelegate, LukuDevice {
                 attestationSig: $0,
                 certificateChain: assembleInfoCertificateChain(map),
                 created: nil,
-                attestationAlg: attestationAlg,
+                // Algorithm Binding: a reported alg means the proof is "{id}:{key}:{alg}"; none means
+                // the legacy "{id}:{key}", accepted only for an ML-DSA-65 DAC key.
+                attestationAlg: reportedAlg,
                 attestationPayloadVersion: Int64(attestationPayloadVersion)
             )
         }

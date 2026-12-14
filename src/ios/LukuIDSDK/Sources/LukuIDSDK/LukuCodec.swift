@@ -431,6 +431,8 @@ final class LukuCodec {
             dict["current_timestamp"] = heartbeat.currentTimestamp
             if !heartbeat.lastIntermediateSerial.isEmpty { dict["last_intermediate_serial"] = heartbeat.lastIntermediateSerial }
             if !heartbeat.lastSlacSerial.isEmpty { dict["last_slac_serial"] = heartbeat.lastSlacSerial }
+            // The device key's registry name; present when signature signs "{device_id}:{public_key}:{alg}:{counter}:{firmware}".
+            if !heartbeat.alg.isEmpty { dict["alg"] = heartbeat.alg }
         case .telemetry(let telemetry):
             dict["data"] = telemetry.rows.map { row in
                 row.values.map { mapTelemetryValue($0) }

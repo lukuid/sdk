@@ -41,11 +41,13 @@ final class LukuArchiveTests: XCTestCase {
     /// Signs the record with ML-DSA-65 over the canonical string recomputed from its own fields (LUKU.md
     /// Field Order rule) plus the Identity Binding Suffix, and returns its Signature Digest Link.
     private func signInPlace(_ signer: TestSigner, _ record: inout [String: Any], deviceID: String) throws -> String {
+        // Version 1.1 records sign their alg (Algorithm Binding).
+        record["version"] = "1.1"
+        record["alg"] = "ML-DSA-65"
         let canonical = try XCTUnwrap(LukuFile.recomputeSignedCanonicalString(record, deviceID: deviceID, publicKey: signer.publicKeyBase64))
         let signature = try signCanonical(signer.privateKey, canonical: canonical)
         record["canonical_string"] = canonical
         record["signature"] = signature
-        record["alg"] = "ML-DSA-65"
         return TestMLDSA.link(signature)
     }
 

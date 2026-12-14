@@ -7,13 +7,14 @@ import XCTest
 /// (RECORD_ALG_UNSUPPORTED), so the binding rules run against freshly signed ML-DSA-65 records.
 final class FirmwareBindingTests: XCTestCase {
     private let samples = ["firmware-bound-environment.luku", "firmware-bound-reader.luku"]
-    /// Index of `firmware` in each type's canonical string, and whether it lives in `payload`.
+    /// Index of `firmware` in each type's canonical string, and whether it lives in `payload`
+    /// (version 1.1 records: `alg` follows `public_key`, Algorithm Binding).
     private let slot: [String: (index: Int, inPayload: Bool)] = [
-        "scan": (9, true),
-        "environment": (7, true),
-        "attachment": (7, false),
-        "custody": (7, false),
-        "location": (6, false),
+        "scan": (10, true),
+        "environment": (8, true),
+        "attachment": (8, false),
+        "custody": (8, false),
+        "location": (7, false),
     ]
 
     private func sampleURL(_ name: String) throws -> URL {
@@ -33,11 +34,13 @@ final class FirmwareBindingTests: XCTestCase {
 
     @discardableResult
     private func sign(_ key: TestMLDSAKey, _ record: inout [String: Any]) -> String {
+        // Version 1.1 records sign their alg (Algorithm Binding).
+        record["version"] = "1.1"
+        record["alg"] = "ML-DSA-65"
         let canonical = LukuFile.recomputeSignedCanonicalString(record, deviceID: "FW-TEST", publicKey: key.publicKeyBase64)!
         let signature = key.sign(canonical)
         record["canonical_string"] = canonical
         record["signature"] = signature
-        record["alg"] = "ML-DSA-65"
         return signature
     }
 

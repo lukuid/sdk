@@ -237,7 +237,8 @@ public final class LukuIDClient: NSObject, CBCentralManagerDelegate {
         networkParticipationEnabled: Bool,
         telemetry: [String: Any]? = nil,
         customURL: String? = nil,
-        firmware: String? = nil
+        firmware: String? = nil,
+        alg: String? = nil
     ) async throws -> [String: Any] {
         let apiUrl = (customURL ?? options.apiUrl).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         
@@ -276,6 +277,12 @@ public final class LukuIDClient: NSObject, CBCentralManagerDelegate {
         // includes the firmware in the verified string when it is sent.
         if let firmware = firmware?.trimmingCharacters(in: .whitespacesAndNewlines), !firmware.isEmpty {
             body["firmware"] = firmware
+        }
+        // Algorithm Binding: a device that reports its key's registry `alg` in the generate_heartbeat
+        // reply signs "device_id:public_key:alg:counter:firmware"; older firmware reports none and
+        // signs without it (accepted by the API for ML-DSA-65 keys only).
+        if let alg, !alg.isEmpty {
+            body["alg"] = alg
         }
         
         let disableTelemetry = ProcessInfo.processInfo.environment["LUKUID_DISABLE_TELEMETRY"] == "1"

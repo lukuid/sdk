@@ -48,7 +48,8 @@ public enum Capture {
 
     /// Checks a `capture` reply: the record's signature over its canonical string must verify with
     /// the device key, using the record's registry `alg` (absent: ML-DSA-65, firmware that predates
-    /// `alg`; not in the registry: RECORD_ALG_UNSUPPORTED), and with a token the signed canonical string and the payload
+    /// `alg`; not in the registry: RECORD_ALG_UNSUPPORTED; a record before version 1.1 whose canonical
+    /// string does not sign its alg: ML-DSA-65 only; from 1.1 the signed alg must equal `alg`), and with a token the signed canonical string and the payload
     /// must both carry it as the nonce. Field-by-field canonical recomputation and certificate
     /// chains are checked when the record is exported or verified as evidence.
     public static func verifyReply(_ reply: Any, publicKey: String, token: String?) throws -> CaptureResult {
@@ -66,16 +67,30 @@ public enum Capture {
         guard let alg = SignatureAlgorithms.named(algName) else {
             throw CaptureError(code: "RECORD_ALG_UNSUPPORTED", message: "The captured record uses algorithm \(algName), which is not in the signature algorithm registry")
         }
+        // Algorithm Binding: a record of version 1.1 or later signs its alg right after the public key;
+        // an earlier (or unversioned) record does not, which is accepted only for ML-DSA-65.
+        let bindsAlg = SignatureAlgorithms.recordVersionBindsAlgorithm(record["version"])
+        guard bindsAlg || alg.name == SignatureAlgorithms.legacyUnboundAlgorithmName else {
+            throw CaptureError(code: "RECORD_ALG_UNSUPPORTED", message: "The captured record uses \(alg.name) in the legacy canonical form without alg (record version before 1.1)")
+        }
         guard !canonical.isEmpty, let signature,
               let keyData = alg.decodePublicKey(publicKey),
               alg.verify(publicKey: keyData, signature: signature, message: Data(canonical.utf8)) else {
             throw CaptureError(code: "RECORD_SIGNATURE_INVALID", message: "The captured record signature does not verify with the device key")
         }
+        let fields = canonical.split(separator: ":", omittingEmptySubsequences: false).map(String.init)
+        if bindsAlg {
+            // device_id:public_key:alg:… — the signed alg must be the record's alg.
+            guard fields.count > 2, fields[2] == alg.name else {
+                throw CaptureError(code: "RECORD_CANONICAL_MISMATCH", message: "The captured record's signed alg does not match its alg \(alg.name)")
+            }
+        }
         let nonce = ((record["payload"] as? [String: Any])?["nonce"] as? String) ?? ""
         if let token {
-            // Scan: nonce is the 9th canonical field; environment: an alphabetical content field.
-            let fields = canonical.split(separator: ":", omittingEmptySubsequences: false).map(String.init)
-            let signed = type == "scan" ? (fields.count > 8 && fields[8] == token) : fields.contains(token)
+            // Scan: nonce is the 9th canonical field (10th with the signed alg); environment: an
+            // alphabetical content field.
+            let nonceIndex = bindsAlg ? 9 : 8
+            let signed = type == "scan" ? (fields.count > nonceIndex && fields[nonceIndex] == token) : fields.contains(token)
             guard nonce == token, signed else {
                 throw CaptureError(code: "NONCE_MISMATCH", message: "The captured record does not carry the challenge token")
             }

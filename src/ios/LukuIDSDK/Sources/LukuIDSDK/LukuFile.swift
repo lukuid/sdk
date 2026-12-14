@@ -1505,7 +1505,13 @@ func recordAlgorithmIssue(_ record: [String: Any], identity: [String: Any]?, pub
         // An empty identity.alg (protobuf default from firmware) makes no claim.
         reason = "declares identity alg \(identityAlg) that differs from the record alg \(recordAlg)"
     } else if let alg = SignatureAlgorithms.named(recordAlg) {
-        if alg.decodePublicKey(publicKey) == nil {
+        if deviceSignedRecordTypes.contains(record["type"] as? String ?? ""),
+           !SignatureAlgorithms.recordVersionBindsAlgorithm(record["version"]),
+           alg.name != SignatureAlgorithms.legacyUnboundAlgorithmName {
+            // Algorithm Binding: before record version 1.1 the canonical string did not contain alg.
+            let version = record["version"] as? String ?? ""
+            reason = "declares alg \(alg.name) in the legacy canonical form without alg (record version '\(version)' is before 1.1); only \(SignatureAlgorithms.legacyUnboundAlgorithmName) may use that form"
+        } else if alg.decodePublicKey(publicKey) == nil {
             reason = "has a public key that is not a raw \(alg.publicKeyBytes)-byte \(alg.name) key"
         } else if let raw = SignatureAlgorithms.decodeBase64Strict(signature), raw.count != alg.signatureBytes {
             reason = "has a \(raw.count)-byte signature, not a \(alg.signatureBytes)-byte \(alg.name) signature"
@@ -1604,6 +1610,10 @@ private func recomputeRecordCanonicalString(_ record: [String: Any], deviceID: S
     func content(_ fields: [String], _ value: (String) -> String) -> [String] { fields.sorted().map(value) }
     let previous = string(record, "previous_signature")
     let external = (record["external_identity"] as? [String: Any]).flatMap { $0["signature"] as? String } ?? ""
+    // Algorithm Binding: a record of version 1.1 or later signs its `alg` right after the public
+    // key; an earlier (or unversioned) record keeps the legacy layout without it.
+    let algSlot: [String] = SignatureAlgorithms.recordVersionBindsAlgorithm(record["version"]) ? [string(record, "alg")] : []
+    let keyPrefix: [String] = [deviceID, publicKey] + algSlot
     switch type {
     case "scan":
         let profile = string(payload, "profile")
@@ -1617,7 +1627,7 @@ private func recomputeRecordCanonicalString(_ record: [String: Any], deviceID: S
             if name == "temperature_c" { return number(payload[name], decimals: 2) }
             return string(payload, name)
         }
-        return ([deviceID, publicKey, "scan", string(record, "id"), number(payload["ctr"]), number(payload["timestamp_utc"]), number(payload["uptime_us"]), profile, string(payload, "nonce"), string(payload, "firmware")] + values + [array(payload["metrics"], numeric: true), previous]).joined(separator: ":")
+        return (keyPrefix + ["scan", string(record, "id"), number(payload["ctr"]), number(payload["timestamp_utc"]), number(payload["uptime_us"]), profile, string(payload, "nonce"), string(payload, "firmware")] + values + [array(payload["metrics"], numeric: true), previous]).joined(separator: ":")
     case "environment":
         var fields = ["accel_g_x", "accel_g_y", "accel_g_z", "battery_percent", "gps_accuracy_m", "gps_altitude_m", "gps_fix_quality", "gps_heading_deg", "gps_lat", "gps_lng", "gps_satellites", "gps_speed_mps", "humidity_pct", "lux", "mobile_cell_id", "mobile_lac", "mobile_mcc", "mobile_mnc", "mobile_network", "mobile_operator", "mobile_radio", "mobile_roaming", "mobile_rsrp_dbm", "mobile_rsrq_db", "mobile_rssi_dbm", "mobile_sinr_db", "pressure_hpa", "tamper", "temp_c", "vbus_present", "voc_index", "voc_raw"]
         if payload["initial_temp_c"] != nil { fields.append("initial_temp_c") }
@@ -1633,27 +1643,29 @@ private func recomputeRecordCanonicalString(_ record: [String: Any], deviceID: S
             if name.hasPrefix("mobile_") { return string(payload, name) }
             return number(payload[name], decimals: 2)
         }
-        return ([deviceID, publicKey, "environment", string(record, "id"), number(payload["ctr"]), number(payload["timestamp_utc"]), number(payload["uptime_us"])] + firmwareSlot(payload) + values + [previous]).joined(separator: ":")
+        return (keyPrefix + ["environment", string(record, "id"), number(payload["ctr"]), number(payload["timestamp_utc"]), number(payload["uptime_us"])] + firmwareSlot(payload) + values + [previous]).joined(separator: ":")
     case "biometric":
         let values = content(["checks", "confidence", "match", "metrics", "modality", "template_id_hash"]) { name in
             switch name { case "checks": return array(payload[name], numeric: false); case "confidence": return number(payload[name], decimals: 2); case "match": return bool(payload[name]); case "metrics": return array(payload[name], numeric: true); default: return string(payload, name) }
         }
         let eventID = string(record, "id").isEmpty ? string(payload, "event_id") : string(record, "id")
-        return ([deviceID, publicKey, "biometric", eventID, number(payload["ctr"]), number(payload["timestamp_utc"]), number(payload["uptime_us"]), string(payload, "firmware")] + values + [previous]).joined(separator: ":")
+        return (keyPrefix + ["biometric", eventID, number(payload["ctr"]), number(payload["timestamp_utc"]), number(payload["uptime_us"]), string(payload, "firmware")] + values + [previous]).joined(separator: ":")
     case "attachment":
         let values = content(["checksum", "merkle_root", "mime", "title"]) { string(record, $0) }
-        return ([string(record, "parent_signature"), deviceID, publicKey, "attachment", string(record, "id"), string(record, "parent_id"), number(record["timestamp_utc"])] + firmwareSlot(record) + values + [external]).joined(separator: ":")
+        return ([string(record, "parent_signature")] + keyPrefix + ["attachment", string(record, "id"), string(record, "parent_id"), number(record["timestamp_utc"])] + firmwareSlot(record) + values + [external]).joined(separator: ":")
     case "location":
         let values = content(["lat", "lng"]) { number(record[$0], decimals: 6) }
-        return ([string(record, "parent_signature"), deviceID, publicKey, "location", string(record, "parent_id"), number(record["timestamp_utc"])] + firmwareSlot(record) + values + [external]).joined(separator: ":")
+        return ([string(record, "parent_signature")] + keyPrefix + ["location", string(record, "parent_id"), number(record["timestamp_utc"])] + firmwareSlot(record) + values + [external]).joined(separator: ":")
     case "custody":
         let values = content(["context_ref", "event", "status"]) { string(payload, $0) }
-        return ([string(record, "parent_signature"), deviceID, publicKey, "custody", string(record, "id"), string(record, "parent_id"), number(record["timestamp_utc"])] + firmwareSlot(record) + values + [external]).joined(separator: ":")
+        return ([string(record, "parent_signature")] + keyPrefix + ["custody", string(record, "id"), string(record, "parent_id"), number(record["timestamp_utc"])] + firmwareSlot(record) + values + [external]).joined(separator: ":")
     case "verification":
         let collector = record["collector_attestation"] as? [String: Any]
         let externalIdentity = record["external_identity"] as? [String: Any]
         let signer = collector?["device_id"] as? String ?? externalIdentity?["endorser_id"] as? String ?? ""
-        return verificationSignaturePayload(record, signerID: signer)
+        let signedPayload = verificationSignaturePayload(record, signerID: signer)
+        // Algorithm Binding: a collector payload of a version 1.1+ record ends with collector_attestation.alg.
+        return collector == nil ? signedPayload : signedPayload + collectorAlgorithmSuffix(record)
     default: return nil
     }
 }
@@ -1711,6 +1723,14 @@ private func expectedExternalIdentityPayload(record: [String: Any], recordType: 
     default:
         return nil
     }
+}
+
+/// Algorithm Binding for `collector_attestation`: `:{collector_attestation.alg}` when the verification
+/// record's `version` is 1.1 or later, otherwise "" (legacy payload, ML-DSA-65 only).
+private func collectorAlgorithmSuffix(_ record: [String: Any]) -> String {
+    guard SignatureAlgorithms.recordVersionBindsAlgorithm(record["version"]) else { return "" }
+    let collector = record["collector_attestation"] as? [String: Any]
+    return ":" + (collector?["alg"] as? String ?? "")
 }
 
 private func verificationSignaturePayload(_ record: [String: Any], signerID: String) -> String {
@@ -1790,12 +1810,19 @@ private func evaluateVerificationRecord(
         let signature = collector["signature"] as? String ?? ""
         let algorithm = collector["alg"] as? String ?? ""
         let signerID = collector["device_id"] as? String ?? ""
-        let supported = SignatureAlgorithms.named(algorithm) != nil
-        if !supported {
+        let registered = SignatureAlgorithms.named(algorithm) != nil
+        if !registered {
             issues.append(issue("RECORD_VERIFICATION_COLLECTOR_ATTESTATION_ALG_UNSUPPORTED", "verification record \(id) collector_attestation uses unsupported alg '\(algorithm.isEmpty ? "missing" : algorithm)'.", .critical))
         }
+        // Algorithm Binding: a record before version 1.1 signed the collector payload without its alg,
+        // which is accepted only for ML-DSA-65.
+        let legacyUnbound = registered && !SignatureAlgorithms.recordVersionBindsAlgorithm(record["version"]) && algorithm != SignatureAlgorithms.legacyUnboundAlgorithmName
+        if legacyUnbound {
+            issues.append(issue("RECORD_ALG_UNSUPPORTED", "verification record \(id) collector_attestation uses \(algorithm) in the legacy payload without its alg (record version before 1.1); only \(SignatureAlgorithms.legacyUnboundAlgorithmName) may use that form.", .critical))
+        }
+        let supported = registered && !legacyUnbound
         let valid = supported && signature == (record["signature"] as? String ?? "") && algorithm == (record["alg"] as? String ?? "") && signerID == blockDeviceID &&
-            verifyDetachedSignature(alg: algorithm, publicKeyBase64: blockPublicKey, payload: Data(verificationSignaturePayload(record, signerID: signerID).utf8), signatureBase64: signature)
+            verifyDetachedSignature(alg: algorithm, publicKeyBase64: blockPublicKey, payload: Data((verificationSignaturePayload(record, signerID: signerID) + collectorAlgorithmSuffix(record)).utf8), signatureBase64: signature)
         collectorVerified = valid
         if !valid { issues.append(issue("RECORD_VERIFICATION_COLLECTOR_ATTESTATION_INVALID", "verification record \(id) collector signature could not be authenticated.", .critical)) }
     } else if record["signature"] != nil || record["alg"] != nil {

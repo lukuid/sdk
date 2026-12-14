@@ -2623,6 +2623,11 @@ nonisolated struct LukuIDHeartbeatInitResponse: Sendable {
 
   var lastSlacSerial: String = String()
 
+  /// Signature Algorithm Registry name of the device key. When present, signature_b64 signs
+  /// "{device_id}:{public_key}:{alg}:{counter}:{firmware}" (dotluku 1.2.0 Algorithm Binding);
+  /// absent from older firmware, whose ML-DSA-65 signature omits the alg.
+  var alg: String = String()
+
   var unknownFields = SwiftProtobuf.UnknownStorage()
 
   init() {}
@@ -6996,7 +7001,7 @@ nonisolated extension LukuIDFullRecordResponse: SwiftProtobuf.Message, SwiftProt
 
 nonisolated extension LukuIDHeartbeatInitResponse: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   static let protoMessageName: String = _protobuf_package + ".HeartbeatInitResponse"
-  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}signature_b64\0\u{3}csr_pem\0\u{3}attestation_b64\0\u{1}counter\0\u{3}last_sync_bucket\0\u{3}latest_timestamp\0\u{3}current_timestamp\0\u{3}last_intermediate_serial\0\u{3}last_slac_serial\0")
+  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}signature_b64\0\u{3}csr_pem\0\u{3}attestation_b64\0\u{1}counter\0\u{3}last_sync_bucket\0\u{3}latest_timestamp\0\u{3}current_timestamp\0\u{3}last_intermediate_serial\0\u{3}last_slac_serial\0\u{1}alg\0")
 
   mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -7013,6 +7018,7 @@ nonisolated extension LukuIDHeartbeatInitResponse: SwiftProtobuf.Message, SwiftP
       case 7: try { try decoder.decodeSingularInt64Field(value: &self.currentTimestamp) }()
       case 8: try { try decoder.decodeSingularStringField(value: &self.lastIntermediateSerial) }()
       case 9: try { try decoder.decodeSingularStringField(value: &self.lastSlacSerial) }()
+      case 10: try { try decoder.decodeSingularStringField(value: &self.alg) }()
       default: break
       }
     }
@@ -7046,6 +7052,9 @@ nonisolated extension LukuIDHeartbeatInitResponse: SwiftProtobuf.Message, SwiftP
     if !self.lastSlacSerial.isEmpty {
       try visitor.visitSingularStringField(value: self.lastSlacSerial, fieldNumber: 9)
     }
+    if !self.alg.isEmpty {
+      try visitor.visitSingularStringField(value: self.alg, fieldNumber: 10)
+    }
     try unknownFields.traverse(visitor: &visitor)
   }
 
@@ -7059,6 +7068,7 @@ nonisolated extension LukuIDHeartbeatInitResponse: SwiftProtobuf.Message, SwiftP
     if lhs.currentTimestamp != rhs.currentTimestamp {return false}
     if lhs.lastIntermediateSerial != rhs.lastIntermediateSerial {return false}
     if lhs.lastSlacSerial != rhs.lastSlacSerial {return false}
+    if lhs.alg != rhs.alg {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }

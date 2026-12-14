@@ -209,9 +209,10 @@ private func trustFailure(_ id: String, _ reason: String) -> Result<Void, Device
     .failure(DeviceTrustError(id: id, reason: reason, attemptedKeyIds: []))
 }
 
-/// Verifies a device `info` attestation: the device signature over "{device_id}:{public_key}" (or the
-/// record binding payload) with the device key's registry algorithm (`attestationAlg`, exact name; nil
-/// or empty: the DAC leaf key's algorithm), a valid registry-algorithm DAC chain to the pinned root,
+/// Verifies a device `info` attestation: the device signature over "{device_id}:{public_key}:{alg}" when
+/// the device reported its alg (`attestationAlg`, exact registry name), otherwise the legacy
+/// "{device_id}:{public_key}" accepted only for an ML-DSA-65 DAC key (or the record binding payload),
+/// with the device key's registry algorithm (`attestationAlg`; nil or empty: the DAC leaf key's algorithm), a valid registry-algorithm DAC chain to the pinned root,
 /// and a DAC leaf whose key is the device key of that same algorithm. There is no fallback to any
 /// other key or algorithm.
 func verifyDeviceAttestation(
@@ -272,16 +273,22 @@ func verifyDeviceAttestation(
     }
 
     let hasModernAttestationBinding = inputs.ctr != nil && !(inputs.vendor ?? "").isEmpty && !(inputs.recordID ?? "").isEmpty
-    let payloadStrings: [String] = hasModernAttestationBinding
-        ? [buildRecordAttestationPayload(id: inputs.id, key: inputs.key, ctr: inputs.ctr, vendor: inputs.vendor, recordID: inputs.recordID)]
-        : Array(Set([
-            buildRecordAttestationPayload(id: inputs.id, key: inputs.key, ctr: inputs.ctr, vendor: inputs.vendor, recordID: inputs.recordID),
-            "\(inputs.id):\(inputs.key)"
-        ]))
-    for payloadString in payloadStrings {
-        if alg.verify(publicKey: devicePublicKey, signature: signatureData, message: Data(payloadString.utf8)) {
-            return .success(())
+    let payloadString: String
+    if hasModernAttestationBinding {
+        payloadString = buildRecordAttestationPayload(id: inputs.id, key: inputs.key, ctr: inputs.ctr, vendor: inputs.vendor, recordID: inputs.recordID)
+    } else if declared != nil {
+        // Algorithm Binding: a device that reports its alg signs "{device_id}:{public_key}:{alg}".
+        payloadString = "\(inputs.id):\(inputs.key):\(alg.name)"
+    } else {
+        // Firmware that reports no alg signs the legacy "{device_id}:{public_key}", which is valid only
+        // for ML-DSA-65 keys. The form is chosen from the report alone; both are never tried.
+        guard alg.name == SignatureAlgorithms.legacyUnboundAlgorithmName else {
+            return trustFailure(inputs.id, "RECORD_ALG_UNSUPPORTED: a device that does not report its alg signs the legacy info proof, valid only for \(SignatureAlgorithms.legacyUnboundAlgorithmName)")
         }
+        payloadString = "\(inputs.id):\(inputs.key)"
+    }
+    if alg.verify(publicKey: devicePublicKey, signature: signatureData, message: Data(payloadString.utf8)) {
+        return .success(())
     }
     return trustFailure(inputs.id, "Attestation verification failed")
 }

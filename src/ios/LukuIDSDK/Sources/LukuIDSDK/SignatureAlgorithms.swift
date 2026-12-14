@@ -132,6 +132,25 @@ public enum SignatureAlgorithms {
     /// Every such key is ML-DSA-65. Records always name their `alg`.
     public static let legacyUndeclaredAlgorithmName = "ML-DSA-65"
 
+    /// dotluku "Algorithm Binding": the only algorithm that may use the legacy forms whose signed
+    /// payload does not contain `alg` (records before version 1.1, collector attestations of such
+    /// records, device protocol payloads from firmware that reports no `alg`). It was the only
+    /// algorithm when those forms were signed; any other algorithm in a legacy form is
+    /// RECORD_ALG_UNSUPPORTED.
+    public static let legacyUnboundAlgorithmName = "ML-DSA-65"
+
+    /// dotluku "Algorithm Binding": true when a record `version` ("M.m" or "M.m.p", a string of
+    /// decimal components) is 1.1 or later, so its canonical string carries `alg` right after the
+    /// public key. Absent, earlier, non-string or unparseable versions use the legacy form.
+    public static func recordVersionBindsAlgorithm(_ version: Any?) -> Bool {
+        guard let version = version as? String else { return false }
+        let parts = version.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 2 || parts.count == 3,
+              parts.allSatisfy({ part in !part.isEmpty && part.allSatisfy { $0.isASCII && $0.isNumber } }),
+              let major = Int(parts[0]), let minor = Int(parts[1]) else { return false }
+        return major > 1 || (major == 1 && minor >= 1)
+    }
+
     /// The default algorithm's registry entry.
     public static var defaultAlgorithm: SignatureAlgorithm {
         guard let alg = named(defaultAlgorithmName) else {

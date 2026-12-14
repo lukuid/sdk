@@ -179,11 +179,12 @@ final class SignatureAlgorithmsTests: XCTestCase {
         let alg = try XCTUnwrap(SignatureAlgorithms.named("ML-DSA-87"))
         let pair = try alg.generateKeyPair()
         let token = "app-capture-0123456789AB"
-        let canonical = "AR-TEST-1:\(pair.publicKey.base64EncodedString()):scan:LUKUID-1-2464-999000000000002:2464:1793769018:12000000:animal:\(token):v1.0.0:FDX-B:1.0:999000000000002:::prev:::"
+        let canonical = "AR-TEST-1:\(pair.publicKey.base64EncodedString()):ML-DSA-87:scan:LUKUID-1-2464-999000000000002:2464:1793769018:12000000:animal:\(token):v1.0.0:FDX-B:1.0:999000000000002:::prev:::"
         func reply(_ declared: String?) throws -> [String: Any] {
             let signature = try alg.sign(secretKey: pair.secretKey, message: Data(canonical.utf8))
             var record: [String: Any] = [
                 "id": "LUKUID-1-2464-999000000000002",
+                "version": "1.1",
                 "signature": signature,
                 "canonical_string": canonical,
                 "payload": ["nonce": token]
@@ -297,13 +298,14 @@ final class SignatureAlgorithmsTests: XCTestCase {
             if index == 1 { payload["genesis_hash"] = previous }
             var record: [String: Any] = [
                 "type": "scan", "vendor": "LUKUID", "id": "S\(base + index)", "device_id": device.deviceID, "public_key": publicKey,
-                "previous_signature": previous, "payload": payload, "identity": device.identity
+                "previous_signature": previous, "payload": payload, "identity": device.identity,
+                // Algorithm Binding: version 1.1 records sign their alg right after the public key.
+                "version": "1.1", "alg": alg.name
             ]
             let canonical = try XCTUnwrap(LukuFile.recomputeSignedCanonicalString(record, deviceID: device.deviceID, publicKey: publicKey))
             let signature = try alg.sign(secretKey: device.key.secretKey, message: Data(canonical.utf8)).base64EncodedString()
             record["canonical_string"] = canonical
             record["signature"] = signature
-            record["alg"] = alg.name
             records.append(record)
             previous = try XCTUnwrap(SignatureAlgorithms.digestLink(signature))
         }
