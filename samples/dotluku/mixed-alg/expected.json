@@ -23,5 +23,18 @@
     "critical_codes_include": [
       "RECORD_ALG_UNSUPPORTED"
     ]
+  },
+  "animalreader-hardware-mldsa87-exporter.luku": {
+    "trust_profile": "test",
+    "trusted_root": null,
+    "critical_codes": [],
+    "exporter_alg": "ML-DSA-87",
+    "device_id": "3A69C95D",
+    "record_types": [
+      "scan",
+      "location",
+      "custody"
+    ],
+    "record_alg": "ML-DSA-65"
   }
 }

@@ -274,3 +274,22 @@ describe('Shared mixed-algorithm sample (samples/dotluku/mixed-alg)', () => {
     for (const code of expected['mixed-algorithms-wrong-alg.luku'].critical_codes_include) assert.ok(codes.includes(code), code);
   });
 });
+
+describe('Real hardware evidence with an ML-DSA-87 exporter (samples/dotluku/mixed-alg)', () => {
+  const sampleDir = path.join(path.dirname(dir), 'dotluku', 'mixed-alg');
+  const want = JSON.parse(readFileSync(path.join(sampleDir, 'expected.json'), 'utf8'))['animalreader-hardware-mldsa87-exporter.luku'];
+  const open = async (): Promise<LukuFile> => LukuFile.openBytes(new Uint8Array(readFileSync(path.join(sampleDir, 'animalreader-hardware-mldsa87-exporter.luku'))));
+
+  it('verifies under the test profile with only the pinned LukuID root', async () => {
+    const luku = await open();
+    assert.deepEqual(critical(await luku.verify({ trustProfile: want.trust_profile })), want.critical_codes);
+    assert.equal(luku.manifest.exporter_alg, want.exporter_alg);
+    assert.equal(luku.blocks[0].device.device_id, want.device_id);
+    assert.deepEqual(luku.blocks[0].batch.map((record) => record.type), want.record_types);
+    assert.ok(luku.blocks[0].batch.every((record) => record.alg === want.record_alg));
+  });
+
+  it('fails under the prod profile', async () => {
+    assert.ok(critical(await (await open()).verify({ trustProfile: 'prod' })).includes('ATTESTATION_FAILED'));
+  });
+});
