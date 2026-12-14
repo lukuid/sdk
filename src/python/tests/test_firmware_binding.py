@@ -14,13 +14,14 @@ from lukuid_sdk.luku import Criticality, LukuFile, LukuVerifyOptions
 SAMPLES_DIR = Path(__file__).resolve().parents[3] / "samples" / "dotluku" / "test" / "1.1.0"
 SAMPLE_FILES = ["firmware-bound-environment.luku", "firmware-bound-reader.luku", "first-passable-verification-sample.luku"]
 SAMPLES = ["environment", "reader"]
-# Index of `firmware` in each type's canonical string, and whether it lives in `payload`.
+# Index of `firmware` in each type's canonical string (version 1.1 form: `alg` follows the
+# public key), and whether it lives in `payload`.
 SLOT = {
-    "scan": (9, True),
-    "environment": (7, True),
-    "attachment": (7, False),
-    "custody": (7, False),
-    "location": (6, False),
+    "scan": (10, True),
+    "environment": (8, True),
+    "attachment": (8, False),
+    "custody": (8, False),
+    "location": (7, False),
 }
 T = 1770823456
 NOTE = b"firmware-binding-attachment"

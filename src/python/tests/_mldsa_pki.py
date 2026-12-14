@@ -129,8 +129,10 @@ class MlDsaTestPki:
 
 def sign_record(device: DeviceKey, record: dict, device_id: str | None = None) -> str:
     """Sets canonical_string (independently recomputed per LUKU.md, incl. the Identity
-    Binding Suffix) and the ML-DSA-65 signature over it; returns the signature."""
+    Binding Suffix) and the ML-DSA-65 signature over it; returns the signature. Records
+    default to version "1.1", the Algorithm Binding form (`alg` after the public key)."""
     record.setdefault("alg", "ML-DSA-65")
+    record.setdefault("version", "1.1")
     canonical = _recompute_record_canonical_string(record, record["type"], device_id or device.device_id, device.public_key_base64)
     record["canonical_string"] = canonical
     record["signature"] = device.sign(canonical.encode("utf-8"))
@@ -182,7 +184,7 @@ def build_mldsa_envelope(pki: MlDsaTestPki, device: DeviceKey | None = None) -> 
     device = device or DeviceKey()
     identity, certs = pki.bind(device)
     record = {
-        "type": "environment", "id": "ENV-ENVELOPE-1", "version": "1.0.0",
+        "type": "environment", "id": "ENV-ENVELOPE-1", "version": "1.1",
         "previous_signature": genesis_link(device), "identity": identity,
         "payload": {"ctr": 4502, "timestamp_utc": 1770823456, "uptime_us": 3600000000, "firmware": "v1.0.0",
                     "temp_c": 22.4, "humidity_pct": 45.2, "genesis_hash": genesis_link(device)},

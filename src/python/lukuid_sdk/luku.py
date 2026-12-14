@@ -1481,6 +1481,29 @@ def _identity_binding_suffix(record: dict[str, Any]) -> list[str]:
 _LEGACY_DETACHED_SIGNATURE_FIELDS = ("dac_signature", "heartbeat_signature", "attestation_dac_signature", "attestation_signature", "signature")
 
 
+# dotluku "Algorithm Binding": records of version 1.1 or later sign their `alg` right after
+# the device public key; earlier (or absent/unparseable) versions are the legacy form, which
+# existed only for ML-DSA-65.
+ALG_BINDING_MIN_VERSION = (1, 1)
+LEGACY_FORM_ALG = "ML-DSA-65"
+
+
+def _alg_bound(version: Any) -> bool:
+    """True when a record `version` ("M.m" or "M.m.p", strings only) is 1.1 or later: its
+    canonical string carries `alg`. Absent, earlier or unparseable versions are the legacy form."""
+    if not isinstance(version, str):
+        return False
+    parts = version.split(".")
+    if len(parts) not in (2, 3) or not all(part.isdigit() and part.isascii() for part in parts):
+        return False
+    return (int(parts[0]), int(parts[1])) >= ALG_BINDING_MIN_VERSION
+
+
+def _alg_component(record: dict[str, Any]) -> list[str]:
+    """The `alg` structural-prefix component for the new form, nothing for the legacy form."""
+    return [str(record.get("alg") or "")] if _alg_bound(record.get("version")) else []
+
+
 def _record_alg_issues(
     record: dict[str, Any],
     identity: dict[str, Any],
@@ -1498,6 +1521,8 @@ def _record_alg_issues(
     entry = signature_algorithm(alg)
     if entry is None:
         reasons.append("does not declare alg" if alg is None else f"declares alg {alg!r}, which is not in the signature algorithm registry")
+    if entry is not None and not _alg_bound(record.get("version")) and alg != LEGACY_FORM_ALG:
+        reasons.append(f"has record version {record.get('version')!r}, whose legacy canonical form does not sign alg and is accepted only for {LEGACY_FORM_ALG}, not {alg!r}")
     identity_alg = identity.get("alg")
     if identity_alg is not None and identity_alg != alg:
         reasons.append(f"declares identity.alg {identity_alg!r}, which does not match the record alg {alg!r}")
@@ -1626,6 +1651,7 @@ def _recompute_record_canonical_string(
         return ":".join([
             device_id,
             public_key,
+            *_alg_component(record),
             "scan",
             str(record.get("id", "")),
             _canonical_scalar(payload.get("ctr")),
@@ -1653,6 +1679,7 @@ def _recompute_record_canonical_string(
         return ":".join([
             device_id,
             public_key,
+            *_alg_component(record),
             "environment",
             str(record.get("id", "")),
             _canonical_scalar(payload.get("ctr")),
@@ -1668,6 +1695,7 @@ def _recompute_record_canonical_string(
         return ":".join([
             device_id,
             public_key,
+            *_alg_component(record),
             "biometric",
             str(record.get("id") or payload.get("id") or ""),
             _canonical_scalar(payload.get("ctr")),
@@ -1687,6 +1715,7 @@ def _recompute_record_canonical_string(
             str(record.get("parent_signature") or ""),
             device_id,
             public_key,
+            *_alg_component(record),
             "attachment",
             str(record.get("id", "")),
             str(record.get("parent_id") or record.get("parent_record_id") or ""),
@@ -1702,6 +1731,7 @@ def _recompute_record_canonical_string(
             str(record.get("parent_signature") or ""),
             device_id,
             public_key,
+            *_alg_component(record),
             "location",
             str(record.get("parent_id") or record.get("parent_record_id") or ""),
             _canonical_scalar(record.get("timestamp_utc")),
@@ -1716,6 +1746,7 @@ def _recompute_record_canonical_string(
             str(record.get("parent_signature") or ""),
             device_id,
             public_key,
+            *_alg_component(record),
             "custody",
             str(record.get("id", "")),
             str(record.get("parent_id") or record.get("parent_record_id") or ""),
@@ -1739,6 +1770,7 @@ def _recompute_record_canonical_string(
             str(subject.get("type") or ""), str(subject.get("identifier") or ""),
             str(subject.get("commitment") or ""), _canonical_uint(record.get("valid_from_utc")),
             _canonical_uint(record.get("valid_until_utc")), str(signer_id),
+            *([str(collector.get("alg") or "")] if collector and _alg_bound(record.get("version")) else []),
         ])
 
     return None
@@ -1897,7 +1929,10 @@ def _evaluate_verification_record(
             issues.append(_issue("RECORD_VERIFICATION_COLLECTOR_ATTESTATION_SIGNATURE_MISMATCH", f"verification record {record_id} collector signature/algorithm differs from top-level fields.", Criticality.CRITICAL))
         ca_device_id = str(collector.get("device_id") or "")
         canonical = _recompute_record_canonical_string(record, "verification", block_device_id, block_public_key)
-        if signature_algorithm(ca_alg) is None or ca_device_id != block_device_id or not canonical or not block_public_key:
+        if not _alg_bound(record.get("version")) and ca_alg != LEGACY_FORM_ALG:
+            collector_verified = False
+            issues.append(_issue("RECORD_ALG_UNSUPPORTED", f"verification record {record_id} has version {record.get('version')!r}, whose legacy collector payload does not sign alg and is accepted only for {LEGACY_FORM_ALG}, not {ca_alg!r}.", Criticality.CRITICAL))
+        elif signature_algorithm(ca_alg) is None or ca_device_id != block_device_id or not canonical or not block_public_key:
             collector_verified = False
             issues.append(_issue("RECORD_VERIFICATION_COLLECTOR_ATTESTATION_INVALID", f"verification record {record_id} collector key cannot be established for offline verification.", Criticality.CRITICAL))
         else:
