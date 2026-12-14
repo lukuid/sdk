@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+use crate::algorithms::{self, registry_names, SignatureAlgorithm, SignatureSigner};
+#[cfg(test)]
 use crate::mldsa;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -14,7 +16,7 @@ use zip::write::FileOptions;
 use zip::{ZipArchive, ZipWriter};
 
 /// Genesis record (dotluku "Genesis Anchoring"): a native record is the Genesis Record iff
-/// its previous_signature equals base64(SHA-256(raw 1952-byte ML-DSA-65 public_key)),
+/// its previous_signature equals base64(SHA-256(raw public_key)) (any registry algorithm),
 /// whatever its ctr. Every link is the base64 of 32 bytes, so genesis is never detected by
 /// length. genesis_hash, when present, must equal that anchor. The key survives DAC reissue.
 fn genesis_record_issue(
@@ -28,12 +30,12 @@ fn genesis_record_issue(
         message,
         criticality: Criticality::Critical,
     };
-    let Some(anchor) = mldsa::genesis_anchor(public_key_b64) else {
+    let Some(anchor) = algorithms::genesis_anchor(public_key_b64) else {
         if genesis_hash.is_empty() {
             return None;
         }
         return Some(mismatch(format!(
-            "Genesis record for device {} cannot be anchored: device public key missing or not a 1952-byte ML-DSA-65 key.",
+            "Genesis record for device {} cannot be anchored: device public key missing or not a key of a registry signature algorithm.",
             device_id
         )));
     };
@@ -55,30 +57,35 @@ fn genesis_record_issue(
     None
 }
 
-/// dotluku "Signature Algorithm Profile": a device-signed record (or envelope) that is not
-/// ML-DSA-65 — a legacy Ed25519/ECDSA record, a wrong-length key or signature, or one that
-/// still carries the removed detached dac_signature/heartbeat_signature — is rejected.
+/// dotluku "Signature Algorithms": a device-signed record (or envelope) declares its `alg`,
+/// which must be in the registry, and its key and signature must have that algorithm's sizes;
+/// `identity.alg`, if present, must equal it. Otherwise (or for a record that still carries the
+/// removed detached dac_signature/heartbeat_signature) it is RECORD_ALG_UNSUPPORTED.
 fn record_alg_issues(record: &Value, public_key_b64: &str, context: &str) -> Vec<VerificationIssue> {
     let mut reasons = Vec::new();
-    // The spec requires every device-signed record to declare alg ML-DSA-65;
-    // a missing alg fails closed like a wrong one.
-    match record.get("alg").and_then(Value::as_str) {
-        Some(alg) if alg == mldsa::ALG => {}
-        Some(alg) => reasons.push(format!("record alg {alg}")),
-        None => reasons.push("record alg missing".to_string()),
-    }
-    let identity = record.get("identity");
-    if let Some(alg) = identity.and_then(|i| i.get("alg")).and_then(Value::as_str) {
-        if alg != mldsa::ALG {
-            reasons.push(format!("identity alg {alg}"));
+    // A missing alg fails closed like an unknown one.
+    let record_alg = record.get("alg");
+    let alg = record_alg.and_then(Value::as_str).and_then(SignatureAlgorithm::from_name);
+    if alg.is_none() {
+        match record_alg {
+            None => reasons.push("alg is missing".to_string()),
+            Some(value) => reasons.push(format!("alg {value} is not in the signature algorithm registry ({})", registry_names())),
         }
     }
-    if mldsa::decode_public_key_b64(public_key_b64).is_none() {
-        reasons.push("public_key is not a 1952-byte ML-DSA-65 key".to_string());
+    let identity = record.get("identity");
+    if let Some(identity_alg) = identity.and_then(|i| i.get("alg")) {
+        if Some(identity_alg) != record_alg {
+            reasons.push(format!("identity alg {identity_alg} does not match the record alg"));
+        }
     }
-    if let Some(sig) = record.get("signature").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-        if mldsa::decode_signature_b64(sig).is_none() {
-            reasons.push("signature is not a 3309-byte ML-DSA-65 signature".to_string());
+    if let Some(alg) = alg {
+        if alg.decode_public_key_b64(public_key_b64).is_none() {
+            reasons.push(format!("public_key is not a {}-byte {alg} key", alg.public_key_bytes()));
+        }
+        if let Some(sig) = record.get("signature").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            if alg.decode_signature_b64(sig).is_none() {
+                reasons.push(format!("signature is not a {}-byte {alg} signature", alg.signature_bytes()));
+            }
         }
     }
     for field in ["dac_signature", "heartbeat_signature"] {
@@ -95,9 +102,8 @@ fn record_alg_issues(record: &Value, public_key_b64: &str, context: &str) -> Vec
     vec![VerificationIssue {
         code: "RECORD_ALG_UNSUPPORTED".to_string(),
         message: format!(
-            "Record{} is not {} evidence: {}.",
+            "Record{} does not match its declared signature algorithm: {}.",
             context,
-            mldsa::ALG,
             reasons.join("; ")
         ),
         criticality: Criticality::Critical,
@@ -212,7 +218,7 @@ pub struct LukuVerifyOptions {
     pub require_continuity: bool,
     pub attachments: Option<HashMap<String, Vec<u8>>>,
     pub revocation_manager: Option<Arc<crate::revocation::RevocationManager>>,
-    /// Caller-pinned extra ML-DSA-65 root certificates (DER) trusted in addition to the
+    /// Caller-pinned extra registry-algorithm root certificates (DER) trusted in addition to the
     /// built-in LukuID root, e.g. a throwaway test PKI. Empty by default; chains to these
     /// roots are verified exactly like chains to the built-in root.
     pub additional_trusted_roots_der: Vec<Vec<u8>>,
@@ -458,13 +464,38 @@ impl LukuFile {
         self.manifest.extra.get("exporter_alg").and_then(Value::as_str)
     }
 
-    /// Pure ML-DSA-65 verification of a base64 signature with a base64 raw public key.
+    /// dotluku "manifest.sig": `exporter_alg` must be a registry algorithm, is required with
+    /// `exporter_public_key`, and the key must have that algorithm's length.
+    fn exporter_key_problem(&self) -> Option<String> {
+        let declared = self.manifest.extra.get("exporter_alg");
+        let alg = declared.and_then(Value::as_str).and_then(SignatureAlgorithm::from_name);
+        if let (Some(value), None) = (declared, alg) {
+            return Some(format!(
+                "manifest.json exporter_alg {value} is not in the signature algorithm registry ({}); manifest.sig cannot be verified.",
+                registry_names()
+            ));
+        }
+        let key = self.exporter_public_key()?;
+        let Some(alg) = alg else {
+            return Some("manifest.json publishes exporter_public_key without exporter_alg; manifest.sig cannot be verified.".to_string());
+        };
+        alg.decode_public_key_b64(key).is_none().then(|| {
+            format!(
+                "manifest.json exporter_public_key is not a raw {}-byte {alg} key; manifest.sig cannot be verified.",
+                alg.public_key_bytes()
+            )
+        })
+    }
+
+    /// Verification of a base64 signature with a base64 raw public key using the declared
+    /// registry algorithm `alg`; false for an algorithm outside the registry.
     fn verify_detached_signature(
+        alg: &str,
         public_key_b64: &str,
         payload: &[u8],
         signature_b64: &str,
     ) -> bool {
-        mldsa::verify_b64(public_key_b64, payload, signature_b64)
+        algorithms::verify_b64(alg, public_key_b64, payload, signature_b64)
     }
 
     /// Identity Binding Suffix (dotluku "Signature Algorithm Profile"):
@@ -1043,13 +1074,13 @@ impl LukuFile {
             let alg = ca.get("alg").and_then(Value::as_str).unwrap_or("");
             let signer = ca.get("device_id").and_then(Value::as_str).unwrap_or("");
             let canonical = Self::verification_payload(record, signer);
-            if alg != mldsa::ALG {
-                issues.push(VerificationIssue { code: "RECORD_ALG_UNSUPPORTED".into(), message: format!("verification record {record_id} collector_attestation uses {alg}, only {} is accepted.", mldsa::ALG), criticality: Criticality::Critical });
+            if SignatureAlgorithm::from_name(alg).is_none() {
+                issues.push(VerificationIssue { code: "RECORD_ALG_UNSUPPORTED".into(), message: format!("verification record {record_id} collector_attestation uses {alg}, which is not in the signature algorithm registry ({}).", registry_names()), criticality: Criticality::Critical });
             }
             let verified = sig == record.get("signature").and_then(Value::as_str).unwrap_or("")
                 && alg == record.get("alg").and_then(Value::as_str).unwrap_or("")
-                && alg == mldsa::ALG && signer == block_device_id
-                && mldsa::verify_b64(block_public_key, canonical.as_bytes(), sig);
+                && signer == block_device_id
+                && algorithms::verify_b64(alg, block_public_key, canonical.as_bytes(), sig);
             collector_verified = Some(verified);
             if !verified {
                 issues.push(VerificationIssue { code: "RECORD_VERIFICATION_COLLECTOR_ATTESTATION_INVALID".into(), message: format!("verification record {record_id} collector signature could not be authenticated."), criticality: Criticality::Critical });
@@ -1165,7 +1196,7 @@ impl LukuFile {
                 ) {
                     // Signature Digest Link: the link is base64(SHA-256(raw previous signature)).
                     if !previous_signature.is_empty()
-                        && mldsa::signature_digest_link(last_sig).as_deref() != Some(previous_signature)
+                        && algorithms::signature_digest_link(last_sig).as_deref() != Some(previous_signature)
                     {
                         should_split = true;
                     }
@@ -1610,7 +1641,7 @@ impl LukuFile {
                     );
                 }
             } else {
-                let result = crate::attestation::verify_dac_binding(
+                let result = crate::attestation::verify_dac_binding_for_alg(
                     &crate::attestation::IdentityBindingInputs {
                         public_key: public_key.to_string(),
                         bound_serial: dac_serial.map(String::from),
@@ -1620,6 +1651,7 @@ impl LukuFile {
                         trust_profile: options.trust_profile.clone(),
                         additional_trusted_roots_der: options.additional_trusted_roots_der.clone(),
                     },
+                    envelope.get("alg").and_then(Value::as_str),
                     options.revocation_manager.as_deref(),
                 );
                 if !result.ok {
@@ -1713,7 +1745,7 @@ impl LukuFile {
                     .and_then(|i| i.get("last_sync_utc"))
                     .and_then(|v| v.as_i64())
                     .or_else(|| envelope.get("last_sync_utc").and_then(|v| v.as_i64()));
-                let result = crate::attestation::verify_slac_binding(
+                let result = crate::attestation::verify_slac_binding_for_alg(
                     &crate::attestation::IdentityBindingInputs {
                         public_key: public_key.to_string(),
                         bound_serial: slac_serial.map(String::from),
@@ -1727,6 +1759,7 @@ impl LukuFile {
                         trust_profile: options.trust_profile.clone(),
                         additional_trusted_roots_der: options.additional_trusted_roots_der.clone(),
                     },
+                    envelope.get("alg").and_then(Value::as_str),
                     options.revocation_manager.as_deref(),
                 );
                 if !result.ok {
@@ -1784,7 +1817,8 @@ impl LukuFile {
                 },
             );
         } else if !public_key.is_empty() {
-            let is_valid = Self::verify_detached_signature(public_key, canonical.as_bytes(), sig);
+            let alg = envelope.get("alg").and_then(Value::as_str).unwrap_or("");
+            let is_valid = Self::verify_detached_signature(alg, public_key, canonical.as_bytes(), sig);
             if !is_valid {
                 Self::push_issue(
                     &mut issues,
@@ -2041,21 +2075,16 @@ impl LukuFile {
                     criticality: Criticality::Critical,
                 },
             );
-        } else if self.exporter_alg().is_some_and(|alg| alg != mldsa::ALG)
-            || self.exporter_public_key().is_some_and(|key| mldsa::decode_public_key_b64(key).is_none())
-        {
+        } else if let Some(message) = self.exporter_key_problem() {
             Self::push_issue(&mut issues, debug_logging, Some("archive"), VerificationIssue {
                 code: "RECORD_ALG_UNSUPPORTED".to_string(),
-                message: format!(
-                    "The manifest exporter key is not {} (exporter_alg {:?}); manifest.sig cannot be accepted.",
-                    mldsa::ALG,
-                    self.exporter_alg()
-                ),
+                message,
                 criticality: Criticality::Critical,
             });
-        } else if let Some(public_key) = self.exporter_public_key() {
+        } else if let (Some(public_key), Some(alg)) = (self.exporter_public_key(), self.exporter_alg()) {
             if let Some(manifest_raw) = &self.manifest_raw {
                 if !Self::verify_detached_signature(
+                    alg,
                     public_key,
                     manifest_raw.as_bytes(),
                     &self.manifest_sig,
@@ -2273,9 +2302,8 @@ impl LukuFile {
                     VerificationIssue {
                         code: "RECORD_ALG_UNSUPPORTED".to_string(),
                         message: format!(
-                            "Block {} carries the removed detached attestation_dac_signature/heartbeat_signature (legacy, not {} evidence).",
-                            i,
-                            mldsa::ALG
+                            "Block {} carries the removed detached attestation_dac_signature/heartbeat_signature (legacy evidence).",
+                            i
                         ),
                         criticality: Criticality::Critical,
                     },
@@ -2475,7 +2503,7 @@ impl LukuFile {
                         if let Some(last_sig) = last_sigs.get(device_id) {
                             // Signature Digest Link: previous_signature must equal
                             // base64(SHA-256(raw decoded signature of the preceding record)).
-                            if mldsa::signature_digest_link(last_sig).as_deref() != Some(prev_record_sig) {
+                            if algorithms::signature_digest_link(last_sig).as_deref() != Some(prev_record_sig) {
                                 if debug_logging {
                                     Self::debug_log(format!(
                                         "{record_context} previous_signature expected={} actual={}",
@@ -2571,7 +2599,7 @@ impl LukuFile {
 
                     // Attestation Verification
                     if !options.allow_untrusted_roots {
-                        use crate::attestation::{verify_dac_binding, IdentityBindingInputs};
+                        use crate::attestation::{verify_dac_binding_for_alg, IdentityBindingInputs};
 
                         let mut dac_chain = block_dac_chain.clone();
                         // Support record-level certificates if they exist (identity.dac_der, etc)
@@ -2649,7 +2677,7 @@ impl LukuFile {
                                 additional_trusted_roots_der: options.additional_trusted_roots_der.clone(),
                             };
 
-                            let result = verify_dac_binding(&inputs, options.revocation_manager.as_deref());
+                            let result = verify_dac_binding_for_alg(&inputs, record.get("alg").and_then(Value::as_str), options.revocation_manager.as_deref());
                             if !result.ok {
                                 if debug_logging {
                                     Self::debug_log(format!(
@@ -2678,7 +2706,7 @@ impl LukuFile {
 
                     // Heartbeat (SLAC) Verification
                     if !options.allow_untrusted_roots {
-                        use crate::attestation::{verify_slac_binding, IdentityBindingInputs};
+                        use crate::attestation::{verify_slac_binding_for_alg, IdentityBindingInputs};
 
                         let mut slac_chain = block_slac_chain.clone();
                         // Support record-level certificates if they exist
@@ -2758,7 +2786,7 @@ impl LukuFile {
                                 additional_trusted_roots_der: options.additional_trusted_roots_der.clone(),
                             };
 
-                            let result = verify_slac_binding(&inputs, options.revocation_manager.as_deref());
+                            let result = verify_slac_binding_for_alg(&inputs, record.get("alg").and_then(Value::as_str), options.revocation_manager.as_deref());
                             if !result.ok {
                                 if debug_logging {
                                     Self::debug_log(format!(
@@ -2974,9 +3002,10 @@ impl LukuFile {
 
                     // Signature verification
                     if !skips_device_signature && !sig.is_empty() && !canonical.is_empty() {
-                        // Pure ML-DSA-65 over the exact stored canonical string; a key or
-                        // signature of any other length never verifies.
-                        if !Self::verify_detached_signature(public_key, canonical.as_bytes(), sig) {
+                        // The record's declared registry algorithm over the exact stored canonical
+                        // string; an unknown alg, or a key or signature of another length, never verifies.
+                        let alg = record.get("alg").and_then(Value::as_str).unwrap_or("");
+                        if !Self::verify_detached_signature(alg, public_key, canonical.as_bytes(), sig) {
                             if debug_logging {
                                 Self::debug_log(format!(
                                     "{record_context} record_verify failed sig_len={} public_key_len={}",
@@ -3457,13 +3486,51 @@ impl LukuFile {
         }
     }
 
+    /// Sets `exporter_alg` / `exporter_public_key` from the exporter key for a fresh export, unless
+    /// the caller supplied them in `manifest_extra` (the caller's explicit values are kept, as
+    /// before; a value that does not match the key makes the archive fail verification).
+    fn default_exporter_key(manifest: &mut LukuManifest, exporter_key: &(impl SignatureSigner + ?Sized)) {
+        manifest
+            .extra
+            .entry("exporter_alg".to_string())
+            .or_insert_with(|| Value::String(exporter_key.signature_algorithm().name().to_string()));
+        manifest
+            .extra
+            .entry("exporter_public_key".to_string())
+            .or_insert_with(|| Value::String(BASE64.encode(exporter_key.public_key_bytes())));
+    }
+
+    /// Sets `exporter_alg` / `exporter_public_key` from the exporter key (dotluku "manifest.sig");
+    /// used when an existing archive is re-signed (append, merge).
+    fn apply_exporter_key(manifest: &mut LukuManifest, exporter_key: &(impl SignatureSigner + ?Sized)) {
+        manifest.extra.insert(
+            "exporter_alg".to_string(),
+            Value::String(exporter_key.signature_algorithm().name().to_string()),
+        );
+        manifest.extra.insert(
+            "exporter_public_key".to_string(),
+            Value::String(BASE64.encode(exporter_key.public_key_bytes())),
+        );
+    }
+
+    /// Signs the exact manifest bytes with the exporter key and checks the signature before it
+    /// is published.
+    fn sign_manifest(exporter_key: &(impl SignatureSigner + ?Sized), manifest_json: &str) -> Result<String, String> {
+        let alg = exporter_key.signature_algorithm();
+        let signature = exporter_key.sign_message(manifest_json.as_bytes());
+        if !alg.verify(&exporter_key.public_key_bytes(), manifest_json.as_bytes(), &signature) {
+            return Err("The exporter key does not produce a verifiable manifest signature".to_string());
+        }
+        Ok(BASE64.encode(signature))
+    }
+
     pub fn export_blocks_with_manifest<P: AsRef<Path>>(
         path: P,
         mut blocks: Vec<LukuBlock>,
         attachments: HashMap<String, Vec<u8>>,
         description: String,
         manifest_extra: HashMap<String, Value>,
-        exporter_key: &mldsa::SigningKey,
+        exporter_key: &(impl SignatureSigner + ?Sized),
         options: LukuExportOptions,
     ) -> Result<(), String> {
         let timestamp = std::time::SystemTime::now()
@@ -3483,14 +3550,8 @@ impl LukuFile {
 
         Self::apply_export_options(&mut manifest, &options)?;
 
-        manifest
-            .extra
-            .entry("exporter_public_key".to_string())
-            .or_insert_with(|| Value::String(mldsa::public_key_b64(exporter_key)));
-        manifest
-            .extra
-            .entry("exporter_alg".to_string())
-            .or_insert_with(|| Value::String(mldsa::ALG.to_string()));
+        // Always the signer's own key and algorithm; caller-provided values are never trusted.
+        Self::default_exporter_key(&mut manifest, exporter_key);
 
         let mut prev_hash = None;
         for (index, block) in blocks.iter_mut().enumerate() {
@@ -3519,7 +3580,7 @@ impl LukuFile {
         manifest.blocks_hash = format!("{:x}", hasher.finalize());
 
         let manifest_json = serde_json::to_string_pretty(&manifest).unwrap();
-        let manifest_sig = mldsa::sign_b64(exporter_key, manifest_json.as_bytes());
+        let manifest_sig = Self::sign_manifest(exporter_key, &manifest_json)?;
         let seals_raw = crate::archive_seals::create(manifest_json.as_bytes(), timestamp as i64)?;
 
         let luku = Self {
@@ -3543,7 +3604,7 @@ impl LukuFile {
         path: P,
         device: LukuDeviceIdentity,
         attachments: HashMap<String, Vec<u8>>,
-        exporter_key: &mldsa::SigningKey,
+        exporter_key: &(impl SignatureSigner + ?Sized),
         options: LukuExportOptions,
     ) -> Result<(), String> {
         Self::export_with_identity(records, path, device, attachments, exporter_key, options)
@@ -3554,7 +3615,7 @@ impl LukuFile {
         path: P,
         device: LukuDeviceIdentity,
         attachments: HashMap<String, Vec<u8>>,
-        exporter_key: &mldsa::SigningKey,
+        exporter_key: &(impl SignatureSigner + ?Sized),
         options: LukuExportOptions,
     ) -> Result<(), String> {
         let record_count = records.len();
@@ -3575,7 +3636,7 @@ impl LukuFile {
         &mut self,
         records: Vec<Value>,
         device: LukuDeviceIdentity,
-        exporter_key: &mldsa::SigningKey,
+        exporter_key: &(impl SignatureSigner + ?Sized),
     ) -> Result<(), String> {
         // Create a new block
         let last_block = self.blocks.last();
@@ -3609,9 +3670,10 @@ impl LukuFile {
         hasher.update(blocks_content.as_bytes());
         self.manifest.blocks_hash = format!("{:x}", hasher.finalize());
         self.manifest.created_at_utc = timestamp;
+        Self::apply_exporter_key(&mut self.manifest, exporter_key);
 
         let manifest_json = serde_json::to_string_pretty(&self.manifest).unwrap();
-        self.manifest_sig = mldsa::sign_b64(exporter_key, manifest_json.as_bytes());
+        self.manifest_sig = Self::sign_manifest(exporter_key, &manifest_json)?;
         self.seals_raw = Some(crate::archive_seals::create(manifest_json.as_bytes(), timestamp as i64)?);
         self.manifest_raw = Some(manifest_json);
         self.blocks_raw = Some(blocks_content);
@@ -3628,7 +3690,7 @@ impl LukuFile {
         mut record: Value,
         response_bytes: Option<Vec<u8>>,
         device: LukuDeviceIdentity,
-        exporter_key: &mldsa::SigningKey,
+        exporter_key: &(impl SignatureSigner + ?Sized),
     ) -> Result<(), String> {
         if record.get("type").and_then(Value::as_str) != Some("verification") {
             return Err("record.type must be 'verification'".into());
@@ -3658,7 +3720,7 @@ impl LukuFile {
     pub fn merge(
         &mut self,
         other: LukuFile,
-        exporter_key: &mldsa::SigningKey,
+        exporter_key: &(impl SignatureSigner + ?Sized),
     ) -> Result<(), String> {
         for mut block in other.blocks {
             block.block_id = self.blocks.len() as u32;
@@ -3693,9 +3755,10 @@ impl LukuFile {
         hasher.update(blocks_content.as_bytes());
         self.manifest.blocks_hash = format!("{:x}", hasher.finalize());
         self.manifest.created_at_utc = timestamp;
+        Self::apply_exporter_key(&mut self.manifest, exporter_key);
 
         let manifest_json = serde_json::to_string_pretty(&self.manifest).unwrap();
-        self.manifest_sig = mldsa::sign_b64(exporter_key, manifest_json.as_bytes());
+        self.manifest_sig = Self::sign_manifest(exporter_key, &manifest_json)?;
         self.seals_raw = Some(crate::archive_seals::create(manifest_json.as_bytes(), timestamp as i64)?);
         self.manifest_raw = Some(manifest_json);
         self.blocks_raw = Some(blocks_content);

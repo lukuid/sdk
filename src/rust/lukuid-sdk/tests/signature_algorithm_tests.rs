@@ -1,0 +1,494 @@
+// SPDX-License-Identifier: Apache-2.0
+// dotluku "Signature Algorithms": the registry matches the shared samples/algorithms files, every
+// shared vector behaves as expected, and one archive can carry several algorithms (devices,
+// exporter key, seals, certificate levels), each checked with its own declared algorithm.
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+use lukuid_sdk::algorithms::{self, SignatureAlgorithm, SignatureKeyPair};
+use lukuid_sdk::luku::{LukuDeviceIdentity, LukuExportOptions, LukuFile, LukuVerifyOptions};
+use lukuid_sdk::{Criticality, VerificationIssue, DEFAULT_SIGNATURE_ALG, SIGNATURE_ALGORITHMS};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+fn samples() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../samples")
+}
+
+fn read_json(path: PathBuf) -> Value {
+    serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+}
+
+fn alg(name: &str) -> SignatureAlgorithm {
+    SignatureAlgorithm::from_name(name).unwrap()
+}
+
+fn critical(issues: &[VerificationIssue]) -> Vec<String> {
+    issues.iter().filter(|i| i.criticality == Criticality::Critical).map(|i| i.code.clone()).collect()
+}
+
+fn random_seed() -> [u8; 32] {
+    use rand_core::{OsRng, RngCore};
+    let mut seed = [0u8; 32];
+    OsRng.fill_bytes(&mut seed);
+    seed
+}
+
+// ---------------------------------------------------------------- registry and vectors
+
+#[test]
+fn registry_matches_samples_registry_json() {
+    let registry = read_json(samples().join("algorithms/registry.json"));
+    assert_eq!(registry["default"], json!(DEFAULT_SIGNATURE_ALG));
+    let ours: Vec<Value> = SIGNATURE_ALGORITHMS
+        .iter()
+        .map(|a| json!({ "name": a.name(), "oid": a.oid(), "public_key_bytes": a.public_key_bytes(), "signature_bytes": a.signature_bytes() }))
+        .collect();
+    let shared: Vec<Value> = registry["algorithms"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| json!({ "name": a["name"], "oid": a["oid"], "public_key_bytes": a["public_key_bytes"], "signature_bytes": a["signature_bytes"] }))
+        .collect();
+    assert_eq!(ours, shared);
+    for a in SIGNATURE_ALGORITHMS {
+        assert_eq!(SignatureAlgorithm::from_name(a.name()), Some(*a));
+        assert_eq!(SignatureAlgorithm::from_oid(a.oid()), Some(*a));
+    }
+    assert_eq!(SignatureAlgorithm::default_alg().name(), DEFAULT_SIGNATURE_ALG);
+}
+
+#[test]
+fn shared_vectors_behave_as_expected() {
+    let vectors = read_json(samples().join("algorithms/vectors.json"));
+    for vector in vectors["vectors"].as_array().unwrap() {
+        let name = vector["name"].as_str().unwrap();
+        let alg_name = vector["alg"].as_str().unwrap();
+        let key = vector["public_key"].as_str().unwrap();
+        let signature = vector["signature"].as_str().unwrap();
+        let message = vector["message"].as_str().unwrap().as_bytes();
+        let entry = SignatureAlgorithm::from_name(alg_name);
+        match vector["expect"].as_str().unwrap() {
+            "valid" => {
+                let entry = entry.unwrap_or_else(|| panic!("{name}"));
+                assert!(entry.verify_b64(key, message, signature), "{name}");
+                if let Some(seed_hex) = vector["seed_hex"].as_str() {
+                    let seed: [u8; 32] = hex::decode(seed_hex).unwrap().try_into().unwrap();
+                    assert_eq!(entry.key_from_seed(&seed).public_key_b64(), key, "{name}");
+                }
+            }
+            "invalid" => {
+                let entry = entry.unwrap_or_else(|| panic!("{name}"));
+                assert!(entry.decode_public_key_b64(key).is_some() && entry.decode_signature_b64(signature).is_some(), "{name}");
+                assert!(!entry.verify_b64(key, message, signature), "{name}");
+            }
+            "malformed" => {
+                let entry = entry.unwrap_or_else(|| panic!("{name}"));
+                assert!(entry.decode_public_key_b64(key).is_none() || entry.decode_signature_b64(signature).is_none(), "{name}");
+                assert!(!entry.verify_b64(key, message, signature), "{name}");
+            }
+            "unsupported" => {
+                assert!(entry.is_none(), "{name}");
+                assert!(!algorithms::verify_b64(alg_name, key, message, signature), "{name}");
+            }
+            other => panic!("unknown expectation {other}"),
+        }
+    }
+}
+
+#[test]
+fn self_test_known_answers_match_shared_vectors() {
+    let vectors = read_json(samples().join("algorithms/vectors.json"));
+    let shared: Vec<(String, String, String, String)> = vectors["known_answers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|k| {
+            let s = |f: &str| k[f].as_str().unwrap().to_string();
+            (s("alg"), s("public_key_sha256"), s("secret_key_sha256"), s("deterministic_signature_sha256"))
+        })
+        .collect();
+    let ours: Vec<(String, String, String, String)> = lukuid_sdk::SELF_TEST_KNOWN_ANSWERS
+        .iter()
+        .map(|(a, b, c, d)| (a.to_string(), b.to_string(), c.to_string(), d.to_string()))
+        .collect();
+    assert_eq!(ours, shared);
+    let seed: [u8; 32] = std::array::from_fn(|i| i as u8);
+    for a in SIGNATURE_ALGORITHMS {
+        let (_, pk, sk, sig) = ours.iter().find(|k| k.0 == a.name()).unwrap_or_else(|| panic!("{a} needs a known answer"));
+        let key = a.key_from_seed(&seed);
+        assert_eq!(&hex::encode(Sha256::digest(key.public_key_bytes())), pk);
+        assert_eq!(&hex::encode(Sha256::digest(key.secret_key_bytes())), sk);
+        let signature = key.sign_deterministic(format!("LUKUID-KAT-{}", a.name()).as_bytes());
+        assert_eq!(&hex::encode(Sha256::digest(signature)), sig);
+    }
+    let results = lukuid_sdk::LukuidSdk::self_test();
+    for a in SIGNATURE_ALGORITHMS {
+        let tag = a.name().replace('-', "");
+        for suffix in ["KEYGEN-01", "SIGN-01", "VERIFY-01", "REJECT-MSG-01", "REJECT-SIG-01"] {
+            let id = format!("LUKUID-KAT-{tag}-{suffix}");
+            assert!(results.iter().any(|r| r.id == id && r.passed && r.alg == a.name()), "{id}: {results:?}");
+        }
+    }
+}
+
+#[test]
+fn hedged_signatures_differ_and_verify() {
+    for a in SIGNATURE_ALGORITHMS {
+        let key = a.generate();
+        let one = key.sign(b"m");
+        let two = key.sign(b"m");
+        assert_eq!(one.len(), a.signature_bytes());
+        assert_ne!(one, two, "{a} signing must be hedged");
+        assert!(a.verify(&key.public_key_bytes(), b"m", &one));
+        assert!(a.verify(&key.public_key_bytes(), b"m", &two));
+        let other = SIGNATURE_ALGORITHMS.iter().find(|o| *o != a).unwrap();
+        assert!(!other.verify(&key.public_key_bytes(), b"m", &one));
+        let restored = a.key_from_seed(&key.seed());
+        assert_eq!(restored.public_key_bytes(), key.public_key_bytes());
+    }
+}
+
+// ---------------------------------------------------------------- multi-algorithm test PKI
+
+fn tlv(tag: u8, content: &[u8]) -> Vec<u8> {
+    let mut out = vec![tag];
+    let len = content.len();
+    if len < 0x80 {
+        out.push(len as u8);
+    } else {
+        let bytes: Vec<u8> = len.to_be_bytes().iter().copied().skip_while(|b| *b == 0).collect();
+        out.push(0x80 | bytes.len() as u8);
+        out.extend(bytes);
+    }
+    out.extend_from_slice(content);
+    out
+}
+
+fn seq(parts: &[Vec<u8>]) -> Vec<u8> {
+    tlv(0x30, &parts.concat())
+}
+
+fn integer(bytes: &[u8]) -> Vec<u8> {
+    let mut content = bytes.to_vec();
+    if content.first().is_some_and(|b| b & 0x80 != 0) {
+        content.insert(0, 0);
+    }
+    tlv(0x02, &content)
+}
+
+fn oid(dotted: &str) -> Vec<u8> {
+    let parts: Vec<u64> = dotted.split('.').map(|p| p.parse().unwrap()).collect();
+    let mut out = vec![(40 * parts[0] + parts[1]) as u8];
+    for part in &parts[2..] {
+        let mut chunk = vec![(part & 0x7f) as u8];
+        let mut value = part >> 7;
+        while value > 0 {
+            chunk.insert(0, ((value & 0x7f) as u8) | 0x80);
+            value >>= 7;
+        }
+        out.extend(chunk);
+    }
+    tlv(0x06, &out)
+}
+
+fn alg_id(a: SignatureAlgorithm) -> Vec<u8> {
+    seq(&[oid(a.oid())])
+}
+
+fn name(attrs: &[(&str, &str)]) -> Vec<u8> {
+    let rdns: Vec<Vec<u8>> = attrs.iter().map(|(t, v)| tlv(0x31, &seq(&[oid(t), tlv(0x0c, v.as_bytes())]))).collect();
+    seq(&rdns)
+}
+
+fn time(unix: i64) -> Vec<u8> {
+    let t = chrono::DateTime::from_timestamp(unix, 0).unwrap();
+    tlv(0x18, t.format("%Y%m%d%H%M%SZ").to_string().as_bytes())
+}
+
+fn bit_string(bytes: &[u8]) -> Vec<u8> {
+    let mut content = vec![0u8];
+    content.extend_from_slice(bytes);
+    tlv(0x03, &content)
+}
+
+const O: &str = "2.5.4.10";
+const OU: &str = "2.5.4.11";
+const CN: &str = "2.5.4.3";
+const NOT_BEFORE: i64 = 1767225600;
+const NOT_AFTER: i64 = 2713910400;
+
+/// An X.509 v3 certificate: SPKI of the subject key's algorithm, signed with the issuer key's.
+fn certificate(serial: &[u8], issuer: &[u8], subject: &[u8], subject_alg: SignatureAlgorithm, subject_key: &[u8], issuer_key: &SignatureKeyPair) -> Vec<u8> {
+    let tbs = seq(&[
+        tlv(0xa0, &integer(&[2])),
+        integer(serial),
+        alg_id(issuer_key.alg()),
+        issuer.to_vec(),
+        seq(&[time(NOT_BEFORE), time(NOT_AFTER)]),
+        subject.to_vec(),
+        seq(&[alg_id(subject_alg), bit_string(subject_key)]),
+    ]);
+    let signature = issuer_key.sign(&tbs);
+    seq(&[tbs, alg_id(issuer_key.alg()), bit_string(&signature)])
+}
+
+struct Pki {
+    root_der: Vec<u8>,
+    intermediate_der: Vec<u8>,
+    manufacturer_name: Vec<u8>,
+    manufacturer_key: SignatureKeyPair,
+    manufacturer_der: Vec<u8>,
+    heartbeat_name: Vec<u8>,
+    heartbeat_key: SignatureKeyPair,
+    heartbeat_der: Vec<u8>,
+}
+
+/// Root ML-DSA-65 -> intermediate ML-DSA-87 (OU lukuid-dev) -> authorities ML-DSA-65.
+fn mixed_pki() -> Pki {
+    let root_key = alg("ML-DSA-65").key_from_seed(&random_seed());
+    let root_name = name(&[(O, "LukuID Test"), (CN, "Mixed Test Root")]);
+    let root_der = certificate(&[1], &root_name, &root_name, root_key.alg(), &root_key.public_key_bytes(), &root_key);
+    let intermediate_key = alg("ML-DSA-87").key_from_seed(&random_seed());
+    let intermediate_name = name(&[(O, "LukuID Test"), (OU, "lukuid-dev"), (CN, "Mixed Test Intermediate")]);
+    let intermediate_der = certificate(&[2], &root_name, &intermediate_name, intermediate_key.alg(), &intermediate_key.public_key_bytes(), &root_key);
+    let manufacturer_key = alg("ML-DSA-65").key_from_seed(&random_seed());
+    let manufacturer_name = name(&[(O, "LukuID Test"), (CN, "Mixed Test Manufacturer")]);
+    let manufacturer_der = certificate(&[3], &intermediate_name, &manufacturer_name, manufacturer_key.alg(), &manufacturer_key.public_key_bytes(), &intermediate_key);
+    let heartbeat_key = alg("ML-DSA-65").key_from_seed(&random_seed());
+    let heartbeat_name = name(&[(O, "LukuID Test"), (CN, "Mixed Test Heartbeat")]);
+    let heartbeat_der = certificate(&[4], &intermediate_name, &heartbeat_name, heartbeat_key.alg(), &heartbeat_key.public_key_bytes(), &intermediate_key);
+    Pki { root_der, intermediate_der, manufacturer_name, manufacturer_key, manufacturer_der, heartbeat_name, heartbeat_key, heartbeat_der }
+}
+
+struct Device {
+    key: SignatureKeyPair,
+    public_key_b64: String,
+    device_id: String,
+    certs: HashMap<String, String>,
+    root_fingerprint: String,
+}
+
+fn device(pki: &Pki, alg_name: &str) -> Device {
+    let key = alg(alg_name).key_from_seed(&random_seed());
+    let pk = key.public_key_bytes();
+    let device_id = hex::encode_upper(&pk[..4]);
+    let dac = certificate(&[0xa1, 2, 3, 4], &pki.manufacturer_name, &name(&[(O, "LUKUID"), (CN, &device_id)]), key.alg(), &pk, &pki.manufacturer_key);
+    let slac = certificate(&[0x51, 0xac, 0, 1], &pki.heartbeat_name, &name(&[(O, "LUKUID"), (CN, &format!("SLAC {device_id}"))]), key.alg(), &pk, &pki.heartbeat_key);
+    let root_fingerprint = hex::encode(Sha256::digest(&pki.root_der));
+    let certs = HashMap::from([
+        ("dac_der".to_string(), BASE64.encode(&dac)),
+        ("attestation_manufacturer_der".to_string(), BASE64.encode(&pki.manufacturer_der)),
+        ("attestation_intermediate_der".to_string(), BASE64.encode(&pki.intermediate_der)),
+        ("attestation_root_fingerprint".to_string(), root_fingerprint.clone()),
+        ("slac_der".to_string(), BASE64.encode(&slac)),
+        ("heartbeat_der".to_string(), BASE64.encode(&pki.heartbeat_der)),
+        ("heartbeat_intermediate_der".to_string(), BASE64.encode(&pki.intermediate_der)),
+        ("heartbeat_root_fingerprint".to_string(), root_fingerprint.clone()),
+    ]);
+    Device { public_key_b64: BASE64.encode(&pk), device_id, key, certs, root_fingerprint }
+}
+
+impl Device {
+    fn identity(&self) -> LukuDeviceIdentity {
+        LukuDeviceIdentity { device_id: self.device_id.clone(), public_key: self.public_key_b64.clone(), vendor: Some("LUKUID".to_string()) }
+    }
+
+    /// Two chained, signed native scans from genesis.
+    fn scans(&self, base: u64) -> Vec<Value> {
+        let alg_name = self.key.alg().name();
+        let mut previous = BASE64.encode(Sha256::digest(BASE64.decode(&self.public_key_b64).unwrap()));
+        let mut records = Vec::new();
+        for i in 1..=2u64 {
+            let mut record = json!({
+                "type": "scan",
+                "id": format!("S{}", base + i),
+                "previous_signature": previous,
+                "alg": alg_name,
+                "identity": {
+                    "version": 1, "alg": alg_name, "dac_serial": "00a1020304", "slac_serial": "51ac0001",
+                    "attestation_root_fingerprint": self.root_fingerprint,
+                    "heartbeat_root_fingerprint": self.root_fingerprint,
+                    "last_sync_utc": 1_767_300_000,
+                },
+                "payload": {
+                    "ctr": i, "timestamp_utc": 1_767_400_000 + base + i * 60, "uptime_us": 1000000,
+                    "firmware": "v1.0.0", "profile": "animal", "protocol": "FDX-B", "scan_version": "1.0.0",
+                    "tag_id": format!("98200000000{:04}", base + i), "temperature_c": 38.5
+                }
+            });
+            let canonical = LukuFile::recompute_canonical_string(&record, &self.device_id, &self.public_key_b64).unwrap();
+            let signature = self.key.sign_b64(canonical.as_bytes());
+            record["canonical_string"] = json!(canonical);
+            record["signature"] = json!(signature);
+            previous = algorithms::signature_digest_link(&signature).unwrap();
+            records.push(record);
+        }
+        records
+    }
+}
+
+fn export(exporter: &SignatureKeyPair, blocks: Vec<(&Device, Vec<Value>)>) -> LukuFile {
+    let blocks = blocks
+        .into_iter()
+        .enumerate()
+        .map(|(i, (device, records))| LukuFile::build_block_from_records(i as u32, 0, None, &device.identity(), records, Some(&device.certs)))
+        .collect();
+    let path = std::env::temp_dir().join(format!("mixed-alg-{}.luku", hex::encode(random_seed())));
+    LukuFile::export_blocks_with_manifest(&path, blocks, HashMap::new(), "mixed".into(), HashMap::new(), exporter, LukuExportOptions::default()).unwrap();
+    let archive = LukuFile::open(&path).unwrap();
+    let _ = std::fs::remove_file(&path);
+    archive
+}
+
+fn options(pki: &Pki) -> LukuVerifyOptions {
+    LukuVerifyOptions {
+        allow_untrusted_roots: false,
+        skip_certificate_temporal_checks: true,
+        trust_profile: "dev".to_string(),
+        additional_trusted_roots_der: vec![pki.root_der.clone()],
+        ..Default::default()
+    }
+}
+
+#[test]
+fn mixed_algorithm_archive_verifies_and_rejects_mismatches() {
+    let pki = mixed_pki();
+    let d65 = device(&pki, "ML-DSA-65");
+    let d87 = device(&pki, "ML-DSA-87");
+    let exporter = alg("ML-DSA-87").generate();
+
+    // An ML-DSA-87 exporter, an ML-DSA-65 block and an ML-DSA-87 block, mixed chain levels.
+    let archive = export(&exporter, vec![(&d65, d65.scans(0)), (&d87, d87.scans(10))]);
+    let issues = archive.verify(options(&pki));
+    assert!(critical(&issues).is_empty(), "{issues:?}");
+    assert_eq!(archive.manifest.extra["exporter_alg"], json!("ML-DSA-87"));
+    assert_eq!(BASE64.decode(archive.manifest.extra["exporter_public_key"].as_str().unwrap()).unwrap().len(), 2592);
+    let algs: Vec<&Value> = archive.blocks.iter().map(|b| &b.batch[0]["alg"]).collect();
+    assert_eq!(algs, vec![&json!("ML-DSA-65"), &json!("ML-DSA-87")]);
+
+    // exporter_public_key without exporter_alg.
+    let mut missing = export(&exporter, vec![(&d65, d65.scans(0))]);
+    missing.manifest.extra.remove("exporter_alg");
+    assert!(critical(&missing.verify(options(&pki))).contains(&"RECORD_ALG_UNSUPPORTED".to_string()));
+
+    // exporter_alg outside the registry.
+    let mut unknown = export(&exporter, vec![(&d65, d65.scans(0))]);
+    unknown.manifest.extra.insert("exporter_alg".into(), json!("ML-DSA-44"));
+    assert!(critical(&unknown.verify(options(&pki))).contains(&"RECORD_ALG_UNSUPPORTED".to_string()));
+
+    // Record alg != DAC key algorithm, both directions.
+    let mut relabelled = d87.scans(0);
+    relabelled[0]["alg"] = json!("ML-DSA-65");
+    let issues = export(&exporter, vec![(&d87, relabelled)]).verify(options(&pki));
+    assert!(critical(&issues).contains(&"RECORD_ALG_UNSUPPORTED".to_string()), "{issues:?}");
+    let mut relabelled = d65.scans(0);
+    relabelled[0]["alg"] = json!("ML-DSA-87");
+    let issues = export(&exporter, vec![(&d65, relabelled)]).verify(options(&pki));
+    assert!(critical(&issues).contains(&"RECORD_ALG_UNSUPPORTED".to_string()), "{issues:?}");
+}
+
+#[test]
+fn exporter_alg_and_key_default_to_the_signer() {
+    let pki = mixed_pki();
+    let d65 = device(&pki, "ML-DSA-65");
+    let exporter = alg("ML-DSA-87").generate();
+    let path = std::env::temp_dir().join(format!("mixed-alg-extra-{}.luku", hex::encode(random_seed())));
+    let block = LukuFile::build_block_from_records(0, 0, None, &d65.identity(), d65.scans(0), Some(&d65.certs));
+    LukuFile::export_blocks_with_manifest(&path, vec![block], HashMap::new(), "x".into(), HashMap::new(), &exporter, LukuExportOptions::default()).unwrap();
+    let archive = LukuFile::open(&path).unwrap();
+    let _ = std::fs::remove_file(&path);
+    assert_eq!(archive.manifest.extra["exporter_alg"], json!("ML-DSA-87"));
+    assert_eq!(archive.manifest.extra["exporter_public_key"], json!(exporter.public_key_b64()));
+    assert!(critical(&archive.verify(options(&pki))).is_empty());
+}
+
+#[test]
+fn self_seals_of_several_algorithms() {
+    let pki = mixed_pki();
+    let d65 = device(&pki, "ML-DSA-65");
+    let mut archive = export(&alg("ML-DSA-65").generate(), vec![(&d65, d65.scans(0))]);
+    let original: Value = serde_json::from_str(archive.seals_raw.as_deref().unwrap()).unwrap();
+    assert_eq!(original["seals"][0]["alg"], json!(DEFAULT_SIGNATURE_ALG));
+    let hash = original["manifest_hash"]["value"].as_str().unwrap().to_string();
+    let created = 1_800_000_000i64;
+    let payload = format!("LUKUID-ARCHIVE-SEAL-V1\nmanifest_hash_alg=SHA-256\nmanifest_hash={hash}\ncreated_at_utc={created}");
+    let seals_with = |names: &[&str]| -> String {
+        let seals: Vec<Value> = names
+            .iter()
+            .map(|n| {
+                let key = SignatureAlgorithm::from_name(n).unwrap_or(SignatureAlgorithm::MlDsa65).generate();
+                json!({ "type": "self", "alg": n, "created_at_utc": created, "public_key": key.public_key_b64(), "signature": key.sign_b64(payload.as_bytes()) })
+            })
+            .collect();
+        json!({ "version": 1, "manifest_hash": { "alg": "SHA-256", "value": hash }, "seals": seals }).to_string()
+    };
+    archive.seals_raw = Some(seals_with(&["ML-DSA-65", "ML-DSA-87"]));
+    let issues = archive.verify(options(&pki));
+    assert!(critical(&issues).is_empty(), "{issues:?}");
+    archive.seals_raw = Some(seals_with(&["ML-DSA-87"]));
+    assert!(critical(&archive.verify(options(&pki))).is_empty());
+    archive.seals_raw = Some(seals_with(&["ML-DSA-87", "ML-DSA-44"]));
+    assert!(critical(&archive.verify(options(&pki))).contains(&"ARCHIVE_SELF_SEAL_INVALID".to_string()));
+}
+
+// ---------------------------------------------------------------- shared sample
+
+fn sample_root_der(file: &str) -> Vec<u8> {
+    let pem = std::fs::read_to_string(samples().join("dotluku/mixed-alg").join(file)).unwrap();
+    BASE64.decode(pem.lines().filter(|l| !l.starts_with("-----")).collect::<String>()).unwrap()
+}
+
+#[test]
+fn shared_mixed_algorithm_sample_verifies_as_expected() {
+    let dir = samples().join("dotluku/mixed-alg");
+    let expected = read_json(dir.join("expected.json"));
+    let sample_options = |roots: Vec<Vec<u8>>| LukuVerifyOptions {
+        trust_profile: expected["trust_profile"].as_str().unwrap().to_string(),
+        additional_trusted_roots_der: roots,
+        ..Default::default()
+    };
+    let root = sample_root_der(expected["trusted_root"].as_str().unwrap());
+
+    let want = &expected["mixed-algorithms.luku"];
+    let archive = LukuFile::open(dir.join("mixed-algorithms.luku")).unwrap();
+    let issues = archive.verify(sample_options(vec![root.clone()]));
+    assert_eq!(json!(critical(&issues)), want["critical_codes"], "{issues:?}");
+    assert_eq!(archive.manifest.extra["exporter_alg"], want["exporter_alg"]);
+    let blocks: Vec<Value> = archive
+        .blocks
+        .iter()
+        .map(|b| json!({
+            "device_id": b.device.device_id,
+            "alg": b.batch[0]["alg"],
+            "public_key_bytes": BASE64.decode(&b.device.public_key).unwrap().len(),
+            "records": b.batch.len(),
+        }))
+        .collect();
+    assert_eq!(json!(blocks), want["blocks"]);
+
+    let issues = archive.verify(sample_options(Vec::new()));
+    assert!(critical(&issues).contains(&"ATTESTATION_FAILED".to_string()), "{issues:?}");
+
+    let wrong = LukuFile::open(dir.join("mixed-algorithms-wrong-alg.luku")).unwrap();
+    let codes = critical(&wrong.verify(sample_options(vec![root])));
+    for code in expected["mixed-algorithms-wrong-alg.luku"]["critical_codes_include"].as_array().unwrap() {
+        assert!(codes.contains(&code.as_str().unwrap().to_string()), "{code} in {codes:?}");
+    }
+}
+
+#[test]
+fn real_hardware_evidence_with_mldsa87_exporter_verifies_under_test_profile() {
+    let dir = samples().join("dotluku/mixed-alg");
+    let want = read_json(dir.join("expected.json"))["animalreader-hardware-mldsa87-exporter.luku"].clone();
+    let archive = LukuFile::open(dir.join("animalreader-hardware-mldsa87-exporter.luku")).unwrap();
+    let options = |profile: &str| LukuVerifyOptions { trust_profile: profile.to_string(), ..Default::default() };
+    let issues = archive.verify(options(want["trust_profile"].as_str().unwrap()));
+    assert_eq!(json!(critical(&issues)), want["critical_codes"], "{issues:?}");
+    assert_eq!(archive.manifest.extra["exporter_alg"], want["exporter_alg"]);
+    assert_eq!(json!(archive.blocks[0].device.device_id), want["device_id"]);
+    let types: Vec<Value> = archive.blocks[0].batch.iter().map(|r| r["type"].clone()).collect();
+    assert_eq!(json!(types), want["record_types"]);
+    assert!(archive.blocks[0].batch.iter().all(|r| r["alg"] == want["record_alg"]));
+    assert!(critical(&archive.verify(options("prod"))).contains(&"ATTESTATION_FAILED".to_string()));
+}

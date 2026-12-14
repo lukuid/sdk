@@ -1340,6 +1340,8 @@ fn decode_device_info_response(bytes: &[u8]) -> Option<Value> {
             )?,
             27 => insert_bytes(bytes, &mut cursor, wire_type, &mut out, "signature")?,
             28 => insert_bytes(bytes, &mut cursor, wire_type, &mut out, "key")?,
+            // Registry name of the device key's algorithm; absent from firmware that predates it.
+            33 => insert_string(bytes, &mut cursor, wire_type, &mut out, "alg")?,
             _ => skip_field(bytes, &mut cursor, wire_type)?,
         }
     }

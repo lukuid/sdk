@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+pub mod algorithms;
 pub mod attestation;
 mod archive_seals;
 pub mod capture;
@@ -13,6 +14,9 @@ pub mod revocation;
 pub mod transport;
 pub(crate) mod url_utils;
 
+pub use algorithms::{
+    SignatureAlgorithm, SignatureKeyPair, SignatureSigner, DEFAULT_SIGNATURE_ALG, SIGNATURE_ALGORITHMS,
+};
 pub use device::{Device, DeviceError};
 pub use luku::{
     Criticality, LukuBlock, LukuFile, LukuManifest, LukuVerifyOptions, VerificationIssue,
@@ -32,6 +36,25 @@ const MLDSA65_KAT_PK_SHA256: &str = "5cf5ca52795ec3625aa2a4f78896a05d727be90ad85
 /// SHA-256 of the deterministic pure ML-DSA-65 signature (empty context) of "abc" under that
 /// key (OpenSSL 3.5 `pkeyutl -sign -rawin -pkeyopt deterministic:1` gives the same bytes).
 const MLDSA65_KAT_SIG_SHA256: &str = "cb43faa30ad92fabd065ecae78563be72937812f0bd32a43fa326182e1566b73";
+
+/// Known answer per registry algorithm (dotluku "Signature Algorithms"; the same values as
+/// samples/algorithms/vectors.json `known_answers`, cross-checked against OpenSSL 3.5): SHA-256
+/// of the public key, the secret key (seed 00..1f) and the deterministic signature of
+/// `LUKUID-KAT-<alg>`. An algorithm without a known answer fails the self-test.
+pub const SELF_TEST_KNOWN_ANSWERS: &[(&str, &str, &str, &str)] = &[
+    (
+        "ML-DSA-65",
+        "d666806e11cee19a7c989f7445f90dd419cf4d2d51db8c0fdb4c0f0a542238c9",
+        "9f1e24f47795fe50040384e3d6183988047170fa2d866406b70fe0a3f8216063",
+        "dd5fdf658eb483bc82157c47cdafa0bc4ef69f75dd9e7b385c134bc08629f298",
+    ),
+    (
+        "ML-DSA-87",
+        "91dc389cfaa01470b7f66eee45a4ae9026d154817c754dfe22298b3fa241ffcd",
+        "764d3e223ed90c07bc91a0ab6ecd170e5c66ffe39f7039298596039a36005435",
+        "1ee7e21bf31712465d91f6b81a2b5cdfe16b35c3add50fc620b2fb5975a3c18b",
+    ),
+];
 
 pub struct LukuidSdk {
     options: LukuidSdkOptions,
@@ -343,19 +366,20 @@ impl LukuidSdk {
 
         // 2. ML-DSA-65 known-answer test (FIPS 204 pure mode, empty context, deterministic
         // signing): fixed seed -> fixed key, fixed message -> fixed signature, then verify,
-        // and reject a changed message and a changed signature.
+        // and reject a changed message and a changed signature. Kept with its original ids.
         {
             use sha2::{Digest, Sha256};
             let mut seed = [0u8; 32];
             seed[0] = 1;
-            let sk = crate::mldsa::signing_key_from_seed(&seed);
-            let pk = crate::mldsa::public_key_bytes(&sk);
+            let alg = SignatureAlgorithm::MlDsa65;
+            let sk = alg.key_from_seed(&seed);
+            let pk = sk.public_key_bytes();
             let msg = b"abc";
-            let sig = crate::mldsa::sign(&sk, msg);
+            let sig = sk.sign_deterministic(msg);
 
             let push = |results: &mut Vec<SelfTestResult>, operation: &str, passed: bool, id: &str| {
                 results.push(SelfTestResult {
-                    alg: crate::mldsa::ALG.to_string(),
+                    alg: alg.name().to_string(),
                     operation: operation.to_string(),
                     passed,
                     id: id.to_string(),
@@ -364,15 +388,64 @@ impl LukuidSdk {
 
             push(&mut results, "KEYGEN", hex::encode(Sha256::digest(&pk)) == MLDSA65_KAT_PK_SHA256, "NIST-KAT-MLDSA-KEYGEN-01");
             push(&mut results, "SIGN", hex::encode(Sha256::digest(&sig)) == MLDSA65_KAT_SIG_SHA256, "NIST-KAT-MLDSA-SIGN-01");
-            push(&mut results, "VERIFY", crate::mldsa::verify(&pk, msg, &sig), "NIST-KAT-MLDSA-VERIFY-01");
+            push(&mut results, "VERIFY", alg.verify(&pk, msg, &sig), "NIST-KAT-MLDSA-VERIFY-01");
             let mut tampered = sig.clone();
             tampered[100] ^= 0x01;
             push(
                 &mut results,
                 "REJECT",
-                !crate::mldsa::verify(&pk, b"abd", &sig) && !crate::mldsa::verify(&pk, msg, &tampered),
+                !alg.verify(&pk, b"abd", &sig) && !alg.verify(&pk, msg, &tampered),
                 "NIST-KAT-MLDSA-REJECT-01",
             );
+        }
+
+        // 4. One known-answer test per registry algorithm (SELF_TEST_KNOWN_ANSWERS): key
+        // generation from seed 00..1f and deterministic signing of `LUKUID-KAT-<alg>` must
+        // reproduce the known answer, the signature must verify, and a changed message or a
+        // flipped signature bit must be rejected.
+        for alg in SIGNATURE_ALGORITHMS.iter().copied() {
+            use sha2::{Digest, Sha256};
+            let tag = alg.name().replace('-', "");
+            let id = |suffix: &str| format!("LUKUID-KAT-{tag}-{suffix}");
+            let mut push = |operation: &str, passed: bool, suffix: &str| {
+                results.push(SelfTestResult {
+                    alg: alg.name().to_string(),
+                    operation: operation.to_string(),
+                    passed,
+                    id: id(suffix),
+                });
+            };
+            let Some(&(_, known_pk, known_sk, known_sig)) =
+                SELF_TEST_KNOWN_ANSWERS.iter().find(|(name, ..)| *name == alg.name())
+            else {
+                push("KEYGEN", false, "KEYGEN-01");
+                push("SIGN", false, "SIGN-01");
+                push("VERIFY", false, "VERIFY-01");
+                push("REJECT", false, "REJECT-MSG-01");
+                push("REJECT", false, "REJECT-SIG-01");
+                continue;
+            };
+            let seed: [u8; 32] = std::array::from_fn(|i| i as u8);
+            let message = format!("LUKUID-KAT-{}", alg.name());
+            let key = alg.key_from_seed(&seed);
+            let pk = key.public_key_bytes();
+            push(
+                "KEYGEN",
+                hex::encode(Sha256::digest(&pk)) == known_pk
+                    && hex::encode(Sha256::digest(key.secret_key_bytes())) == known_sk,
+                "KEYGEN-01",
+            );
+            let sig = key.sign_deterministic(message.as_bytes());
+            push(
+                "SIGN",
+                sig.len() == alg.signature_bytes() && hex::encode(Sha256::digest(&sig)) == known_sig,
+                "SIGN-01",
+            );
+            push("VERIFY", alg.verify(&pk, message.as_bytes(), &sig), "VERIFY-01");
+            push("REJECT", !alg.verify(&pk, format!("{message}!").as_bytes(), &sig), "REJECT-MSG-01");
+            let mut tampered = sig.clone();
+            tampered[100] ^= 0x01;
+            push("REJECT", !alg.verify(&pk, message.as_bytes(), &tampered), "REJECT-SIG-01");
         }
 
         results

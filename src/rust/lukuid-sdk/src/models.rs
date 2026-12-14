@@ -73,7 +73,7 @@ pub struct LukuidSdkOptions {
      */
     pub extra_headers: Vec<(String, String)>,
     /**
-     * Caller-pinned extra ML-DSA-65 root certificates (DER) trusted for device
+     * Caller-pinned extra registry-algorithm root certificates (DER) trusted for device
      * attestation in addition to the built-in LukuID root. Empty by default; chains to
      * these roots get exactly the same checks as chains to the built-in root. Intended
      * for development PKIs and tests only.
@@ -186,6 +186,18 @@ pub struct DeviceInfo {
     pub counter: u64,
     #[serde(rename = "syncRequired", default)]
     pub sync_required: bool,
+}
+
+impl DeviceInfo {
+    /// Signature Algorithm Registry name of the device key (from device info `alg`, kept in
+    /// `meta`). Firmware that predates the field has an ML-DSA-65 key.
+    pub fn alg(&self) -> &str {
+        self.meta
+            .get("alg")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(crate::algorithms::LEGACY_UNDECLARED_DEVICE_ALG)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

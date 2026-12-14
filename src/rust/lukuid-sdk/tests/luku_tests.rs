@@ -1101,7 +1101,7 @@ fn test_lukuid_sdk_self_test() {
             "missing self-test {alg} {operation}"
         );
     }
-    assert!(results.iter().all(|r| r.alg == "ML-DSA-65" || r.alg == "SHA-256"));
+    assert!(results.iter().all(|r| lukuid_sdk::SignatureAlgorithm::from_name(&r.alg).is_some() || r.alg == "SHA-256"));
     for result in results {
         println!(
             "{} {} {} : {}",

@@ -68,9 +68,10 @@ impl RevocationManager {
         let leaf_pem = x509_parser::pem::Pem::iter_from_buffer(snapshot.certificate_chain.as_bytes())
             .next().ok_or("Missing CRL signing certificate")??;
         let leaf = leaf_pem.parse_x509()?;
-        // Raw 3309-byte ML-DSA-65 signature by the CRL authority's ML-DSA-65 key.
-        let leaf_key = crate::mldsa::certificate_public_key(&leaf).ok_or("CRL signing key is not ML-DSA-65")?;
-        if !crate::mldsa::verify(&leaf_key, &payload, &signature) {
+        // Raw signature by the CRL authority's key, with that key's registry algorithm.
+        let (leaf_alg, leaf_key) = crate::algorithms::certificate_public_key(&leaf)
+            .ok_or("CRL signing key is not a registry signature algorithm")?;
+        if !leaf_alg.verify(&leaf_key, &payload, &signature) {
             return Err("CRL signature rejected".into());
         }
         let entries = data["revoked_fingerprints"].as_array().ok_or("Missing CRL fingerprints")?;

@@ -1,10 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
-use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
-use ml_dsa::signature::{Keypair, Signer, Verifier};
-use ml_dsa::{Generate, MlDsa65, SigningKey};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
+use crate::algorithms::SignatureAlgorithm;
 use crate::luku::{Criticality, VerificationIssue};
 
 trait PlatformSealProvider {
@@ -35,15 +33,15 @@ pub(crate) fn create(manifest: &[u8], timestamp: i64) -> Result<String, String> 
 fn create_with_providers(manifest: &[u8], timestamp: i64, providers: Vec<Box<dyn PlatformSealProvider>>) -> Result<String, String> {
     if timestamp < 0 { return Err("Archive seal timestamp is negative".into()); }
     let hash = manifest_hash(manifest);
-    let key = SigningKey::<MlDsa65>::generate();
-    let signature = key.sign(&payload(&hash, timestamp));
+    // One self seal with a fresh key of the registry default algorithm.
+    let key = SignatureAlgorithm::default_alg().generate();
     let canonical_payload = payload(&hash, timestamp);
     let mut seals = vec![json!({
         "type": "self",
-        "alg": "ML-DSA-65",
+        "alg": key.alg().name(),
         "created_at_utc": timestamp,
-        "public_key": BASE64.encode(key.verifying_key().encode()),
-        "signature": BASE64.encode(signature.encode()),
+        "public_key": key.public_key_b64(),
+        "signature": key.sign_b64(&canonical_payload),
     })];
     for provider in providers {
         if provider.available() {
@@ -103,21 +101,16 @@ pub(crate) fn verify(seals_raw: Option<&str>, manifest: &[u8]) -> Vec<Verificati
         shared_timestamp = Some(timestamp);
         match kind {
             "self" => {
-                if seal.get("alg").and_then(Value::as_str) != Some("ML-DSA-65") {
-                    issues.push(issue("ARCHIVE_SEALS_MALFORMED", "A self seal has an invalid algorithm.", Criticality::Critical));
+                // Each self seal is checked with its own declared registry algorithm.
+                let alg_name = seal.get("alg").and_then(Value::as_str).unwrap_or("");
+                let Some(alg) = SignatureAlgorithm::from_name(alg_name) else {
+                    issues.push(issue("ARCHIVE_SELF_SEAL_INVALID", &format!("A self seal uses algorithm {alg_name:?}, which is not in the signature algorithm registry."), Criticality::Critical));
                     continue;
-                }
-                let key = seal.get("public_key").and_then(Value::as_str).and_then(|s| BASE64.decode(s).ok().filter(|bytes| BASE64.encode(bytes) == s));
-                let sig = seal.get("signature").and_then(Value::as_str).and_then(|s| BASE64.decode(s).ok().filter(|bytes| BASE64.encode(bytes) == s));
-                let valid = key.as_ref().zip(sig.as_ref()).is_some_and(|(key, sig)| {
-                    let Ok(key): Result<&[u8; 1952], _> = key.as_slice().try_into() else { return false; };
-                    let Ok(sig): Result<&[u8; 3309], _> = sig.as_slice().try_into() else { return false; };
-                    let verifier = ml_dsa::VerifyingKey::<MlDsa65>::decode(key.into());
-                    ml_dsa::Signature::<MlDsa65>::decode(sig.into())
-                        .is_some_and(|signature| verifier.verify(&payload(&hash, timestamp), &signature).is_ok())
-                });
-                if valid { valid_self = true; }
-                else { issues.push(issue("ARCHIVE_SELF_SEAL_INVALID", "A required ML-DSA-65 self seal failed cryptographic verification.", Criticality::Critical)); }
+                };
+                let key = seal.get("public_key").and_then(Value::as_str).unwrap_or("");
+                let sig = seal.get("signature").and_then(Value::as_str).unwrap_or("");
+                if alg.verify_b64(key, &payload(&hash, timestamp), sig) { valid_self = true; }
+                else { issues.push(issue("ARCHIVE_SELF_SEAL_INVALID", &format!("A required {alg} self seal failed cryptographic verification."), Criticality::Critical)); }
             }
             "platform" => {
                 if ["platform", "alg", "public_key", "signature"].iter().any(|field| seal.get(*field).and_then(Value::as_str).is_none_or(str::is_empty)) {
@@ -144,7 +137,7 @@ pub(crate) fn verify(seals_raw: Option<&str>, manifest: &[u8]) -> Vec<Verificati
         }
     }
     if !valid_self {
-        issues.push(issue("ARCHIVE_SELF_SEAL_MISSING", "The archive has no valid ML-DSA-65 self seal.", Criticality::Critical));
+        issues.push(issue("ARCHIVE_SELF_SEAL_MISSING", "The archive has no valid self seal.", Criticality::Critical));
     }
     issues
 }

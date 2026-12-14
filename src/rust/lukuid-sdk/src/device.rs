@@ -524,6 +524,14 @@ impl Device {
             .and_then(|v| v.as_str())
             .map(String::from);
 
+        // The device key's Signature Algorithm Registry name (device info `alg`). Firmware that
+        // predates the field sends none, and its key is always ML-DSA-65.
+        let device_alg = ["alg", "attestationAlg"]
+            .iter()
+            .find_map(|field| info_obj.get(*field).and_then(|v| v.as_str()).filter(|s| !s.is_empty()))
+            .unwrap_or(crate::algorithms::LEGACY_UNDECLARED_DEVICE_ALG)
+            .to_string();
+
         let inputs = DeviceAttestationInputs {
             id: id.clone(),
             key: key.clone(),
@@ -533,10 +541,7 @@ impl Device {
             record_id: None,
             certificate_chain,
             created: None,
-            attestation_alg: info_obj
-                .get("attestationAlg")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string()),
+            attestation_alg: Some(device_alg.clone()),
             attestation_payload_version: info_obj
                 .get("attestationPayloadVersion")
                 .and_then(|v| v.as_u64())
@@ -569,6 +574,7 @@ impl Device {
 
         let mut current_info = (*self.info).clone();
         current_info.key = key;
+        current_info.meta.insert("alg".to_string(), serde_json::Value::String(device_alg));
         current_info.firmware = info_obj
             .get("firmware")
             .and_then(|v| v.as_str())
@@ -917,7 +923,7 @@ impl Device {
     }
 
     /// Asks the device for one signed record now and returns it once it is stored on the
-    /// device and checked (canonical string, ML-DSA-65 signature, nonce = `token`). The
+    /// device and checked (canonical string, signature with the record `alg`, nonce = `token`). The
     /// Animal Reader waits up to 60 s for a tag (keepalive frames hold the inactivity
     /// timeout open); the Environment card records at once. Another capture running on
     /// the device fails with `CommandFailed("capture_in_progress")`.
