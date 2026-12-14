@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Offline ML-DSA-65 archive seals (ML-DSA-65 via the `cryptography` package)."""
+"""Offline archive seals. Self seals use Signature Algorithm Registry algorithms
+(`algorithms.py`), each looked up by the seal's `alg`."""
 
 from __future__ import annotations
 
@@ -13,10 +14,10 @@ from asn1crypto import core, parser
 from cryptography import x509
 from cryptography.exceptions import InvalidSignature, UnsupportedAlgorithm
 from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import ec, mldsa, padding, rsa
+from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
 from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
 
-from .attestation import verify_mldsa65
+from .algorithms import DEFAULT_SIGNATURE_ALG, signature_algorithm, verify_signature
 
 _ANDROID_ROOTS = {
     "cedb1cb6dc896ae5ec797348bce9286753c2b38ee71ce0fbe34a9a1248800dfc",
@@ -163,41 +164,46 @@ def _payload(manifest_hash: str, timestamp: int) -> bytes:
     ).encode("utf-8")
 
 
-def create(manifest: bytes, timestamp: int) -> str:
+def create(manifest: bytes, timestamp: int, algs: list[str] | None = None) -> str:
+    """seals.json with one self seal per algorithm in `algs` (default: the registry default)."""
     manifest_hash = hashlib.sha256(manifest).hexdigest()
     payload = _payload(manifest_hash, timestamp)
-    # A fresh, local ML-DSA-65 key per seal; the private key is never stored.
-    private_key = mldsa.MLDSA65PrivateKey.generate()
-    raw_public_key = private_key.public_key().public_bytes_raw()
-    signature_bytes = private_key.sign(payload)
-    if len(raw_public_key) != 1952 or len(signature_bytes) != 3309:
-        raise RuntimeError("Nonconforming ML-DSA-65 material")
-    return json.dumps({
-        "version": 1,
-        "manifest_hash": {"alg": "SHA-256", "value": manifest_hash},
-        "seals": [{
+    seals = []
+    for name in algs if algs is not None else [DEFAULT_SIGNATURE_ALG]:
+        alg = signature_algorithm(name)
+        if alg is None:
+            raise ValueError(f"Self seal algorithm {name!r} is not in the signature algorithm registry")
+        # A fresh, local key per seal; the private key is never stored.
+        private_key = alg.generate()
+        raw_public_key = private_key.public_key().public_bytes_raw()
+        signature_bytes = alg.sign(private_key, payload)
+        if (len(raw_public_key) != alg.public_key_bytes or len(signature_bytes) != alg.signature_bytes
+                or not alg.verify(raw_public_key, signature_bytes, payload)):
+            raise RuntimeError(f"Nonconforming {alg.name} material")
+        seals.append({
             "type": "self",
-            "alg": "ML-DSA-65",
+            "alg": alg.name,
             "created_at_utc": timestamp,
             "public_key": base64.b64encode(raw_public_key).decode("ascii"),
             "signature": base64.b64encode(signature_bytes).decode("ascii"),
-        }],
+        })
+    if not seals:
+        raise ValueError("At least one self seal algorithm is required")
+    return json.dumps({
+        "version": 1,
+        "manifest_hash": {"alg": "SHA-256", "value": manifest_hash},
+        "seals": seals,
     }, indent=2)
 
 
 def verify_self(seal: dict[str, Any], manifest_hash: str) -> bool:
+    """The self seal's key and signature, with the seal's declared registry `alg`."""
     try:
-        timestamp = seal["created_at_utc"]
-        payload = _payload(manifest_hash, timestamp)
-        key = base64.b64decode(seal["public_key"], validate=True)
-        signature = base64.b64decode(seal["signature"], validate=True)
-        if (seal["alg"] != "ML-DSA-65" or len(key) != 1952 or len(signature) != 3309
-                or base64.b64encode(key).decode("ascii") != seal["public_key"]
-                or base64.b64encode(signature).decode("ascii") != seal["signature"]):
-            return False
+        payload = _payload(manifest_hash, seal["created_at_utc"])
+        alg = signature_algorithm(seal["alg"])
     except (ValueError, TypeError, KeyError):
         return False
-    return verify_mldsa65(key, payload, signature)
+    return alg is not None and verify_signature(alg, seal.get("public_key"), seal.get("signature"), payload)
 
 
 def verify(raw: str | None, manifest: bytes) -> list[tuple[str, str, str]]:
@@ -231,8 +237,10 @@ def verify(raw: str | None, manifest: bytes) -> list[tuple[str, str, str]]:
         if seal["type"] == "self":
             if verify_self(seal, manifest_hash):
                 valid_self = True
+            elif signature_algorithm(seal.get("alg")) is None:
+                issues.append(("ARCHIVE_SELF_SEAL_INVALID", f"A self seal uses algorithm {seal.get('alg')!r}, which is not in the signature algorithm registry.", "critical"))
             else:
-                issues.append(("ARCHIVE_SELF_SEAL_INVALID", "A required ML-DSA-65 self seal failed cryptographic verification.", "critical"))
+                issues.append(("ARCHIVE_SELF_SEAL_INVALID", f"A required {seal['alg']} self seal failed cryptographic verification.", "critical"))
         elif seal["type"] == "platform":
             if not all(type(seal.get(field)) is str and seal[field] for field in ("platform", "alg", "public_key", "signature")):
                 issues.append(("ARCHIVE_SEALS_MALFORMED", "A platform seal has invalid required fields.", "critical"))
@@ -250,5 +258,5 @@ def verify(raw: str | None, manifest: bytes) -> list[tuple[str, str, str]]:
         else:
             issues.append(("ARCHIVE_SEALS_MALFORMED", "Unknown seal type.", "critical"))
     if not valid_self:
-        issues.append(("ARCHIVE_SELF_SEAL_MISSING", "The archive has no valid ML-DSA-65 self seal.", "critical"))
+        issues.append(("ARCHIVE_SELF_SEAL_MISSING", "The archive has no valid self seal.", "critical"))
     return issues

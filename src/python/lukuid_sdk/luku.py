@@ -16,15 +16,23 @@ from pathlib import Path
 from typing import Any
 from . import archive_seals
 
+from .algorithms import (
+    DEFAULT_SIGNATURE_ALG,
+    SELF_TEST_KNOWN_ANSWERS,
+    SIGNATURE_ALGORITHMS,
+    decode_public_key,
+    known_answer_material,
+    signature_algorithm,
+)
 from .attestation import (
-    MLDSA65_ALG,
     DeviceAttestationInputs,
     ExternalIdentityInputs,
     HeartbeatAttestationInputs,
-    decode_mldsa65_public_key,
+    b64decode_strict,
     generate_signer,
     genesis_anchor,
     pem_from_der_string,
+    private_key_alg,
     public_key_base64_from_private_key_pem,
     sign_detached,
     signature_digest_link,
@@ -103,12 +111,24 @@ class SelfTestResult:
 
 @dataclass(slots=True)
 class LukuSigner:
+    """The exporter's signing key for `manifest.sig`: a PKCS#8 PEM private key of a Signature
+    Algorithm Registry algorithm. `alg` is derived from the key; a given `alg` must match it.
+    Exports publish `exporter_alg` = `alg` and `exporter_public_key` = `public_key_base64`."""
     private_key_pem: str
     public_key_base64: str
+    alg: str | None = None
+
+    def __post_init__(self) -> None:
+        key_alg = private_key_alg(self.private_key_pem)
+        if self.alg is None:
+            self.alg = key_alg
+        elif self.alg != key_alg:
+            raise ValueError(f"LukuSigner alg {self.alg!r} does not match its {key_alg} private key")
 
     @classmethod
-    def generate(cls) -> "LukuSigner":
-        private_key_pem, public_key_base64 = generate_signer()
+    def generate(cls, alg: str = DEFAULT_SIGNATURE_ALG) -> "LukuSigner":
+        """A fresh exporter key of `alg` (default: the registry default)."""
+        private_key_pem, public_key_base64 = generate_signer(alg)
         return cls(private_key_pem=private_key_pem, public_key_base64=public_key_base64)
 
     @classmethod
@@ -377,19 +397,23 @@ class LukuArchive:
 
         exporter_public_key = self.manifest.extra.get("exporter_public_key")
         exporter_alg = self.manifest.extra.get("exporter_alg")
-        exporter_alg_unsupported = (
-            (exporter_alg is not None and exporter_alg != MLDSA65_ALG)
-            or (bool(exporter_public_key) and (exporter_alg != MLDSA65_ALG or decode_mldsa65_public_key(exporter_public_key) is None))
-        )
-        if exporter_alg_unsupported:
-            issues.append(_issue("RECORD_ALG_UNSUPPORTED", f"The manifest declares exporter_alg {exporter_alg!r} or an exporter_public_key that is not a 1952-byte ML-DSA-65 key; only ML-DSA-65 is accepted.", Criticality.CRITICAL))
+        exporter_entry = signature_algorithm(exporter_alg)
+        exporter_alg_unsupported = True
+        if exporter_alg is not None and exporter_entry is None:
+            issues.append(_issue("RECORD_ALG_UNSUPPORTED", f"manifest.json exporter_alg {exporter_alg!r} is not in the signature algorithm registry; manifest.sig cannot be verified.", Criticality.CRITICAL))
+        elif exporter_public_key and exporter_entry is None:
+            issues.append(_issue("RECORD_ALG_UNSUPPORTED", "manifest.json publishes exporter_public_key without exporter_alg; manifest.sig cannot be verified.", Criticality.CRITICAL))
+        elif exporter_public_key and decode_public_key(exporter_entry, exporter_public_key) is None:
+            issues.append(_issue("RECORD_ALG_UNSUPPORTED", f"manifest.json exporter_public_key is not a raw {exporter_entry.public_key_bytes}-byte {exporter_entry.name} key; manifest.sig cannot be verified.", Criticality.CRITICAL))
+        else:
+            exporter_alg_unsupported = False
         if not self.manifest_sig.strip():
             issues.append(_issue("MANIFEST_SIGNATURE_MISSING", "The manifest.sig file is empty or missing.", Criticality.CRITICAL))
         elif not exporter_public_key:
             issues.append(_issue("EXPORTER_KEY_MISSING", "Archive does not publish an exporter_public_key; manifest/block signatures cannot be checked offline.", Criticality.WARNING))
         elif exporter_alg_unsupported:
             pass
-        elif not verify_detached_signature(str(exporter_public_key), self._manifest_raw.encode("utf-8"), self.manifest_sig):
+        elif not verify_detached_signature(str(exporter_public_key), self._manifest_raw.encode("utf-8"), self.manifest_sig, exporter_entry.name):
             issues.append(_issue("MANIFEST_SIGNATURE_INVALID", "The manifest signature does not verify against the exporter key.", Criticality.CRITICAL))
 
         if _sha256_hex(self._blocks_raw.encode("utf-8")) != self.manifest.blocks_hash:
@@ -433,7 +457,7 @@ class LukuArchive:
             # Signature Digest Link of the last native record per device (None when undecodable).
             last_links: dict[str, str | None] = {}
             if block.attestation_dac_signature or block.heartbeat_signature:
-                issues.append(_issue("RECORD_ALG_UNSUPPORTED", f"Block {index} carries a legacy detached attestation_dac_signature/heartbeat_signature; ML-DSA-65 records bind their identity in the record signature.", Criticality.CRITICAL))
+                issues.append(_issue("RECORD_ALG_UNSUPPORTED", f"Block {index} carries a legacy detached attestation_dac_signature/heartbeat_signature; records bind their identity in the record signature.", Criticality.CRITICAL))
             block_dac_chain = "".join(
                 entry
                 for entry in [
@@ -526,6 +550,7 @@ class LukuArchive:
                     issues.extend(_device_identity_issues(
                         device_id=device_id,
                         public_key=public_key,
+                        alg=record.get("alg"),
                         vendor=vendor,
                         identity=identity,
                         attestation_chain=attestation_chain,
@@ -570,9 +595,9 @@ class LukuArchive:
                             ))
                         else:
                             verify_target = recomputed_canonical
-                    # A record with a non-ML-DSA-65 algorithm or key is rejected
-                    # (RECORD_ALG_UNSUPPORTED above); there is no legacy verification path.
-                    if not alg_issues and not verify_detached_signature(public_key, verify_target.encode("utf-8"), signature):
+                    # A record whose alg, key or signature does not match the registry is rejected
+                    # (RECORD_ALG_UNSUPPORTED above); there is no fallback verification path.
+                    if not alg_issues and not verify_detached_signature(public_key, verify_target.encode("utf-8"), signature, record.get("alg")):
                         issues.append(_issue("RECORD_SIGNATURE_INVALID", f"Invalid signature for record type {record_type} on device {device_id}.", Criticality.CRITICAL))
 
                 if not is_non_chain_advancing and signature:
@@ -670,6 +695,7 @@ class LukuArchive:
         self._blocks_raw = self._serialized_blocks()
         self.manifest.blocks_hash = _sha256_hex(self._blocks_raw.encode("utf-8"))
         self.manifest.created_at_utc = timestamp
+        _apply_exporter_key(self.manifest.extra, signer)
         self._manifest_raw = _serialize_json(self.manifest.json_object(), pretty=True)
         self.manifest_sig = sign_detached(signer.private_key_pem, self._manifest_raw.encode("utf-8"))
         self.seals_raw = archive_seals.create(self._manifest_raw.encode("utf-8"), timestamp)
@@ -768,6 +794,7 @@ class LukuFile:
         issues.extend(_device_identity_issues(
             device_id=device_id or "unknown",
             public_key=public_key,
+            alg=envelope.get("alg"),
             vendor=vendor,
             identity=identity,
             attestation_chain=attestation_chain,
@@ -806,7 +833,7 @@ class LukuFile:
                 ))
             else:
                 verify_target = recomputed_canonical
-            if public_key and not alg_issues and not verify_detached_signature(public_key, verify_target.encode("utf-8"), signature):
+            if public_key and not alg_issues and not verify_detached_signature(public_key, verify_target.encode("utf-8"), signature, envelope.get("alg")):
                 issues.append(_issue("RECORD_SIGNATURE_INVALID", f"Invalid signature for record type {record_type}.", Criticality.CRITICAL))
 
         if record_type == "attachment":
@@ -1093,8 +1120,7 @@ class LukuFile:
 
         blocks_raw = "".join(f"{_serialize_json(block.json_object(), pretty=False)}\n" for block in normalized_blocks)
         extra = _apply_export_options(manifest_extra, options)
-        extra.setdefault("exporter_public_key", signer.public_key_base64)
-        extra.setdefault("exporter_alg", MLDSA65_ALG)
+        _apply_exporter_key(extra, signer)
         manifest = LukuManifest(
             type="LukuArchive",
             version="1.0.0",
@@ -1180,27 +1206,47 @@ class LukuFile:
         except Exception:
             results.append(SelfTestResult(alg="SHA-256", operation="HASH", passed=False, id="NIST-KAT-SHA256-01"))
 
-        # 2. ML-DSA-65 (Sign, Verify, Reject): the only LukuID signature algorithm.
-        sig = None
-        try:
-            private_key_pem, public_key_base64 = generate_signer()
-            sig = sign_detached(private_key_pem, b"abc")
-            passed_sign = True
-        except Exception:
-            passed_sign = False
-        results.append(SelfTestResult(alg="ML-DSA-65", operation="SIGN", passed=passed_sign, id="NIST-KAT-MLDSA-SIGN-01"))
-        try:
-            passed_verify = sig is not None and verify_detached_signature(public_key_base64, b"abc", sig)
-        except Exception:
-            passed_verify = False
-        results.append(SelfTestResult(alg="ML-DSA-65", operation="VERIFY", passed=passed_verify, id="NIST-KAT-MLDSA-VERIFY-01"))
-        try:
-            passed_reject = sig is not None and not verify_detached_signature(public_key_base64, b"abd", sig)
-        except Exception:
-            passed_reject = False
-        results.append(SelfTestResult(alg="ML-DSA-65", operation="REJECT", passed=passed_reject, id="NIST-KAT-MLDSA-REJECT-01"))
+        # 2. Known-answer test per Signature Algorithm Registry entry (SELF_TEST_KNOWN_ANSWERS,
+        # same values as samples/algorithms/vectors.json): key pair from seed 0x00..0x1f and
+        # the deterministic signature of `LUKUID-KAT-<alg>` must reproduce them, the signature
+        # must verify, and a changed message or a flipped signature bit must be rejected. An
+        # algorithm without a known answer fails.
+        for alg in SIGNATURE_ALGORITHMS:
+            ids = _self_test_ids(alg.name)
+            try:
+                known = SELF_TEST_KNOWN_ANSWERS[alg.name]
+                message = f"LUKUID-KAT-{alg.name}".encode("utf-8")
+                private_key = alg.generate(bytes(range(32)))
+                public_key = private_key.public_key().public_bytes_raw()
+                secret_key, signature = known_answer_material(alg, private_key, message)
+                results.append(SelfTestResult(alg=alg.name, operation="KEYGEN", id=ids["KEYGEN"], passed=(
+                    _sha256_hex(public_key) == known["public_key"] and _sha256_hex(secret_key) == known["secret_key"])))
+                results.append(SelfTestResult(alg=alg.name, operation="SIGN", id=ids["SIGN"], passed=(
+                    len(signature) == alg.signature_bytes and _sha256_hex(signature) == known["signature"])))
+                results.append(SelfTestResult(alg=alg.name, operation="VERIFY", id=ids["VERIFY"],
+                                              passed=alg.verify(public_key, signature, message)))
+                results.append(SelfTestResult(alg=alg.name, operation="REJECT", id=ids["REJECT-MSG"],
+                                              passed=not alg.verify(public_key, signature, message + b"!")))
+                tampered = bytearray(signature)
+                tampered[100] ^= 0x01
+                results.append(SelfTestResult(alg=alg.name, operation="REJECT", id=ids["REJECT-SIG"],
+                                              passed=not alg.verify(public_key, bytes(tampered), message)))
+            except Exception:
+                for operation, key in (("KEYGEN", "KEYGEN"), ("SIGN", "SIGN"), ("VERIFY", "VERIFY"),
+                                       ("REJECT", "REJECT-MSG"), ("REJECT", "REJECT-SIG")):
+                    results.append(SelfTestResult(alg=alg.name, operation=operation, passed=False, id=ids[key]))
 
         return results
+
+
+def _self_test_ids(alg: str) -> dict[str, str]:
+    """Self-test result ids `LUKUID-KAT-<ALG without dashes>-<step>-01`; the ML-DSA-65
+    ids this SDK already reported (NIST-KAT-MLDSA-*) are kept unchanged."""
+    tag = alg.replace("-", "")
+    ids = {step: f"LUKUID-KAT-{tag}-{step}-01" for step in ("KEYGEN", "SIGN", "VERIFY", "REJECT-MSG", "REJECT-SIG")}
+    if alg == "ML-DSA-65":
+        ids.update({"SIGN": "NIST-KAT-MLDSA-SIGN-01", "VERIFY": "NIST-KAT-MLDSA-VERIFY-01", "REJECT-MSG": "NIST-KAT-MLDSA-REJECT-01"})
+    return ids
 
 
 def _recompute_block_fields(block: LukuBlock) -> dict[str, str]:
@@ -1245,15 +1291,15 @@ def _issue(code: str, message: str, criticality: Criticality) -> VerificationIss
 
 def _genesis_record_issue(previous_signature: str, genesis_hash: str, public_key_b64: str | None, device_id: str, first_for_device: bool) -> VerificationIssue | None:
     """Genesis record (dotluku spec "Genesis Anchoring"): a native record is the
-    Genesis Record iff its previous_signature equals base64(SHA-256(raw 1952-byte
-    ML-DSA-65 public key)) -- identified by that equality, never by length, because
+    Genesis Record iff its previous_signature equals base64(SHA-256(raw public key of
+    any registry algorithm)) -- identified by that equality, never by length, because
     every digest link is 32 bytes. Its genesis_hash, when present, must equal it.
     The device's first record in the archive needs a valid key to be anchorable.
     The key survives DAC reissue."""
     anchor = genesis_anchor(public_key_b64)
     if anchor is None:
         if first_for_device:
-            return _issue("GENESIS_HASH_MISMATCH", f"Genesis record for device {device_id} cannot be anchored: device public key missing or not a 1952-byte ML-DSA-65 key.", Criticality.CRITICAL)
+            return _issue("GENESIS_HASH_MISMATCH", f"Genesis record for device {device_id} cannot be anchored: device public key missing or not a key of a registry signature algorithm ({', '.join(f'{alg.public_key_bytes}-byte {alg.name}' for alg in SIGNATURE_ALGORITHMS)}).", Criticality.CRITICAL)
         return None
     if previous_signature != anchor:
         return None
@@ -1442,19 +1488,26 @@ def _record_alg_issues(
     public_key: str,
     location: str,
 ) -> list[VerificationIssue]:
-    """dotluku "Signature Algorithm Profile": a device-signed record must declare alg
-    ML-DSA-65, carry a 1952-byte ML-DSA-65 public_key and no legacy detached
+    """dotluku "Signature Algorithms": a device-signed record declares its `alg`, which must
+    be in the registry; `identity.alg`, when present, must equal it; its public_key and
+    signature must have that algorithm's sizes, and it carries no legacy detached
     dac_signature/heartbeat_signature. Anything else (e.g. legacy Ed25519 evidence) is
     rejected with RECORD_ALG_UNSUPPORTED and never verified through a fallback."""
     reasons = []
     alg = record.get("alg")
-    if alg != MLDSA65_ALG:
-        reasons.append(f"declares alg {alg!r}")
+    entry = signature_algorithm(alg)
+    if entry is None:
+        reasons.append("does not declare alg" if alg is None else f"declares alg {alg!r}, which is not in the signature algorithm registry")
     identity_alg = identity.get("alg")
-    if identity_alg is not None and identity_alg != MLDSA65_ALG:
-        reasons.append(f"declares identity.alg {identity_alg!r}")
-    if decode_mldsa65_public_key(public_key) is None:
-        reasons.append("has a public_key that is not a 1952-byte ML-DSA-65 key")
+    if identity_alg is not None and identity_alg != alg:
+        reasons.append(f"declares identity.alg {identity_alg!r}, which does not match the record alg {alg!r}")
+    if entry is not None:
+        if decode_public_key(entry, public_key) is None:
+            reasons.append(f"has a public_key that is not a {entry.public_key_bytes}-byte {entry.name} key")
+        signature = record.get("signature")
+        raw_signature = b64decode_strict(signature)
+        if signature and raw_signature is not None and len(raw_signature) != entry.signature_bytes:
+            reasons.append(f"has a signature of {len(raw_signature)} bytes, not a {entry.signature_bytes}-byte {entry.name} signature")
     legacy = [f"identity.{name}" for name in _LEGACY_DETACHED_SIGNATURE_FIELDS if identity.get(name)]
     legacy += [name for name in ("attestation_dac_signature", "heartbeat_signature") if record.get(name)]
     if legacy:
@@ -1463,7 +1516,7 @@ def _record_alg_issues(
         return []
     return [_issue(
         "RECORD_ALG_UNSUPPORTED",
-        f"Record type {record_type}{location} {'; '.join(reasons)}; only ML-DSA-65 records are accepted.",
+        f"Record type {record_type}{location} {'; '.join(reasons)}.",
         Criticality.CRITICAL,
     )]
 
@@ -1472,6 +1525,7 @@ def _device_identity_issues(
     *,
     device_id: str,
     public_key: str,
+    alg: Any,
     vendor: str | None,
     identity: dict[str, Any],
     attestation_chain: str,
@@ -1483,9 +1537,13 @@ def _device_identity_issues(
 ) -> list[VerificationIssue]:
     """DAC and SLAC binding of a device-signed record (dotluku "Identity Binding Suffix").
     The record signature covers identity.dac_serial/slac_serial/last_sync_utc; this checks
-    that the DAC and SLAC chains are valid ML-DSA-65 chains whose leaf keys equal the
-    record's public_key and whose leaf serials equal the bound serials."""
+    that the DAC and SLAC chains are valid registry-algorithm chains whose leaf key algorithm
+    is the record's `alg` and whose leaf keys and serials equal the record's public_key and
+    bound serials. A record alg outside the registry is already RECORD_ALG_UNSUPPORTED; the
+    chains are then checked with their own leaf algorithm."""
     issues: list[VerificationIssue] = []
+    entry = signature_algorithm(alg)
+    record_alg = entry.name if entry is not None else None
     dac_serial = identity.get("dac_serial") if isinstance(identity.get("dac_serial"), str) else ""
     slac_serial = identity.get("slac_serial") if isinstance(identity.get("slac_serial"), str) else ""
     last_sync_utc = _uint64(identity.get("last_sync_utc"))
@@ -1505,12 +1563,13 @@ def _device_identity_issues(
                 certificate_chain=attestation_chain,
                 trust_profile=options.trust_profile,
                 allow_untrusted_roots=options.allow_untrusted_roots,
+                alg=record_alg,
             ),
             revocation_manager=options.revocation_manager,
         )
         if not result.ok:
             if result.alg_unsupported:
-                issues.append(_issue("RECORD_ALG_UNSUPPORTED", f"Device {device_id} DAC chain is not ML-DSA-65: {result.reason}", Criticality.CRITICAL))
+                issues.append(_issue("RECORD_ALG_UNSUPPORTED", f"Device {device_id} DAC chain does not match the registry or the record alg: {result.reason}", Criticality.CRITICAL))
             issues.append(_issue("ATTESTATION_FAILED", f"Device {device_id} failed DAC attestation: {result.reason}", Criticality.CRITICAL))
 
     heartbeat_bound = bool(slac_serial) or last_sync_utc is not None
@@ -1532,12 +1591,13 @@ def _device_identity_issues(
                     created=heartbeat_created,
                     trust_profile=options.trust_profile,
                     allow_untrusted_roots=options.allow_untrusted_roots,
+                    alg=record_alg,
                 ),
                 revocation_manager=options.revocation_manager,
             )
             if not result.ok:
                 if result.alg_unsupported:
-                    issues.append(_issue("RECORD_ALG_UNSUPPORTED", f"Device {device_id} SLAC chain is not ML-DSA-65: {result.reason}", Criticality.CRITICAL))
+                    issues.append(_issue("RECORD_ALG_UNSUPPORTED", f"Device {device_id} SLAC chain does not match the registry or the record alg: {result.reason}", Criticality.CRITICAL))
                 issues.append(_issue("HEARTBEAT_VERIFICATION_FAILED", f"Device {device_id} failed SLAC heartbeat verification: {result.reason}", Criticality.CRITICAL))
     return issues
 
@@ -1837,11 +1897,11 @@ def _evaluate_verification_record(
             issues.append(_issue("RECORD_VERIFICATION_COLLECTOR_ATTESTATION_SIGNATURE_MISMATCH", f"verification record {record_id} collector signature/algorithm differs from top-level fields.", Criticality.CRITICAL))
         ca_device_id = str(collector.get("device_id") or "")
         canonical = _recompute_record_canonical_string(record, "verification", block_device_id, block_public_key)
-        if ca_alg != MLDSA65_ALG or ca_device_id != block_device_id or not canonical or not block_public_key:
+        if signature_algorithm(ca_alg) is None or ca_device_id != block_device_id or not canonical or not block_public_key:
             collector_verified = False
             issues.append(_issue("RECORD_VERIFICATION_COLLECTOR_ATTESTATION_INVALID", f"verification record {record_id} collector key cannot be established for offline verification.", Criticality.CRITICAL))
         else:
-            collector_verified = verify_detached_signature(block_public_key, canonical.encode("utf-8"), ca_signature)
+            collector_verified = verify_detached_signature(block_public_key, canonical.encode("utf-8"), ca_signature, ca_alg)
             if not collector_verified:
                 issues.append(_issue("RECORD_VERIFICATION_COLLECTOR_ATTESTATION_INVALID", f"verification record {record_id} collector signature is invalid.", Criticality.CRITICAL))
     elif record.get("signature") or record.get("alg"):
@@ -1887,6 +1947,13 @@ def _validate_manifest_json(value: Any) -> None:
         raise ValueError("manifest.json field description must be a string")
     if not isinstance(value.get("blocks_hash"), str) or not value["blocks_hash"]:
         raise ValueError("manifest.json field blocks_hash must be a non-empty string")
+
+
+def _apply_exporter_key(manifest_extra: dict[str, Any], signer: LukuSigner) -> None:
+    """Sets exporter_alg / exporter_public_key from the signer, always overwriting any
+    caller-provided values so the manifest always describes the key that signs it."""
+    manifest_extra["exporter_public_key"] = signer.public_key_base64
+    manifest_extra["exporter_alg"] = signer.alg
 
 
 def _apply_export_options(manifest_extra: dict[str, Any], options: LukuExportOptions | None) -> dict[str, Any]:

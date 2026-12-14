@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
-"""LukuID trust verification (dotluku LUKU.md "Signature Algorithm Profile (ML-DSA-65)").
+"""LukuID trust verification (dotluku LUKU.md "Signature Algorithms").
 
-Every LukuID signature, key and certificate is ML-DSA-65 (FIPS 204, pure mode, empty
-context), verified with the `cryptography` package (>= 48, bundled OpenSSL with ML-DSA).
+Every LukuID signature, key and certificate uses an algorithm from the Signature Algorithm
+Registry (`algorithms.py`), looked up by its declared name or certificate OID and verified
+with the `cryptography` package (OpenSSL ML-DSA). Certificate chains may mix registry
+algorithms level by level; each certificate is checked with its issuer key's algorithm.
 Classical algorithms are accepted only for third-party `external_identity` chains whose
 root is not the LukuID root, which keep their issuers' algorithms.
 """
@@ -19,16 +21,31 @@ from asn1crypto import parser as der_parser
 from cryptography import x509
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import ec, ed25519, mldsa, rsa, padding
+from cryptography.hazmat.primitives.asymmetric import ec, ed25519, rsa, padding
 
+from .algorithms import (
+    DEFAULT_SIGNATURE_ALG,
+    SignatureAlgorithm,
+    b64decode_strict,
+    decode_public_key,
+    is_registry_public_key_length,
+    is_registry_signature_length,
+    load_private_key_pem,
+    private_key_pem,
+    public_key_from_spki,
+    signature_algorithm,
+    signature_algorithm_by_identifier_der,
+    signature_algorithm_for_public_key,
+    verify_raw,
+    verify_signature,
+)
+
+# ML-DSA-65 names kept for compatibility; the registry (algorithms.py) is authoritative.
 MLDSA65_ALG = "ML-DSA-65"
 MLDSA65_PUBLIC_KEY_BYTES = 1952
 MLDSA65_SIGNATURE_BYTES = 3309
-# DER AlgorithmIdentifier for id-ml-dsa-65 (2.16.840.1.101.3.4.3.18) with absent parameters (RFC 9881).
-_MLDSA65_ALGORITHM_IDENTIFIER = bytes.fromhex("300b0609608648016503040312")
 # DER SubjectPublicKeyInfo prefix for id-ml-dsa-65 and a 1952-byte key.
 MLDSA65_SPKI_PREFIX = bytes.fromhex("308207b2300b0609608648016503040312038207a100")
-_MLDSA65_SPKI_BYTES = len(MLDSA65_SPKI_PREFIX) + MLDSA65_PUBLIC_KEY_BYTES
 
 
 @dataclass(slots=True)
@@ -42,6 +59,9 @@ class DeviceAttestationInputs:
     certificate_chain: str | None = None
     trust_profile: str = os.environ.get("LUKUID_TRUST_PROFILE", "prod")
     allow_untrusted_roots: bool = False
+    # Registry name of the device key's algorithm (record `alg`); it must equal the DAC leaf
+    # key's algorithm. None: the DAC leaf key's algorithm is used.
+    alg: str | None = None
 
 
 @dataclass(slots=True)
@@ -55,13 +75,16 @@ class HeartbeatAttestationInputs:
     created: int | None = None
     trust_profile: str = os.environ.get("LUKUID_TRUST_PROFILE", "prod")
     allow_untrusted_roots: bool = False
+    # Registry name of the device key's algorithm (record `alg`); None: the SLAC leaf key's.
+    alg: str | None = None
 
 
 @dataclass(slots=True)
 class VerificationResult:
     ok: bool
     reason: str | None = None
-    # True when the failure is a non-ML-DSA-65 key/certificate (RECORD_ALG_UNSUPPORTED).
+    # True when a key or certificate is not a registry algorithm, or not the declared one
+    # (RECORD_ALG_UNSUPPORTED).
     alg_unsupported: bool = False
 
 
@@ -73,6 +96,8 @@ class CertificateChainValidationResult:
     alg_unsupported: bool = False
     leaf_public_key: bytes | None = None
     leaf_serial: str | None = None
+    # Registry name of the leaf certificate key's algorithm.
+    leaf_alg: str | None = None
 
 
 @dataclass(slots=True)
@@ -86,10 +111,14 @@ class ExternalIdentityInputs:
 
 
 @dataclass(slots=True)
-class _MlDsaCertificate:
+class _RegistryCertificate:
     cert: x509.Certificate
     raw_public_key: bytes
     serial: str
+    # Algorithm of the certificate's own key (SPKI OID).
+    alg: SignatureAlgorithm
+    # Algorithm it was signed with (signatureAlgorithm OID); must be the issuer key's.
+    signature_alg: SignatureAlgorithm
 
 
 def build_record_attestation_payload(id: str, key: str, ctr: int | None = None, vendor: str | None = None, record_id: str | None = None) -> bytes:
@@ -237,58 +266,32 @@ _DAC_VALIDITY_ANCHOR_GRACE_SECONDS = 3600
 from .revocation import RevocationManager
 
 
-def b64decode_strict(value: object) -> bytes | None:
-    """Standard padded base64 without whitespace, in its canonical encoding."""
-    if not isinstance(value, str) or not value:
-        return None
-    try:
-        decoded = base64.b64decode(value, validate=True)
-    except (binascii.Error, ValueError):
-        return None
-    if base64.b64encode(decoded).decode("ascii") != value:
-        return None
-    return decoded
-
-
 def decode_mldsa65_public_key(public_key_base64: object) -> bytes | None:
     """Raw 1952-byte ML-DSA-65 public key, or None for any other key/encoding."""
-    raw = b64decode_strict(public_key_base64)
-    if raw is None or len(raw) != MLDSA65_PUBLIC_KEY_BYTES:
-        return None
-    return raw
+    return decode_public_key(MLDSA65_ALG, public_key_base64)
 
 
 def signature_digest_link(signature_base64: object) -> str | None:
-    """Signature Digest Link: base64(SHA-256(raw decoded signature bytes))."""
+    """Signature Digest Link: base64(SHA-256(raw decoded signature bytes)) for a signature of
+    any registry algorithm's size; None for anything else (never a valid link target)."""
     raw = b64decode_strict(signature_base64)
-    if raw is None:
+    if raw is None or not is_registry_signature_length(len(raw)):
         return None
     return base64.b64encode(hashlib.sha256(raw).digest()).decode("ascii")
 
 
-def genesis_anchor(public_key_base64: object) -> str | None:
-    """Genesis anchor: base64(SHA-256(raw 1952-byte ML-DSA-65 public key))."""
-    raw = decode_mldsa65_public_key(public_key_base64)
-    if raw is None:
+def genesis_anchor(public_key_base64: object, alg: str | None = None) -> str | None:
+    """Genesis anchor: base64(SHA-256(raw public key)). With `alg` the key must be that
+    algorithm's size; without it, any registry algorithm's size."""
+    raw = decode_public_key(alg, public_key_base64) if alg is not None else b64decode_strict(public_key_base64)
+    if raw is None or not is_registry_public_key_length(len(raw)):
         return None
     return base64.b64encode(hashlib.sha256(raw).digest()).decode("ascii")
 
 
 def verify_mldsa65(raw_public_key: bytes, payload: bytes, signature: bytes) -> bool:
-    """ML-DSA-65 pure-mode verification with an empty context string. Raises
-    `cryptography.exceptions.UnsupportedAlgorithm` (rather than reporting a
-    signature result) when the installed backend has no ML-DSA support."""
-    if len(raw_public_key) != MLDSA65_PUBLIC_KEY_BYTES or len(signature) != MLDSA65_SIGNATURE_BYTES:
-        return False
-    try:
-        public_key = mldsa.MLDSA65PublicKey.from_public_bytes(raw_public_key)
-    except ValueError:
-        return False
-    try:
-        public_key.verify(signature, payload)
-        return True
-    except InvalidSignature:
-        return False
+    """ML-DSA-65 verification over raw bytes (compatibility wrapper for `verify_raw`)."""
+    return verify_raw(MLDSA65_ALG, raw_public_key, signature, payload)
 
 
 def _der_sequence_children(encoded: bytes) -> list[bytes]:
@@ -303,21 +306,26 @@ def _der_sequence_children(encoded: bytes) -> list[bytes]:
     return children
 
 
-def _parse_mldsa65_certificate(der: bytes) -> _MlDsaCertificate | None:
-    """Parse a certificate whose key and signature are both ML-DSA-65 with absent
-    parameters. Returns None for any other algorithm or a malformed structure."""
+def _parse_registry_certificate(der: bytes) -> _RegistryCertificate | None:
+    """Parse a certificate whose key (SPKI) and signatureAlgorithm are both registry algorithms
+    with absent parameters and whose inner and outer signature algorithms are identical. The
+    two may differ (the signature algorithm is the issuer's). None for anything else."""
     try:
         outer = _der_sequence_children(der)
-        if len(outer) != 3 or outer[1] != _MLDSA65_ALGORITHM_IDENTIFIER:
+        if len(outer) != 3:
+            return None
+        signature_alg = signature_algorithm_by_identifier_der(outer[1])
+        if signature_alg is None:
             return None
         tbs = _der_sequence_children(outer[0])
         index = 1 if tbs and tbs[0][:1] == b"\xa0" else 0
         if len(tbs) < index + 6:
             return None
-        serial_der, signature_algorithm, spki = tbs[index], tbs[index + 1], tbs[index + 5]
-        if signature_algorithm != _MLDSA65_ALGORITHM_IDENTIFIER:
+        serial_der, tbs_signature_algorithm, spki = tbs[index], tbs[index + 1], tbs[index + 5]
+        if tbs_signature_algorithm != outer[1]:
             return None
-        if len(spki) != _MLDSA65_SPKI_BYTES or not spki.startswith(MLDSA65_SPKI_PREFIX):
+        key = public_key_from_spki(spki)
+        if key is None:
             return None
         class_id, _, tag, _, serial_contents, _ = der_parser.parse(serial_der, strict=True)
         if class_id != 0 or tag != 2 or not serial_contents:
@@ -325,22 +333,27 @@ def _parse_mldsa65_certificate(der: bytes) -> _MlDsaCertificate | None:
         cert = x509.load_der_x509_certificate(der)
     except Exception:
         return None
-    return _MlDsaCertificate(
+    return _RegistryCertificate(
         cert=cert,
-        raw_public_key=spki[len(MLDSA65_SPKI_PREFIX):],
+        raw_public_key=key[1],
         serial=serial_contents.hex(),
+        alg=key[0],
+        signature_alg=signature_alg,
     )
 
 
-def _certificate_signed_by(certificate: _MlDsaCertificate, issuer: _MlDsaCertificate) -> bool:
-    return verify_mldsa65(issuer.raw_public_key, certificate.cert.tbs_certificate_bytes, certificate.cert.signature)
+def _certificate_signed_by(certificate: _RegistryCertificate, issuer: _RegistryCertificate) -> bool:
+    """`certificate` was signed by `issuer`'s key, with that key's algorithm."""
+    if certificate.signature_alg is not issuer.alg:
+        return False
+    return verify_raw(issuer.alg, issuer.raw_public_key, certificate.cert.signature, certificate.cert.tbs_certificate_bytes)
 
 
-def _trusted_roots() -> list[_MlDsaCertificate]:
+def _trusted_roots() -> list[_RegistryCertificate]:
     roots = []
     for root_pem in TRUSTED_ROOT_CERTS_PEM:
         try:
-            parsed = _parse_mldsa65_certificate(base64.b64decode(_pem_to_der_b64(root_pem), validate=True))
+            parsed = _parse_registry_certificate(base64.b64decode(_pem_to_der_b64(root_pem), validate=True))
         except (binascii.Error, ValueError):
             parsed = None
         if parsed is not None:
@@ -352,14 +365,15 @@ def verify_device_attestation(
     inputs: DeviceAttestationInputs,
     revocation_manager: RevocationManager | None = None
 ) -> VerificationResult:
-    """DAC binding (dotluku "Identity Binding Suffix"): valid ML-DSA-65 DAC chain evaluated
-    at the DAC notBefore + 60 minute anchor, leaf key == record key, leaf serial ==
-    bound dac_serial, and leaf O= == vendor when a vendor is declared."""
+    """DAC binding (dotluku "Identity Binding Suffix"): valid registry-algorithm DAC chain
+    evaluated at the DAC notBefore + 60 minute anchor, leaf key algorithm == record alg, leaf
+    key == record key, leaf serial == bound dac_serial, and leaf O= == vendor when declared."""
     if not inputs.certificate_chain:
         return VerificationResult(False, "DAC certificate chain missing")
     result = _verify_leaf_binding(
         inputs.certificate_chain,
         public_key_base64=inputs.key,
+        alg=inputs.alg,
         bound_serial=inputs.dac_serial,
         label="DAC",
         created=None,
@@ -389,13 +403,15 @@ def verify_heartbeat_attestation(
     inputs: HeartbeatAttestationInputs,
     revocation_manager: RevocationManager | None = None
 ) -> VerificationResult:
-    """SLAC binding: valid ML-DSA-65 SLAC chain, leaf key == record key and leaf serial
-    == bound slac_serial. The caller applies the last_sync_utc time rules."""
+    """SLAC binding: valid registry-algorithm SLAC chain, leaf key algorithm == record alg,
+    leaf key == record key and leaf serial == bound slac_serial. The caller applies the
+    last_sync_utc time rules."""
     if not inputs.certificate_chain:
         return VerificationResult(False, "SLAC certificate chain missing")
     return _verify_leaf_binding(
         inputs.certificate_chain,
         public_key_base64=inputs.key,
+        alg=inputs.alg,
         bound_serial=inputs.slac_serial,
         label="SLAC",
         created=inputs.created,
@@ -410,6 +426,7 @@ def _verify_leaf_binding(
     certificate_chain: str,
     *,
     public_key_base64: str,
+    alg: str | None,
     bound_serial: str | None,
     label: str,
     created: int | None,
@@ -418,6 +435,8 @@ def _verify_leaf_binding(
     revocation_manager: RevocationManager | None,
     validity_anchor: str,
 ) -> VerificationResult:
+    if alg is not None and signature_algorithm(alg) is None:
+        return VerificationResult(False, f"Device algorithm {alg!r} is not in the signature algorithm registry", True)
     chain_result = validate_certificate_chain(
         certificate_chain,
         created=created,
@@ -428,9 +447,12 @@ def _verify_leaf_binding(
     )
     if not chain_result.ok:
         return VerificationResult(False, chain_result.reason, chain_result.alg_unsupported)
-    record_key = decode_mldsa65_public_key(public_key_base64)
+    entry = signature_algorithm(alg if alg is not None else chain_result.leaf_alg)
+    if entry is None or chain_result.leaf_alg != entry.name:
+        return VerificationResult(False, f"{label} leaf key is {chain_result.leaf_alg}, not the declared device algorithm {alg}", True)
+    record_key = decode_public_key(entry, public_key_base64)
     if record_key is None:
-        return VerificationResult(False, "Record public_key is not a 1952-byte ML-DSA-65 key", True)
+        return VerificationResult(False, f"Record public_key is not a {entry.public_key_bytes}-byte {entry.name} key", True)
     if chain_result.leaf_public_key != record_key:
         return VerificationResult(False, f"{label} leaf public key does not match the record public_key")
     if not bound_serial:
@@ -485,18 +507,18 @@ def _validate_certificate_chain_inner(
     if not certs_pem:
         return CertificateChainValidationResult(False, "Invalid certificate chain PEM")
 
-    chain: list[_MlDsaCertificate] = []
+    chain: list[_RegistryCertificate] = []
     for index, cert_pem in enumerate(certs_pem):
         try:
             der = base64.b64decode(_pem_to_der_b64(cert_pem), validate=True)
             x509.load_der_x509_certificate(der)
         except Exception as exc:
             return CertificateChainValidationResult(False, f"Chain processing error: {exc}")
-        parsed = _parse_mldsa65_certificate(der)
+        parsed = _parse_registry_certificate(der)
         if parsed is None:
             return CertificateChainValidationResult(
                 False,
-                f"Certificate at chain level {index} is not an ML-DSA-65 certificate (key and signature must be ML-DSA-65)",
+                f"Certificate at chain level {index} does not use a signature algorithm from the registry",
                 alg_unsupported=True,
             )
         chain.append(parsed)
@@ -568,22 +590,25 @@ def _validate_certificate_chain_inner(
         certificates=certs,
         leaf_public_key=chain[0].raw_public_key,
         leaf_serial=chain[0].serial,
+        leaf_alg=chain[0].alg.name,
     )
+
+
+def certificate_public_key(certificate: x509.Certificate) -> tuple[SignatureAlgorithm, bytes] | None:
+    """Registry algorithm and raw key of a registry certificate, or None for any other certificate."""
+    parsed = _parse_registry_certificate(certificate.public_bytes(serialization.Encoding.DER))
+    return (parsed.alg, parsed.raw_public_key) if parsed is not None else None
 
 
 def certificate_mldsa65_public_key(certificate: x509.Certificate) -> bytes | None:
     """Raw 1952-byte key of an ML-DSA-65 certificate, or None for any other certificate."""
-    parsed = _parse_mldsa65_certificate(certificate.public_bytes(serialization.Encoding.DER))
-    return parsed.raw_public_key if parsed is not None else None
+    key = certificate_public_key(certificate)
+    return key[1] if key is not None and key[0].name == MLDSA65_ALG else None
 
 
-def verify_detached_signature(public_key_base64: str, payload: bytes, signature_base64: str) -> bool:
-    """ML-DSA-65 over `payload`: a 1952-byte key and a 3309-byte signature, both strict base64."""
-    raw_public_key = decode_mldsa65_public_key(public_key_base64)
-    signature = b64decode_strict(signature_base64)
-    if raw_public_key is None or signature is None:
-        return False
-    return verify_mldsa65(raw_public_key, payload, signature)
+def verify_detached_signature(public_key_base64: str, payload: bytes, signature_base64: str, alg: str = MLDSA65_ALG) -> bool:
+    """`alg` signature over `payload`: a key and signature of that algorithm's sizes, both strict base64."""
+    return verify_signature(alg, public_key_base64, signature_base64, payload)
 
 
 def verify_external_identity(
@@ -643,14 +668,14 @@ def verify_external_identity(
 
     payload = inputs.expected_payload.encode("utf-8")
     if lukuroot:
-        # A chain under the LukuID root is LukuID trust material: ML-DSA-65 throughout.
-        chain = [_parse_mldsa65_certificate(der) for der in ders]
+        # A chain under the LukuID root is LukuID trust material: registry algorithms throughout.
+        chain = [_parse_registry_certificate(der) for der in ders]
         if any(entry is None for entry in chain):
-            return VerificationResult(False, "External identity chain under the LukuID root must be ML-DSA-65", True)
+            return VerificationResult(False, "External identity chain under the LukuID root must use registry signature algorithms", True)
         for index in range(len(chain) - 1):
             if not _certificate_signed_by(chain[index], chain[index + 1]):
                 return VerificationResult(False, f"External identity chain signature verification failed at level {index}")
-        if verify_mldsa65(chain[0].raw_public_key, payload, signature_bytes):
+        if verify_raw(chain[0].alg, chain[0].raw_public_key, signature_bytes, payload):
             return VerificationResult(True)
         return VerificationResult(False, "External identity signature verification failed")
 
@@ -665,30 +690,30 @@ def verify_external_identity(
     return VerificationResult(False, "External identity signature verification failed")
 
 
-def _load_mldsa65_private_key(private_key_pem: str) -> mldsa.MLDSA65PrivateKey:
-    private_key = serialization.load_pem_private_key(private_key_pem.encode("utf-8"), password=None)
-    if not isinstance(private_key, mldsa.MLDSA65PrivateKey):
-        raise ValueError("Expected an ML-DSA-65 private key")
-    return private_key
+def private_key_alg(private_key_pem: str) -> str:
+    """Registry name of a PKCS#8 PEM private key's algorithm. Raises for any other key."""
+    return load_private_key_pem(private_key_pem)[0].name
 
 
 def sign_detached(private_key_pem: str, payload: bytes) -> str:
-    return base64.b64encode(_load_mldsa65_private_key(private_key_pem).sign(payload)).decode("ascii")
+    """Hedged signature with the PKCS#8 key's registry algorithm, standard base64."""
+    alg, private_key = load_private_key_pem(private_key_pem)
+    return base64.b64encode(alg.sign(private_key, payload)).decode("ascii")
 
 
 def public_key_base64_from_private_key_pem(private_key_pem: str) -> str:
-    return base64.b64encode(_load_mldsa65_private_key(private_key_pem).public_key().public_bytes_raw()).decode("ascii")
+    _, private_key = load_private_key_pem(private_key_pem)
+    return base64.b64encode(private_key.public_key().public_bytes_raw()).decode("ascii")
 
 
-def generate_signer() -> tuple[str, str]:
-    private_key = mldsa.MLDSA65PrivateKey.generate()
-    private_key_pem = private_key.private_bytes(
-        encoding=serialization.Encoding.PEM,
-        format=serialization.PrivateFormat.PKCS8,
-        encryption_algorithm=serialization.NoEncryption(),
-    ).decode("utf-8")
+def generate_signer(alg: str = DEFAULT_SIGNATURE_ALG) -> tuple[str, str]:
+    """A fresh (PKCS#8 PEM private key, base64 raw public key) of `alg` (default: registry default)."""
+    entry = signature_algorithm(alg)
+    if entry is None:
+        raise ValueError(f"Signature algorithm {alg!r} is not in the registry")
+    private_key = entry.generate()
     public_key_base64 = base64.b64encode(private_key.public_key().public_bytes_raw()).decode("ascii")
-    return private_key_pem, public_key_base64
+    return private_key_pem(private_key), public_key_base64
 
 
 def pem_from_der_string(value: str | None) -> str | None:
@@ -733,9 +758,9 @@ def _verify_third_party_signature(public_key: object, payload: bytes, signature:
     """Leaf signature of a third-party (non-LukuID-rooted) external identity. Never used
     for LukuID records, envelopes, archives or LukuID-rooted chains."""
     try:
-        if isinstance(public_key, mldsa.MLDSA65PublicKey):
-            public_key.verify(signature, payload)
-            return True
+        registry_alg = signature_algorithm_for_public_key(public_key)
+        if registry_alg is not None:
+            return registry_alg.verify(public_key.public_bytes_raw(), signature, payload)
         if isinstance(public_key, ed25519.Ed25519PublicKey):
             public_key.verify(signature, payload)
             return True
