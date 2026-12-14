@@ -244,6 +244,8 @@ internal class LukuCodec(
                 if (info.heartbeatRootFingerprint.isNotEmpty()) map["heartbeat_root_fingerprint"] = info.heartbeatRootFingerprint
                 if (!info.signature.isEmpty) map["signature"] = info.signature.toByteArray()
                 if (!info.key.isEmpty) map["key"] = info.key.toByteArray()
+                // Registry name of the device key; empty from firmware that predates the field.
+                if (info.alg.isNotEmpty()) map["alg"] = info.alg
                 
                 map["upload_mode"] = info.uploadModeValue
                 if (info.uploadDestination.isNotEmpty()) map["upload_destination"] = info.uploadDestination

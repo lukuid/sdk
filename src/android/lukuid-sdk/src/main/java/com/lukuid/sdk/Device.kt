@@ -34,7 +34,9 @@ data class DeviceInfo(
     val networkParticipationEnabled: Boolean = false,
     val lastSync: Long? = null,
     val counter: Long = 0,
-    val syncRequired: Boolean = false
+    val syncRequired: Boolean = false,
+    /** Signature Algorithm Registry name of the device key (`ML-DSA-65` for firmware that predates the field). */
+    val alg: String = SignatureAlgorithms.LEGACY_UNDECLARED_DEVICE_ALG
 )
 
 /** Wire level event payload. */

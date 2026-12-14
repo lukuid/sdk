@@ -2,7 +2,7 @@
 package com.lukuid.sdk
 
 import com.lukuid.sdk.internal.ExternalIdentityInput
-import com.lukuid.sdk.internal.MlDsa
+import com.lukuid.sdk.internal.pinnedRootsWith
 import com.lukuid.sdk.internal.verifyDacBinding
 import com.lukuid.sdk.internal.verifyExternalIdentity
 import com.lukuid.sdk.internal.verifySlacBinding
@@ -14,6 +14,7 @@ import java.io.File
 import java.io.FileInputStream
 import java.nio.charset.StandardCharsets
 import java.security.PrivateKey
+import java.security.cert.X509Certificate
 import java.time.Instant
 import java.util.Base64
 import java.util.LinkedHashMap
@@ -193,7 +194,12 @@ data class LukuVerifyOptions(
     val policy: LukuPolicy? = null,
     val requireContinuity: Boolean = false,
     val attachments: Map<String, ByteArray>? = null,
-    val revocationManager: com.lukuid.sdk.internal.RevocationManager? = null
+    val revocationManager: com.lukuid.sdk.internal.RevocationManager? = null,
+    /**
+     * TEST ONLY: roots trusted in addition to the pinned LukuID root for DAC/SLAC chains (e.g. the
+     * throwaway root of samples/dotluku/mixed-alg). Production code leaves this empty.
+     */
+    val trustedRoots: List<X509Certificate> = emptyList()
 )
 
 data class LukuPolicy(
@@ -206,18 +212,23 @@ data class LukuExportOptions(
 )
 
 /**
- * The exporter key that signs `manifest.sig`: an ML-DSA-65 private key and the standard base64
- * of its raw 1952-byte public key (dotluku "manifest.sig").
+ * The exporter key that signs `manifest.sig`: a private key of the registry algorithm [alg] and
+ * the standard base64 of its raw public key (dotluku "manifest.sig"). The archive publishes them
+ * as `exporter_alg` / `exporter_public_key`. [alg] defaults to the private key's own algorithm.
  */
-data class LukuSigner(
+data class LukuSigner @JvmOverloads constructor(
     val privateKey: PrivateKey,
-    val publicKeyBase64: String
+    val publicKeyBase64: String,
+    val alg: String = SignatureAlgorithms.ofPrivateKey(privateKey)?.name ?: SignatureAlgorithms.DEFAULT_ALG
 ) {
     companion object {
-        /** A fresh ML-DSA-65 exporter key. */
-        fun generate(): LukuSigner {
-            val keyPair = MlDsa.generateKeyPair()
-            return LukuSigner(keyPair.private, MlDsa.publicKeyBase64(keyPair))
+        /** A fresh exporter key of [alg] (default: the registry default). */
+        @JvmOverloads
+        fun generate(alg: String = SignatureAlgorithms.DEFAULT_ALG): LukuSigner {
+            val algorithm = requireNotNull(SignatureAlgorithms.byName(alg)) { "Exporter algorithm $alg is not in the signature algorithm registry" }
+            val keyPair = algorithm.generateKeyPair()
+            val publicKey = requireNotNull(algorithm.rawPublicKey(keyPair.public)) { "Generated $alg key has no raw public key" }
+            return LukuSigner(keyPair.private, SignatureAlgorithms.encodeBase64(publicKey), algorithm.name)
         }
     }
 }
@@ -264,12 +275,13 @@ class LukuArchive private constructor(
         )
         val newBlocksRaw = blocks.joinToString("\n") { it.toJson().toString() } + "\n"
         manifest = manifest.copy(createdAtUtc = now, blocksHash = sha256Hex(newBlocksRaw.toByteArray(StandardCharsets.UTF_8)))
-        // The manifest is re-signed by this exporter, so it publishes this exporter's key.
-        manifest.extra["exporter_public_key"] = Companion.requireExporterKey(signer)
-        manifest.extra["exporter_alg"] = MlDsa.ALG
+        // The manifest is re-signed by this exporter, so it publishes this exporter's key and algorithm.
+        val exporterAlgorithm = Companion.requireExporterKey(signer)
+        manifest.extra["exporter_public_key"] = signer.publicKeyBase64
+        manifest.extra["exporter_alg"] = exporterAlgorithm.name
         manifestRaw = manifest.toJson().toString(2)
         blocksRaw = newBlocksRaw
-        manifestSig = Companion.signDetached(signer.privateKey, manifestRaw.toByteArray(StandardCharsets.UTF_8))
+        manifestSig = Companion.signDetached(exporterAlgorithm, signer.privateKey, manifestRaw.toByteArray(StandardCharsets.UTF_8))
         sealsRaw = ArchiveSeals.create(manifestRaw.toByteArray(StandardCharsets.UTF_8), now)
     }
 
@@ -320,13 +332,18 @@ class LukuArchive private constructor(
         issues += ArchiveSeals.verify(sealsRaw, manifestRaw.toByteArray(StandardCharsets.UTF_8))
         val exporterPublicKey = manifest.extra["exporter_public_key"] as? String
         val exporterAlg = manifest.extra["exporter_alg"] as? String
+        val exporterAlgorithm = SignatureAlgorithms.byName(exporterAlg)
         if (manifestSig.isBlank()) {
             issues += VerificationIssue("MANIFEST_SIGNATURE_MISSING", "The manifest.sig file is empty or missing.", Criticality.CRITICAL)
         } else if (exporterPublicKey.isNullOrBlank()) {
             issues += VerificationIssue("EXPORTER_KEY_MISSING", "Archive does not publish an exporter_public_key; manifest/block signatures cannot be checked offline.", Criticality.WARNING)
-        } else if ((manifest.extra.containsKey("exporter_alg") && exporterAlg != MlDsa.ALG) || MlDsa.decodePublicKey(exporterPublicKey) == null) {
-            issues += VerificationIssue("RECORD_ALG_UNSUPPORTED", "The manifest exporter key is not ML-DSA-65 (exporter_alg ${exporterAlg ?: "absent"}); legacy exporter signatures are not accepted.", Criticality.CRITICAL)
-        } else if (!verifyDetachedSignature(exporterPublicKey, manifestRaw.toByteArray(StandardCharsets.UTF_8), manifestSig)) {
+        } else if (exporterAlg.isNullOrEmpty()) {
+            issues += VerificationIssue("RECORD_ALG_UNSUPPORTED", "manifest.json publishes exporter_public_key without exporter_alg; manifest.sig cannot be verified.", Criticality.CRITICAL)
+        } else if (exporterAlgorithm == null) {
+            issues += VerificationIssue("RECORD_ALG_UNSUPPORTED", "manifest.json exporter_alg $exporterAlg is not in the signature algorithm registry; manifest.sig cannot be verified.", Criticality.CRITICAL)
+        } else if (exporterAlgorithm.decodePublicKey(exporterPublicKey) == null) {
+            issues += VerificationIssue("RECORD_ALG_UNSUPPORTED", "manifest.json exporter_public_key is not a raw ${exporterAlgorithm.publicKeyBytes}-byte ${exporterAlgorithm.name} key; manifest.sig cannot be verified.", Criticality.CRITICAL)
+        } else if (!exporterAlgorithm.verifyBase64(exporterPublicKey, manifestRaw.toByteArray(StandardCharsets.UTF_8), manifestSig)) {
             issues += VerificationIssue("MANIFEST_SIGNATURE_INVALID", "The manifest signature does not verify against the exporter key.", Criticality.CRITICAL)
         }
 
@@ -376,6 +393,7 @@ class LukuArchive private constructor(
 
         val policy = options.policy ?: manifestPolicy(manifest)
         val continuityTypes = setOf("environment")
+        val trustedRoots = pinnedRootsWith(options.trustedRoots)
 
         for (block in blocks) {
             // Device -> Signature Digest Link of its last native record (null when that signature was not base64).
@@ -456,8 +474,10 @@ class LukuArchive private constructor(
                     }
                 }
 
-                // dotluku "Signature Algorithm Profile": ML-DSA-65 only. Legacy Ed25519/ECDSA records and
-                // records carrying the removed detached DAC/heartbeat signatures are rejected, not verified.
+                // dotluku "Signature Algorithms": the record's alg must be in the registry and match its key
+                // and signature. Legacy Ed25519/ECDSA records and records carrying the removed detached
+                // DAC/heartbeat signatures are rejected, not verified.
+                val recordAlgorithm = SignatureAlgorithms.byName(record.optString("alg"))
                 val algUnsupported = !skipsDeviceSignature && recordAlgorithmIssue(record, identity, publicKey, recordType, " on device $deviceId")
                     ?.also { issues += it } != null
                 legacyDetachedSignatureIssue(identity, recordType, " on device $deviceId")?.let { issues += it }
@@ -482,8 +502,14 @@ class LukuArchive private constructor(
                             issues += VerificationIssue("ATTESTATION_FAILED", "Device $deviceId failed DAC attestation: record does not bind a DAC serial (identity.dac_serial)", Criticality.CRITICAL)
                         }
                     } else if (requiresDeviceAttestation || dacSerial.isNotBlank()) {
-                        val result = verifyDacBinding(publicKey, dacSerial, attestationChain, vendor, options.trustProfile, options.revocationManager)
+                        // An alg outside the registry is already RECORD_ALG_UNSUPPORTED; the chain is then
+                        // checked with its own leaf algorithm.
+                        val result = verifyDacBinding(publicKey, dacSerial, attestationChain, vendor, options.trustProfile, options.revocationManager,
+                            trustedRoots = trustedRoots, alg = recordAlgorithm?.name)
                         if (!result.ok) {
+                            if (result.algUnsupported) {
+                                issues += VerificationIssue("RECORD_ALG_UNSUPPORTED", "Device $deviceId DAC chain does not match the registry or the record alg: ${result.reason ?: "unknown"}", Criticality.CRITICAL)
+                            }
                             issues += VerificationIssue("ATTESTATION_FAILED", "Device $deviceId failed DAC attestation: ${result.reason ?: "unknown"}", Criticality.CRITICAL)
                         }
                     }
@@ -500,8 +526,12 @@ class LukuArchive private constructor(
                     val recordTime = recordTimestamp(record)
 
                     if (heartbeatChain.isNotBlank() && slacSerial.isNotBlank()) {
-                        val hbResult = verifySlacBinding(publicKey, slacSerial, heartbeatChain, null, options.trustProfile, options.revocationManager)
+                        val hbResult = verifySlacBinding(publicKey, slacSerial, heartbeatChain, null, options.trustProfile, options.revocationManager,
+                            trustedRoots = trustedRoots, alg = recordAlgorithm?.name)
                         if (!hbResult.ok) {
+                            if (hbResult.algUnsupported) {
+                                issues += VerificationIssue("RECORD_ALG_UNSUPPORTED", "Device $deviceId SLAC chain does not match the registry or the record alg: ${hbResult.reason ?: "unknown"}", Criticality.CRITICAL)
+                            }
                             issues += VerificationIssue("HEARTBEAT_VERIFICATION_FAILED", "Device $deviceId failed SLAC heartbeat verification: ${hbResult.reason ?: "unknown"}", Criticality.CRITICAL)
                         } else if (lastSyncUtc == null || lastSyncUtc <= 0L) {
                             issues += VerificationIssue("HEARTBEAT_VERIFICATION_FAILED", "Device $deviceId failed SLAC heartbeat verification: Missing trusted heartbeat timestamp", Criticality.CRITICAL)
@@ -531,13 +561,13 @@ class LukuArchive private constructor(
                     issues += VerificationIssue("RECORD_CANONICAL_MISSING", "Record type $recordType on device $deviceId does not include a canonical_string.", if (isCompatAttachment) Criticality.WARNING else Criticality.CRITICAL)
                 } else if (signature.isBlank()) {
                     issues += VerificationIssue("RECORD_SIGNATURE_MISSING", "Record type $recordType on device $deviceId is missing a signature.", if (isCompatAttachment) Criticality.WARNING else Criticality.CRITICAL)
-                } else if (algUnsupported) {
-                    // Already rejected as RECORD_ALG_UNSUPPORTED: a non-ML-DSA-65 signature is never checked.
-                } else if (!verifyDetachedSignature(publicKey, canonicalString.toByteArray(StandardCharsets.UTF_8), signature)) {
+                } else if (algUnsupported || recordAlgorithm == null) {
+                    // Already rejected as RECORD_ALG_UNSUPPORTED: a signature outside the registry is never checked.
+                } else if (!recordAlgorithm.verifyBase64(publicKey, canonicalString.toByteArray(StandardCharsets.UTF_8), signature)) {
                     issues += VerificationIssue("RECORD_SIGNATURE_INVALID", "Invalid signature for record type $recordType on device $deviceId.", Criticality.CRITICAL)
                 }
 
-                if (!isNonChainAdvancing && signature.isNotBlank()) lastSignatures[deviceId] = MlDsa.digestLink(signature)
+                if (!isNonChainAdvancing && signature.isNotBlank()) lastSignatures[deviceId] = SignatureAlgorithms.digestLink(signature)
                 if (!isNonChainAdvancing && counter != null) lastCounters[deviceId] = counter
                 if (!isNonChainAdvancing && timestamp != null) lastTimes[deviceId] = timestamp
 
@@ -790,7 +820,7 @@ class LukuArchive private constructor(
                 currentBatch += JSONObject(record.toString())
                 if (!isNonChainAdvancing) {
                     if (signature.isNotBlank()) {
-                        lastSignatureLink = MlDsa.digestLink(signature)
+                        lastSignatureLink = SignatureAlgorithms.digestLink(signature)
                     }
                     if (timestamp != null) {
                         lastNativeTimestamp = timestamp
@@ -830,9 +860,11 @@ class LukuArchive private constructor(
 
             val blocksRaw = normalizedBlocks.joinToString("\n") { it.toJson().toString() } + "\n"
             applyExportOptions(manifestExtra, options)
-            // manifest.sig is produced by this exporter key, so the manifest publishes exactly that key.
-            manifestExtra["exporter_public_key"] = requireExporterKey(signer)
-            manifestExtra["exporter_alg"] = MlDsa.ALG
+            // manifest.sig is produced by this exporter key, so the manifest publishes exactly that key
+            // and its algorithm (always overwritten, never taken from the caller's manifestExtra).
+            val exporterAlgorithm = requireExporterKey(signer)
+            manifestExtra["exporter_public_key"] = signer.publicKeyBase64
+            manifestExtra["exporter_alg"] = exporterAlgorithm.name
 
             val manifest = LukuManifest(
                 type = "LukuArchive",
@@ -843,7 +875,7 @@ class LukuArchive private constructor(
                 extra = manifestExtra
             )
             val manifestRaw = manifest.toJson().toString(2)
-            val manifestSig = signDetached(signer.privateKey, manifestRaw.toByteArray(StandardCharsets.UTF_8))
+            val manifestSig = signDetached(exporterAlgorithm, signer.privateKey, manifestRaw.toByteArray(StandardCharsets.UTF_8))
             val archive = LukuArchive(manifest, manifestSig, normalizedBlocks, attachments.toMutableMap(), manifestRaw, blocksRaw)
             archive.sealsRaw = ArchiveSeals.create(manifestRaw.toByteArray(StandardCharsets.UTF_8), now)
             return archive
@@ -1013,8 +1045,9 @@ class LukuArchive private constructor(
                 val signerId = collector.optString("device_id")
                 val signature = collector.optString("signature")
                 val algorithm = collector.optString("alg")
-                val valid = signature == record.optString("signature") && algorithm == record.optString("alg") && algorithm == MlDsa.ALG && signerId == blockDeviceId &&
-                    verifyDetachedSignature(blockPublicKey, verificationPayload(record, signerId).toByteArray(StandardCharsets.UTF_8), signature)
+                // Verified with collector_attestation.alg, which must be a registry algorithm.
+                val valid = signature == record.optString("signature") && algorithm == record.optString("alg") && signerId == blockDeviceId &&
+                    SignatureAlgorithms.verify(algorithm, blockPublicKey, verificationPayload(record, signerId).toByteArray(StandardCharsets.UTF_8), signature)
                 collectorVerified = valid
                 if (!valid) issues += VerificationIssue("RECORD_VERIFICATION_COLLECTOR_ATTESTATION_INVALID", "verification record $id collector signature could not be authenticated.", Criticality.CRITICAL)
             } else if (record.has("signature") || record.has("alg")) {
@@ -1346,21 +1379,36 @@ class LukuArchive private constructor(
         }
 
         /**
-         * RECORD_ALG_UNSUPPORTED when a device-signed record's `alg` is missing or not ML-DSA-65 (an
-         * `identity.alg`, when present, must also be ML-DSA-65) or its public key is not a raw
-         * 1952-byte key.
+         * dotluku "Signature Algorithms": RECORD_ALG_UNSUPPORTED when a device-signed record's `alg` is
+         * missing or not in the registry, an `identity.alg` differs from it, or its public key or
+         * signature does not have that algorithm's length.
          */
         internal fun recordAlgorithmIssue(record: JSONObject, identity: JSONObject?, publicKey: String, recordType: String, location: String): VerificationIssue? {
             val recordAlg = record.optString("alg")
             val identityAlg = identity?.optString("alg").orEmpty()
-            val reason = when {
-                recordAlg.isEmpty() -> "does not declare alg"
-                recordAlg != MlDsa.ALG -> "declares alg $recordAlg"
-                identityAlg.isNotEmpty() && identityAlg != MlDsa.ALG -> "declares identity alg $identityAlg"
-                MlDsa.decodePublicKey(publicKey) == null -> "has a public key that is not a raw 1952-byte ML-DSA-65 key"
-                else -> return null
+            val algorithm = SignatureAlgorithms.byName(recordAlg)
+            val reasons = mutableListOf<String>()
+            if (algorithm == null) {
+                reasons += if (recordAlg.isEmpty()) "does not declare alg" else "declares alg $recordAlg, which is not in the signature algorithm registry"
             }
-            return VerificationIssue("RECORD_ALG_UNSUPPORTED", "Record type $recordType$location $reason; only ML-DSA-65 is accepted.", Criticality.CRITICAL)
+            if (identityAlg.isNotEmpty() && identityAlg != recordAlg) {
+                reasons += "declares identity alg $identityAlg, which differs from the record alg"
+            }
+            if (algorithm != null) {
+                if (algorithm.decodePublicKey(publicKey) == null) {
+                    reasons += "has a public key that is not a raw ${algorithm.publicKeyBytes}-byte ${algorithm.name} key"
+                }
+                val signatureLength = SignatureAlgorithms.decodeBase64Strict(record.optString("signature"))?.size
+                if (signatureLength != null && signatureLength != algorithm.signatureBytes) {
+                    reasons += "has a signature that is not a ${algorithm.signatureBytes}-byte ${algorithm.name} signature"
+                }
+            }
+            if (reasons.isEmpty()) return null
+            return VerificationIssue(
+                "RECORD_ALG_UNSUPPORTED",
+                "Record type $recordType$location ${reasons.joinToString("; ")}; only registry signature algorithms (${SignatureAlgorithms.names.joinToString(", ")}) are accepted.",
+                Criticality.CRITICAL
+            )
         }
 
         /** RECORD_ALG_UNSUPPORTED when a record still carries the removed detached DAC/heartbeat signatures. */
@@ -1370,17 +1418,26 @@ class LukuArchive private constructor(
             return VerificationIssue("RECORD_ALG_UNSUPPORTED", "Record type $recordType$location carries the removed detached ${present.joinToString(", ")} field(s); the record signature binds the DAC and heartbeat identity instead.", Criticality.CRITICAL)
         }
 
-        internal fun requireExporterKey(signer: LukuSigner): String {
-            require(MlDsa.decodePublicKey(signer.publicKeyBase64) != null) { "exporter public key must be the standard base64 of a raw 1952-byte ML-DSA-65 key" }
-            return signer.publicKeyBase64
+        /** The exporter key's registry algorithm; throws unless [signer] is a well-formed key of it. */
+        internal fun requireExporterKey(signer: LukuSigner): SignatureAlgorithm {
+            val algorithm = requireNotNull(SignatureAlgorithms.byName(signer.alg)) { "Exporter algorithm ${signer.alg} is not in the signature algorithm registry" }
+            require(algorithm.decodePublicKey(signer.publicKeyBase64) != null) {
+                "exporter public key must be the standard base64 of a raw ${algorithm.publicKeyBytes}-byte ${algorithm.name} key"
+            }
+            require(SignatureAlgorithms.ofPrivateKey(signer.privateKey) === algorithm) { "exporter private key is not an ${algorithm.name} key" }
+            return algorithm
         }
 
-        private fun signDetached(privateKey: PrivateKey, payload: ByteArray): String =
-            MlDsa.encodeBase64(MlDsa.sign(privateKey, payload))
+        private fun signDetached(algorithm: SignatureAlgorithm, privateKey: PrivateKey, payload: ByteArray): String =
+            SignatureAlgorithms.encodeBase64(algorithm.sign(privateKey, payload))
 
-        /** ML-DSA-65 (pure, empty context) over [payload]; any other key or signature fails. */
+        /** ML-DSA-65 (pure, empty context) over [payload]; any other key or signature fails. Kept for compatibility. */
         fun verifyDetachedSignature(publicKeyBase64: String, payload: ByteArray, signatureBase64: String): Boolean =
-            MlDsa.verifyBase64(publicKeyBase64, payload, signatureBase64)
+            verifyDetachedSignature(SignatureAlgorithms.LEGACY_UNDECLARED_DEVICE_ALG, publicKeyBase64, payload, signatureBase64)
+
+        /** A detached signature of the registry algorithm [alg] over [payload]; false for an unknown alg or any malformed input. */
+        fun verifyDetachedSignature(alg: String, publicKeyBase64: String, payload: ByteArray, signatureBase64: String): Boolean =
+            SignatureAlgorithms.verify(alg, publicKeyBase64, payload, signatureBase64)
 
         private fun sha256Hex(input: ByteArray): String {
             val digest = java.security.MessageDigest.getInstance("SHA-256").digest(input)

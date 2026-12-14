@@ -421,6 +421,9 @@ internal class BleDeviceSession(
         val lastSync = (normalized["slac"] as? Map<*, *>)?.get("valid_from")?.toString()?.toLongOrNull()
         val counter = normalized["counter"]?.toString()?.toLongOrNull() ?: 0L
         val syncRequired = normalized["sync_required"] as? Boolean ?: false
+        // The device key's registry algorithm; firmware that predates the `alg` field has an ML-DSA-65 key.
+        val attestationAlg = normalized["alg"]?.toString()?.takeIf { it.isNotEmpty() }
+            ?: com.lukuid.sdk.SignatureAlgorithms.LEGACY_UNDECLARED_DEVICE_ALG
 
         val info = DeviceInfo(
             transportId = transportId,
@@ -446,11 +449,11 @@ internal class BleDeviceSession(
             networkParticipationEnabled = normalized["network_participation_enabled"] as? Boolean ?: false,
             lastSync = lastSync,
             counter = counter,
-            syncRequired = syncRequired
+            syncRequired = syncRequired,
+            alg = attestationAlg
         )
 
         val attestationSig = infoFieldAsBase64(normalized["signature"])
-        val attestationAlg = normalized["attestationAlg"]?.toString() ?: "ML-DSA-65"
         val attestationPayloadVersion = 1
         val certificateChain = assembleInfoCertificateChain(normalized)
 

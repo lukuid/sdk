@@ -2,6 +2,7 @@
 package com.lukuid.sdk
 
 import com.lukuid.sdk.internal.JsonUtils
+import com.lukuid.sdk.internal.pinnedRootsWith
 import com.lukuid.sdk.internal.verifyDacBinding
 import com.lukuid.sdk.internal.verifySlacBinding
 import org.json.JSONArray
@@ -16,7 +17,9 @@ import java.util.zip.ZipInputStream
 data class LukuParseResult(
     val verified: Boolean,
     val items: List<LukuItemResult>,
-    val archiveSeals: List<String> = emptyList()
+    val archiveSeals: List<String> = emptyList(),
+    /** Registry algorithms the archive declares (records, exporter key, self seals), in first-seen order. */
+    val signatureAlgorithms: List<String> = emptyList()
 )
 
 data class LukuItemResult(
@@ -66,9 +69,19 @@ object LukuFile {
         }
         val sealFailure = issues.any { it.criticality == Criticality.CRITICAL && it.code.startsWith("ARCHIVE_") && it.code.contains("SEAL") }
         val sealLabels = mutableListOf<String>()
+        val algorithms = linkedSetOf<String>()
+        archive.blocks.forEach { block -> block.batch.forEach { record -> record.optString("alg").takeIf { SignatureAlgorithms.byName(it) != null }?.let(algorithms::add) } }
+        (archive.manifest.extra["exporter_alg"] as? String)?.takeIf { SignatureAlgorithms.byName(it) != null }?.let(algorithms::add)
         if (archive.sealsRaw != null && !sealFailure) {
-            sealLabels += "Post-quantum self seal · ML-DSA-65"
             val seals = JSONObject(archive.sealsRaw!!).getJSONArray("seals")
+            // Without a seal failure every self seal verified; label each algorithm actually used.
+            val selfSealAlgs = linkedSetOf<String>()
+            for (index in 0 until seals.length()) {
+                val seal = seals.optJSONObject(index) ?: continue
+                if (seal.optString("type") == "self") seal.optString("alg").takeIf { SignatureAlgorithms.byName(it) != null }?.let(selfSealAlgs::add)
+            }
+            selfSealAlgs.forEach { sealLabels += "Post-quantum self seal · $it" }
+            algorithms += selfSealAlgs
             for (index in 0 until seals.length()) {
                 val seal = seals.optJSONObject(index) ?: continue
                 if (seal.optString("type") == "platform" && seal.optString("platform") == "android" && seal.optString("alg") == "ES256") {
@@ -77,7 +90,7 @@ object LukuFile {
                 }
             }
         }
-        return LukuParseResult(verified, items, sealLabels)
+        return LukuParseResult(verified, items, sealLabels, algorithms.toList())
     }
 
     fun verifyFile(file: File, options: LukuVerifyOptions = LukuVerifyOptions()): List<VerificationIssue> {
@@ -184,8 +197,11 @@ object LukuFile {
         }
 
         val identity = envelope.optJSONObject("identity")
-        // dotluku "Signature Algorithm Profile": ML-DSA-65 only; the detached DAC/heartbeat
-        // signatures were removed (the record signature binds the identity serials instead).
+        // dotluku "Signature Algorithms": the record alg must be in the registry and match its key and
+        // signature; the detached DAC/heartbeat signatures were removed (the record signature binds
+        // the identity serials instead).
+        val recordAlgorithm = SignatureAlgorithms.byName(envelope.optString("alg"))
+        val trustedRoots = pinnedRootsWith(options.trustedRoots)
         val algUnsupported = LukuArchive.recordAlgorithmIssue(envelope, identity, publicKey, recordType, "")?.also { issues.add(it) } != null
         val legacyEnvelopeFields = listOf("attestation_dac_signature", "heartbeat_signature").filter { envelope.optString(it).isNotEmpty() }
         if (legacyEnvelopeFields.isNotEmpty()) {
@@ -217,8 +233,12 @@ object LukuFile {
                     issues.add(VerificationIssue("ATTESTATION_FAILED", "Device $deviceId failed DAC attestation: record does not bind a DAC serial (identity.dac_serial)", Criticality.CRITICAL))
                 }
             } else {
-                val result = verifyDacBinding(publicKey, dacSerial, attestationChain, vendor, options.trustProfile, options.revocationManager)
+                val result = verifyDacBinding(publicKey, dacSerial, attestationChain, vendor, options.trustProfile, options.revocationManager,
+                    trustedRoots = trustedRoots, alg = recordAlgorithm?.name)
                 if (!result.ok) {
+                    if (result.algUnsupported) {
+                        issues.add(VerificationIssue("RECORD_ALG_UNSUPPORTED", "Device $deviceId DAC chain does not match the registry or the record alg: ${result.reason}", Criticality.CRITICAL))
+                    }
                     issues.add(VerificationIssue("ATTESTATION_FAILED", "Device $deviceId failed DAC attestation: ${result.reason}", Criticality.CRITICAL))
                 }
             }
@@ -250,7 +270,9 @@ object LukuFile {
                     slacChain,
                     if (options.skipCertificateTemporalChecks) null else timestamp,
                     options.trustProfile,
-                    options.revocationManager
+                    options.revocationManager,
+                    trustedRoots = trustedRoots,
+                    alg = recordAlgorithm?.name
                 )
                 val lastSyncUtc = when {
                     identity?.has("last_sync_utc") == true && !identity.isNull("last_sync_utc") -> identity.optLong("last_sync_utc")
@@ -258,6 +280,9 @@ object LukuFile {
                     else -> null
                 }
                 if (!slacResult.ok) {
+                    if (slacResult.algUnsupported) {
+                        issues.add(VerificationIssue("RECORD_ALG_UNSUPPORTED", "Device $deviceId SLAC chain does not match the registry or the record alg: ${slacResult.reason}", Criticality.CRITICAL))
+                    }
                     issues.add(VerificationIssue("HEARTBEAT_VERIFICATION_FAILED", "Device $deviceId failed SLAC (heartbeat) verification: ${slacResult.reason}", Criticality.CRITICAL))
                 } else if (lastSyncUtc == null || lastSyncUtc <= 0L) {
                     issues.add(VerificationIssue("HEARTBEAT_VERIFICATION_FAILED", "Device $deviceId failed SLAC (heartbeat) verification: Missing trusted heartbeat timestamp", Criticality.CRITICAL))
@@ -283,8 +308,8 @@ object LukuFile {
             issues.add(VerificationIssue("RECORD_CANONICAL_MISSING", "Record type $recordType does not include a canonical_string.", Criticality.CRITICAL))
         } else if (signature.isEmpty()) {
             issues.add(VerificationIssue("RECORD_SIGNATURE_MISSING", "Record type $recordType is missing a signature.", Criticality.CRITICAL))
-        } else if (publicKey.isNotEmpty() && !algUnsupported) {
-            val isSigValid = LukuArchive.verifyDetachedSignature(publicKey, canonicalStringValue.toByteArray(java.nio.charset.StandardCharsets.UTF_8), signature)
+        } else if (publicKey.isNotEmpty() && !algUnsupported && recordAlgorithm != null) {
+            val isSigValid = recordAlgorithm.verifyBase64(publicKey, canonicalStringValue.toByteArray(java.nio.charset.StandardCharsets.UTF_8), signature)
             if (!isSigValid) {
                 issues.add(VerificationIssue("RECORD_SIGNATURE_INVALID", "Invalid signature for record type $recordType.", Criticality.CRITICAL))
             }

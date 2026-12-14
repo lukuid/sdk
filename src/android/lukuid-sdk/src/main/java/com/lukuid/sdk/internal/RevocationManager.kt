@@ -122,8 +122,8 @@ class RevocationManager(
         val firstPem = Regex("-----BEGIN CERTIFICATE-----[\\s\\S]*?-----END CERTIFICATE-----").find(chain)?.value
             ?: throw SecurityException("Missing CRL signing certificate")
         val leaf = CertificateFactory.getInstance("X.509", org.bouncycastle.jce.provider.BouncyCastleProvider()).generateCertificate(ByteArrayInputStream(firstPem.toByteArray())) as X509Certificate
-        // The CRL authority signs the payload bytes with a raw 3309-byte ML-DSA-65 signature.
-        if (!MlDsa.verify(leaf.publicKey, payload, signature)) throw SecurityException("Invalid CRL signature")
+        // The CRL authority signs the payload bytes with its certificate key's registry algorithm.
+        if (!com.lukuid.sdk.SignatureAlgorithms.verifyWithKey(leaf.publicKey, payload, signature)) throw SecurityException("Invalid CRL signature")
         val entries = data.getJSONArray("revoked_fingerprints")
         val next = mutableSetOf<String>()
         for (i in 0 until entries.length()) {

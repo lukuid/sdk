@@ -391,13 +391,16 @@ internal class SerialDeviceSession(
         val key = serialInfoFieldAsBase64(infoResponse["key"])
             ?: throw IllegalStateException("INFO missing key")
 
+        // The device key's registry algorithm; firmware that predates the `alg` field has an ML-DSA-65 key.
+        val attestationAlg = (infoResponse["alg"] as? String)?.takeIf { it.isNotEmpty() }
+            ?: com.lukuid.sdk.SignatureAlgorithms.LEGACY_UNDECLARED_DEVICE_ALG
         val inputs = com.lukuid.sdk.internal.DeviceAttestationInput(
             id = id,
             key = key,
             attestationSig = serialInfoFieldAsBase64(infoResponse["signature"])
                 ?: "",
             certificateChain = serialAssembleInfoCertificateChain(infoResponse),
-            attestationAlg = null,
+            attestationAlg = attestationAlg,
             attestationPayloadVersion = null
         )
 
@@ -429,7 +432,8 @@ internal class SerialDeviceSession(
             verified = verification.ok,
             lastSync = (infoResponse["last_sync"] as? Number)?.toLong(),
             counter = (infoResponse["counter"] as? Number)?.toLong() ?: 0L,
-            syncRequired = infoResponse["sync_required"] as? Boolean ?: false
+            syncRequired = infoResponse["sync_required"] as? Boolean ?: false,
+            alg = attestationAlg
         )
 
         return info

@@ -450,54 +450,56 @@ class LukuSdk(
         fun selfTest(): List<SelfTestResult> {
             val results = mutableListOf<SelfTestResult>()
 
-            // LukuID signs and verifies with ML-DSA-65 only (dotluku "Signature Algorithm Profile");
-            // Ed25519 and P-256 are no longer part of the trust model and have no self-test.
-
             // 1. SHA-256 (FIPS 180-4 "abc")
             try {
-                val md = java.security.MessageDigest.getInstance("SHA-256")
-                val hash = md.digest("abc".toByteArray())
-                val hex = hash.joinToString("") { "%02x".format(it) }
-                val passed = hex == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+                val passed = sha256Hex("abc".toByteArray()) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
                 results.add(SelfTestResult("SHA-256", "HASH", passed, "NIST-KAT-SHA256-01"))
             } catch (e: Exception) {
                 results.add(SelfTestResult("SHA-256", "HASH", false, "NIST-KAT-SHA256-01"))
             }
 
-            // 2. ML-DSA-65 (Sign, Verify, Reject): pure mode, empty context
-            try {
-                // Use Bouncy Castle for ML-DSA
-                val pair = com.lukuid.sdk.internal.MlDsa.generateKeyPair()
-                val msg = "abc".toByteArray(Charsets.UTF_8)
-                val badMsg = "abd".toByteArray(Charsets.UTF_8)
-
-                var signPassed = false
-                var sig: ByteArray? = null
+            // 2. A known-answer test per Signature Algorithm Registry entry (pure mode, empty context):
+            // key generation from seed 0x00..0x1f and deterministic signing must reproduce
+            // SignatureAlgorithms.selfTestKnownAnswers (samples/algorithms/vectors.json), the signature
+            // must verify, and a changed message or a flipped signature bit must be rejected. An
+            // algorithm without a known answer fails.
+            for (alg in SignatureAlgorithms.all) {
+                val tag = alg.name.replace("-", "")
+                val keygenId = "LUKUID-KAT-$tag-KEYGEN-01"
+                val signId = "LUKUID-KAT-$tag-SIGN-01"
+                val verifyId = "LUKUID-KAT-$tag-VERIFY-01"
+                val rejectMessageId = "LUKUID-KAT-$tag-REJECT-MSG-01"
+                val rejectSignatureId = "LUKUID-KAT-$tag-REJECT-SIG-01"
                 try {
-                    sig = com.lukuid.sdk.internal.MlDsa.sign(pair.private, msg)
-                    signPassed = sig.size == com.lukuid.sdk.internal.MlDsa.SIGNATURE_BYTES
+                    val known = SignatureAlgorithms.selfTestKnownAnswers[alg.name]
+                        ?: throw IllegalStateException("No known answer for ${alg.name}")
+                    val seed = ByteArray(32) { it.toByte() }
+                    val message = "LUKUID-KAT-${alg.name}".toByteArray(Charsets.UTF_8)
+                    val pair = alg.generate(seed)
+                    results.add(SelfTestResult(alg.name, "KEYGEN",
+                        sha256Hex(pair.publicKey) == known.publicKeySha256 && sha256Hex(pair.secretKey) == known.secretKeySha256, keygenId))
+                    val signature = alg.signDeterministic(pair.secretKey, message)
+                    results.add(SelfTestResult(alg.name, "SIGN",
+                        signature.size == alg.signatureBytes && sha256Hex(signature) == known.signatureSha256, signId))
+                    results.add(SelfTestResult(alg.name, "VERIFY", alg.verify(pair.publicKey, signature, message), verifyId))
+                    results.add(SelfTestResult(alg.name, "REJECT",
+                        !alg.verify(pair.publicKey, signature, "LUKUID-KAT-${alg.name}!".toByteArray(Charsets.UTF_8)), rejectMessageId))
+                    val tampered = signature.copyOf()
+                    tampered[100] = (tampered[100].toInt() xor 0x01).toByte()
+                    results.add(SelfTestResult(alg.name, "REJECT", !alg.verify(pair.publicKey, tampered, message), rejectSignatureId))
                 } catch (e: Exception) {
+                    results.add(SelfTestResult(alg.name, "KEYGEN", false, keygenId))
+                    results.add(SelfTestResult(alg.name, "SIGN", false, signId))
+                    results.add(SelfTestResult(alg.name, "VERIFY", false, verifyId))
+                    results.add(SelfTestResult(alg.name, "REJECT", false, rejectMessageId))
+                    results.add(SelfTestResult(alg.name, "REJECT", false, rejectSignatureId))
                 }
-                results.add(SelfTestResult("ML-DSA-65", "SIGN", signPassed, "NIST-KAT-MLDSA-SIGN-01"))
-
-                var verifyPassed = false
-                var rejectPassed = false
-                if (sig != null) {
-                    try {
-                        verifyPassed = com.lukuid.sdk.internal.MlDsa.verify(pair.public, msg, sig)
-                        rejectPassed = !com.lukuid.sdk.internal.MlDsa.verify(pair.public, badMsg, sig)
-                    } catch (e: Exception) {
-                    }
-                }
-                results.add(SelfTestResult("ML-DSA-65", "VERIFY", verifyPassed, "NIST-KAT-MLDSA-VERIFY-01"))
-                results.add(SelfTestResult("ML-DSA-65", "REJECT", rejectPassed, "NIST-KAT-MLDSA-REJECT-01"))
-            } catch (e: Exception) {
-                results.add(SelfTestResult("ML-DSA-65", "SIGN", false, "NIST-KAT-MLDSA-SIGN-01"))
-                results.add(SelfTestResult("ML-DSA-65", "VERIFY", false, "NIST-KAT-MLDSA-VERIFY-01"))
-                results.add(SelfTestResult("ML-DSA-65", "REJECT", false, "NIST-KAT-MLDSA-REJECT-01"))
             }
 
             return results
         }
+
+        private fun sha256Hex(input: ByteArray): String =
+            java.security.MessageDigest.getInstance("SHA-256").digest(input).joinToString("") { "%02x".format(it) }
     }
 }

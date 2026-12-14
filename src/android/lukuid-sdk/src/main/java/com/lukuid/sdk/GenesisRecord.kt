@@ -1,15 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.lukuid.sdk
 
-import com.lukuid.sdk.internal.MlDsa
-
 /**
  * Genesis record (dotluku spec "Genesis Anchoring"): a native record is the Genesis Record iff
- * its previous_signature equals the base64 SHA-256 of the device's raw 1952-byte ML-DSA-65
- * public key. Every link is the base64 of 32 bytes, so genesis is identified by this equality,
+ * its previous_signature equals the base64 SHA-256 of the device's raw public key (of any
+ * registry signature algorithm). Every link is the base64 of 32 bytes, so genesis is identified by this equality,
  * never by length. genesis_hash, when present on the Genesis Record, must equal that value. The
  * key survives DAC reissue. The first native record for a device in an archive must carry a
- * valid ML-DSA-65 public key; any other previous_signature on it is a floating anchor.
+ * valid registry-algorithm public key; any other previous_signature on it is a floating anchor.
  */
 internal fun genesisRecordIssue(
     previousSignature: String,
@@ -18,7 +16,7 @@ internal fun genesisRecordIssue(
     deviceId: String,
     firstForDevice: Boolean = true
 ): VerificationIssue? {
-    val anchor = MlDsa.genesisLink(publicKeyBase64)
+    val anchor = SignatureAlgorithms.genesisLink(publicKeyBase64)
         ?: return if (firstForDevice) VerificationIssue(
             "GENESIS_HASH_MISMATCH",
             "Genesis record for device $deviceId cannot be anchored: device public key missing or invalid.",

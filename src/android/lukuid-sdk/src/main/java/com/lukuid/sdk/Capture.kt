@@ -41,8 +41,9 @@ object Capture {
     }
 
     /**
-     * Checks a `capture` reply: the record's ML-DSA-65 signature over its canonical string must
-     * verify with the device key, and with a token the signed canonical string and the payload
+     * Checks a `capture` reply: the record's signature over its canonical string must verify with
+     * the device key under the record's `alg` (absent: ML-DSA-65, firmware that predates the
+     * field; an alg outside the registry is RECORD_ALG_UNSUPPORTED), and with a token the signed canonical string and the payload
      * must both carry it as the nonce. Field-by-field canonical recomputation and certificate
      * chains are checked when the record is exported or verified as evidence.
      */
@@ -55,8 +56,12 @@ object Capture {
         val type = if (scan != null) "scan" else "environment"
         val canonical = record["canonical_string"] as? String ?: ""
         val signature = bytesOf(record["signature"])
+        // The record names its algorithm; a reply without one comes from firmware that predates `alg`.
+        val algName = (record["alg"] as? String)?.takeIf { it.isNotEmpty() } ?: SignatureAlgorithms.LEGACY_UNDECLARED_DEVICE_ALG
+        val algorithm = SignatureAlgorithms.byName(algName)
+            ?: throw CaptureException("RECORD_ALG_UNSUPPORTED", "The captured record declares $algName, which is not in the signature algorithm registry")
         if (canonical.isEmpty() || signature == null ||
-            !LukuArchive.verifyDetachedSignature(publicKey, canonical.toByteArray(Charsets.UTF_8), Base64.getEncoder().encodeToString(signature))
+            !algorithm.verifyBase64(publicKey, canonical.toByteArray(Charsets.UTF_8), Base64.getEncoder().encodeToString(signature))
         ) {
             throw CaptureException("RECORD_SIGNATURE_INVALID", "The captured record signature does not verify with the device key")
         }

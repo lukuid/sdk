@@ -1,23 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.lukuid.sdk
 
-import org.bouncycastle.jcajce.interfaces.MLDSAPublicKey
-import org.bouncycastle.jcajce.provider.asymmetric.mldsa.BCMLDSAPublicKey
-import org.bouncycastle.jce.provider.BouncyCastleProvider
-import org.bouncycastle.pqc.crypto.mldsa.MLDSAParameters
-import org.bouncycastle.pqc.crypto.mldsa.MLDSAPublicKeyParameters
 import org.json.JSONArray
 import org.json.JSONObject
 import java.nio.charset.StandardCharsets
-import java.security.KeyPairGenerator
 import java.security.MessageDigest
-import java.security.Signature
-import java.util.Base64
 import java.util.logging.Logger
 
 internal object ArchiveSeals {
     private val logger = Logger.getLogger(ArchiveSeals::class.java.name)
-    private val provider = BouncyCastleProvider()
 
     private fun hash(manifest: ByteArray): String = MessageDigest.getInstance("SHA-256")
         .digest(manifest).joinToString("") { "%02x".format(it) }
@@ -35,16 +26,15 @@ internal object ArchiveSeals {
     ): String {
         require(timestamp >= 0) { "Archive seal timestamp is negative" }
         val manifestHash = hash(manifest)
-        val keyPair = KeyPairGenerator.getInstance("ML-DSA-65", provider).generateKeyPair()
-        val signer = Signature.getInstance("ML-DSA-65", provider)
-        signer.initSign(keyPair.private)
-        signer.update(payload(manifestHash, timestamp))
+        // The self seal uses a fresh key of the registry default algorithm.
+        val algorithm = SignatureAlgorithms.defaultAlgorithm()
+        val keyPair = algorithm.generate()
         val seal = JSONObject()
             .put("type", "self")
-            .put("alg", "ML-DSA-65")
+            .put("alg", algorithm.name)
             .put("created_at_utc", timestamp)
-            .put("public_key", Base64.getEncoder().encodeToString((keyPair.public as MLDSAPublicKey).publicData))
-            .put("signature", Base64.getEncoder().encodeToString(signer.sign()))
+            .put("public_key", SignatureAlgorithms.encodeBase64(keyPair.publicKey))
+            .put("signature", SignatureAlgorithms.encodeBase64(algorithm.sign(keyPair.secretKey, payload(manifestHash, timestamp))))
         val seals = JSONArray().put(seal)
         try {
             platform(
@@ -96,24 +86,15 @@ internal object ArchiveSeals {
             sharedTimestamp = sealTimestamp
             when (seal.optString("type")) {
                 "self" -> {
-                    if (seal.optString("alg") != "ML-DSA-65") {
-                        issues += critical("ARCHIVE_SEALS_MALFORMED", "A self seal has an invalid algorithm.")
+                    // Each self seal is checked with its own registry algorithm; seals may mix algorithms.
+                    val algorithm = SignatureAlgorithms.byName(seal.optString("alg"))
+                    if (algorithm == null) {
+                        issues += critical("ARCHIVE_SELF_SEAL_INVALID", "A self seal uses algorithm ${seal.optString("alg")}, which is not in the signature algorithm registry.")
                         continue
                     }
-                    val valid = try {
-                        val keyBytes = Base64.getDecoder().decode(seal.getString("public_key"))
-                        val signatureBytes = Base64.getDecoder().decode(seal.getString("signature"))
-                        require(keyBytes.size == 1952 && signatureBytes.size == 3309)
-                        require(Base64.getEncoder().encodeToString(keyBytes) == seal.getString("public_key"))
-                        require(Base64.getEncoder().encodeToString(signatureBytes) == seal.getString("signature"))
-                        val key = BCMLDSAPublicKey(MLDSAPublicKeyParameters(MLDSAParameters.ml_dsa_65, keyBytes))
-                        val verifier = Signature.getInstance("ML-DSA-65", provider)
-                        verifier.initVerify(key)
-                        verifier.update(payload(manifestHash, sealTimestamp))
-                        verifier.verify(signatureBytes)
-                    } catch (_: Exception) { false }
+                    val valid = algorithm.verifyBase64(seal.optString("public_key"), payload(manifestHash, sealTimestamp), seal.optString("signature"))
                     if (valid) validSelf = true
-                    else issues += critical("ARCHIVE_SELF_SEAL_INVALID", "A required ML-DSA-65 self seal failed cryptographic verification.")
+                    else issues += critical("ARCHIVE_SELF_SEAL_INVALID", "A required ${algorithm.name} self seal failed cryptographic verification.")
                 }
                 "platform" -> {
                     if (listOf("platform", "alg", "public_key", "signature").any { seal.optString(it).isEmpty() }) {
@@ -139,7 +120,7 @@ internal object ArchiveSeals {
                 else -> issues += critical("ARCHIVE_SEALS_MALFORMED", "Unknown seal type.")
             }
         }
-        if (!validSelf) issues += critical("ARCHIVE_SELF_SEAL_MISSING", "The archive has no valid ML-DSA-65 self seal.")
+        if (!validSelf) issues += critical("ARCHIVE_SELF_SEAL_MISSING", "The archive has no valid self seal.")
         return issues
     }
 }

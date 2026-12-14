@@ -13,6 +13,8 @@ import java.security.cert.X509Certificate
 import java.io.ByteArrayInputStream
 import org.bouncycastle.asn1.x509.Certificate
 import org.bouncycastle.asn1.x509.SubjectPublicKeyInfo
+import com.lukuid.sdk.SignatureAlgorithm
+import com.lukuid.sdk.SignatureAlgorithms
 import java.util.concurrent.ConcurrentHashMap
 
 internal data class DeviceAttestationInput(
@@ -47,13 +49,17 @@ internal fun buildRecordHeartbeatPayload(id: String, lastSyncUtc: Long, ctr: Lon
 
 internal data class VerificationResult(
     val ok: Boolean,
-    val reason: String?
+    val reason: String?,
+    /** Set when a key or certificate is not a registry algorithm or not the declared one (RECORD_ALG_UNSUPPORTED). */
+    val algUnsupported: Boolean = false
 )
 
 internal data class CertificateChainValidationResult(
     val ok: Boolean,
     val reason: String?,
-    val certificates: List<X509Certificate> = emptyList()
+    val certificates: List<X509Certificate> = emptyList(),
+    /** Set when a certificate in the chain is not a registry algorithm certificate (RECORD_ALG_UNSUPPORTED). */
+    val algUnsupported: Boolean = false
 )
 
 internal data class ExternalIdentityInput(
@@ -202,7 +208,7 @@ private fun ensureBouncyCastle() {
     }
 }
 
-/** The hard-pinned LukuID offline ML-DSA-65 root(s). */
+/** The hard-pinned LukuID offline root(s). */
 internal val PINNED_ROOT_CERTIFICATES: List<X509Certificate> by lazy {
     ensureBouncyCastle()
     val cf = CertificateFactory.getInstance("X.509", BouncyCastleProvider.PROVIDER_NAME)
@@ -211,10 +217,27 @@ internal val PINNED_ROOT_CERTIFICATES: List<X509Certificate> by lazy {
     }
 }
 
+/** The pinned roots plus [extra] test-only roots (the pinned list itself when there are none, so results stay cached). */
+internal fun pinnedRootsWith(extra: List<X509Certificate>): List<X509Certificate> =
+    if (extra.isEmpty()) PINNED_ROOT_CERTIFICATES else PINNED_ROOT_CERTIFICATES + extra
+
+/** The registry algorithm of a certificate's own key, or null. */
+internal fun certificateKeyAlgorithm(certificate: X509Certificate): SignatureAlgorithm? = certificateKey(certificate)?.first
+
+private fun certificateKey(certificate: X509Certificate): Pair<SignatureAlgorithm, ByteArray>? = try {
+    SignatureAlgorithms.fromSpki(Certificate.getInstance(certificate.encoded).subjectPublicKeyInfo)
+} catch (_: Exception) {
+    null
+}
+
+private fun registryNames(): String = SignatureAlgorithms.names.joinToString(", ")
+
 /**
- * Verifies a device `info` attestation: the ML-DSA-65 device signature over "{device_id}:{public_key}"
- * (or the record binding payload), a valid ML-DSA-65 DAC chain to the pinned root, and a DAC leaf
- * whose public key is the device key. There is no fallback to any other key or algorithm.
+ * Verifies a device `info` attestation: the device signature over "{device_id}:{public_key}" (or the
+ * record binding payload) with the device algorithm ([DeviceAttestationInput.attestationAlg]; absent
+ * means ML-DSA-65, firmware that predates the field), a valid registry-algorithm DAC chain to the
+ * pinned root, and a DAC leaf whose key is the device key of that algorithm. There is no fallback
+ * to any other key or algorithm.
  */
 internal fun verifyDeviceAttestation(
     input: DeviceAttestationInput,
@@ -227,18 +250,18 @@ internal fun verifyDeviceAttestation(
         return VerificationResult(false, "attestationSig missing")
     }
 
-    val signatureBytes = MlDsa.decodeBase64Strict(input.attestationSig)
+    val signatureBytes = SignatureAlgorithms.decodeBase64Strict(input.attestationSig)
         ?: return VerificationResult(false, "attestationSig is not valid base64")
 
-    val algorithm = input.attestationAlg
-    if (!algorithm.isNullOrEmpty() && !algorithm.equals(MlDsa.ALG, ignoreCase = true)) {
-        return VerificationResult(false, "Unsupported attestation algorithm $algorithm; only ML-DSA-65 is accepted")
+    // Exact, case-sensitive registry name; absent means a device that predates the `alg` field.
+    val declared = input.attestationAlg?.takeIf { it.isNotEmpty() } ?: SignatureAlgorithms.LEGACY_UNDECLARED_DEVICE_ALG
+    val algorithm = SignatureAlgorithms.byName(declared)
+        ?: return VerificationResult(false, "RECORD_ALG_UNSUPPORTED: Unsupported attestation algorithm $declared; only ${registryNames()} are accepted", true)
+    if (signatureBytes.size != algorithm.signatureBytes) {
+        return VerificationResult(false, "attestationSig is not a ${algorithm.signatureBytes}-byte ${algorithm.name} signature")
     }
-    if (signatureBytes.size != MlDsa.SIGNATURE_BYTES) {
-        return VerificationResult(false, "attestationSig is not a 3309-byte ML-DSA-65 signature")
-    }
-    val devicePublicKey = MlDsa.decodePublicKey(input.key)
-        ?: return VerificationResult(false, "Device public key is not a 1952-byte ML-DSA-65 key")
+    val devicePublicKey = algorithm.decodePublicKey(input.key)
+        ?: return VerificationResult(false, "Device public key is not a ${algorithm.publicKeyBytes}-byte ${algorithm.name} key")
 
     if (input.certificateChain.isNullOrEmpty()) {
         return VerificationResult(false, "DAC certificate chain missing")
@@ -253,9 +276,10 @@ internal fun verifyDeviceAttestation(
         trustedRoots
     )
     if (!chainResult.ok) {
-        return VerificationResult(false, chainResult.reason)
+        return VerificationResult(false, chainResult.reason, chainResult.algUnsupported)
     }
     val leaf = chainResult.certificates.first()
+    leafAlgorithmMismatch(leaf, algorithm, "DAC")?.let { return it }
     if (!publicKeyMatchesCertificateLeaf(leaf, input.key)) {
         return VerificationResult(false, "DAC leaf public key does not match the device public key")
     }
@@ -271,7 +295,7 @@ internal fun verifyDeviceAttestation(
         ).toList()
     }
     for (payloadString in payloads) {
-        if (MlDsa.verify(devicePublicKey, payloadString.toByteArray(StandardCharsets.UTF_8), signatureBytes)) {
+        if (algorithm.verify(devicePublicKey, signatureBytes, payloadString.toByteArray(StandardCharsets.UTF_8))) {
             return VerificationResult(true, null)
         }
     }
@@ -280,8 +304,10 @@ internal fun verifyDeviceAttestation(
 
 /**
  * dotluku "Identity Binding Suffix", DAC side: the record's signature covers identity.dac_serial,
- * so the verifier requires a valid ML-DSA-65 DAC chain (evaluated at the DAC anchor), a DAC leaf
- * whose public key equals the record public_key, and a DAC serial equal to the bound serial.
+ * so the verifier requires a valid registry-algorithm DAC chain (evaluated at the DAC anchor), a
+ * DAC leaf whose key algorithm is the record [alg] and whose key equals the record public_key, and
+ * a DAC serial equal to the bound serial. A null [alg] (the record alg is not in the registry and
+ * is already RECORD_ALG_UNSUPPORTED) checks the chain with its own leaf algorithm.
  */
 internal fun verifyDacBinding(
     publicKeyBase64: String,
@@ -290,10 +316,15 @@ internal fun verifyDacBinding(
     vendor: String?,
     trustProfile: String,
     revocationManager: RevocationManager? = null,
-    trustedRoots: List<X509Certificate> = PINNED_ROOT_CERTIFICATES
+    trustedRoots: List<X509Certificate> = PINNED_ROOT_CERTIFICATES,
+    alg: String? = null
 ): VerificationResult {
-    if (MlDsa.decodePublicKey(publicKeyBase64) == null) {
-        return VerificationResult(false, "record public_key is not a 1952-byte ML-DSA-65 key")
+    val declared = alg?.let {
+        SignatureAlgorithms.byName(it)
+            ?: return VerificationResult(false, "RECORD_ALG_UNSUPPORTED: device algorithm $it is not in the signature algorithm registry", true)
+    }
+    if (!SignatureAlgorithms.isRegistryPublicKey(publicKeyBase64, declared)) {
+        return VerificationResult(false, "record public_key is not a key of ${declared?.name ?: "a registry signature algorithm"}", true)
     }
     if (dacSerial.isNullOrEmpty()) {
         return VerificationResult(false, "record does not bind a DAC serial (identity.dac_serial)")
@@ -302,8 +333,9 @@ internal fun verifyDacBinding(
         certificateChain, null, trustProfile, revocationManager,
         CertificateValidityAnchor.DAC_NOT_BEFORE_PLUS_GRACE, trustedRoots
     )
-    if (!chainResult.ok) return VerificationResult(false, chainResult.reason)
+    if (!chainResult.ok) return VerificationResult(false, chainResult.reason, chainResult.algUnsupported)
     val leaf = chainResult.certificates.first()
+    leafAlgorithmMismatch(leaf, declared, "DAC")?.let { return it }
     if (!publicKeyMatchesCertificateLeaf(leaf, publicKeyBase64)) {
         return VerificationResult(false, "DAC leaf public key does not match the record public_key")
     }
@@ -315,9 +347,10 @@ internal fun verifyDacBinding(
 }
 
 /**
- * dotluku "Identity Binding Suffix", heartbeat side: a valid ML-DSA-65 SLAC chain, a SLAC leaf
- * whose public key equals the record public_key, and a SLAC serial equal to identity.slac_serial.
- * [created] is the record time used for the chain validity window (null skips it).
+ * dotluku "Identity Binding Suffix", heartbeat side: a valid registry-algorithm SLAC chain, a SLAC
+ * leaf whose key algorithm is the record [alg] and whose key equals the record public_key, and a
+ * SLAC serial equal to identity.slac_serial. [created] is the record time used for the chain
+ * validity window (null skips it). A null [alg] checks the chain with its own leaf algorithm.
  */
 internal fun verifySlacBinding(
     publicKeyBase64: String,
@@ -326,10 +359,15 @@ internal fun verifySlacBinding(
     created: Long?,
     trustProfile: String,
     revocationManager: RevocationManager? = null,
-    trustedRoots: List<X509Certificate> = PINNED_ROOT_CERTIFICATES
+    trustedRoots: List<X509Certificate> = PINNED_ROOT_CERTIFICATES,
+    alg: String? = null
 ): VerificationResult {
-    if (MlDsa.decodePublicKey(publicKeyBase64) == null) {
-        return VerificationResult(false, "record public_key is not a 1952-byte ML-DSA-65 key")
+    val declared = alg?.let {
+        SignatureAlgorithms.byName(it)
+            ?: return VerificationResult(false, "RECORD_ALG_UNSUPPORTED: device algorithm $it is not in the signature algorithm registry", true)
+    }
+    if (!SignatureAlgorithms.isRegistryPublicKey(publicKeyBase64, declared)) {
+        return VerificationResult(false, "record public_key is not a key of ${declared?.name ?: "a registry signature algorithm"}", true)
     }
     if (slacSerial.isNullOrEmpty()) {
         return VerificationResult(false, "record does not bind a SLAC serial (identity.slac_serial)")
@@ -338,8 +376,9 @@ internal fun verifySlacBinding(
         certificateChain, created, trustProfile, revocationManager,
         CertificateValidityAnchor.CREATED, trustedRoots
     )
-    if (!chainResult.ok) return VerificationResult(false, chainResult.reason)
+    if (!chainResult.ok) return VerificationResult(false, chainResult.reason, chainResult.algUnsupported)
     val leaf = chainResult.certificates.first()
+    leafAlgorithmMismatch(leaf, declared, "SLAC")?.let { return it }
     if (!publicKeyMatchesCertificateLeaf(leaf, publicKeyBase64)) {
         return VerificationResult(false, "SLAC leaf public key does not match the record public_key")
     }
@@ -347,6 +386,17 @@ internal fun verifySlacBinding(
         return VerificationResult(false, "SLAC serial does not match the bound identity.slac_serial")
     }
     return VerificationResult(true, null)
+}
+
+/** RECORD_ALG_UNSUPPORTED when the leaf key is not of [expected] (or, with no expectation, of no registry algorithm). */
+private fun leafAlgorithmMismatch(leaf: X509Certificate, expected: SignatureAlgorithm?, label: String): VerificationResult? {
+    val leafAlg = certificateKeyAlgorithm(leaf)
+    if (leafAlg != null && (expected == null || leafAlg === expected)) return null
+    return VerificationResult(
+        false,
+        "RECORD_ALG_UNSUPPORTED: $label leaf key is ${leafAlg?.name ?: "not a registry algorithm"}, not the declared device algorithm ${expected?.name ?: "(none)"}",
+        true
+    )
 }
 
 private fun vendorMismatch(leaf: X509Certificate, vendor: String?): VerificationResult? {
@@ -407,12 +457,17 @@ internal fun validateCertificateChain(
     return result
 }
 
-/** True when the certificate's key and signature are both ML-DSA-65 with absent parameters. */
-private fun isMlDsa65Certificate(certificate: X509Certificate): Boolean = try {
+/**
+ * True when the certificate's own key and its signature algorithm are both registry algorithms
+ * with absent parameters (RFC 9881) and its inner and outer signature algorithms agree. The key
+ * and signature algorithms may differ (the signature algorithm is the issuer's).
+ */
+private fun isRegistryCertificate(certificate: X509Certificate): Boolean = try {
     val parsed = Certificate.getInstance(certificate.encoded)
-    MlDsa.isMlDsa65Algorithm(parsed.signatureAlgorithm) &&
-        MlDsa.isMlDsa65Algorithm(parsed.tbsCertificate.signature) &&
-        MlDsa.rawPublicKey(parsed.subjectPublicKeyInfo) != null
+    val signatureAlgorithm = SignatureAlgorithms.byAlgorithmIdentifier(parsed.signatureAlgorithm)
+    signatureAlgorithm != null &&
+        SignatureAlgorithms.byAlgorithmIdentifier(parsed.tbsCertificate.signature) === signatureAlgorithm &&
+        SignatureAlgorithms.fromSpki(parsed.subjectPublicKeyInfo) != null
 } catch (_: Exception) {
     false
 }
@@ -445,10 +500,14 @@ internal fun validateCertificateChainInner(
             }
         }
 
-        // dotluku "Signature Algorithm Profile": every certificate carries an ML-DSA-65 key and signature.
+        // dotluku "Signature Algorithms": every certificate's key and signature use registry algorithms.
         for ((index, cert) in certs.withIndex()) {
-            if (!isMlDsa65Certificate(cert)) {
-                return CertificateChainValidationResult(false, "Certificate at level $index is not ML-DSA-65 (key and signature must use OID ${MlDsa.OID})")
+            if (!isRegistryCertificate(cert)) {
+                return CertificateChainValidationResult(
+                    false,
+                    "Certificate at level $index is not ${SignatureAlgorithms.names.joinToString(" or ")} (key and signature must use a registry OID with absent parameters)",
+                    algUnsupported = true
+                )
             }
         }
 
@@ -475,7 +534,8 @@ internal fun validateCertificateChainInner(
             val verified = if (i + 1 < certs.size) {
                 verifyCertificateSignature(current, certs[i + 1].publicKey)
             } else {
-                trustedRoots.any { root -> verifyCertificateSignature(current, root.publicKey) }
+                // A root anchors a chain only if it is itself a valid self-signed registry certificate.
+                trustedRoots.any { root -> verifyCertificateSignature(root, root.publicKey) && verifyCertificateSignature(current, root.publicKey) }
             }
 
             if (!verified) {
@@ -505,32 +565,37 @@ internal fun validateCertificateChainInner(
     }
 }
 
-/** True when the certificate's ML-DSA-65 public key equals the raw key in [publicKeyBase64]. */
+/** True when the certificate's registry public key equals the raw key (of the same algorithm) in [publicKeyBase64]. */
 internal fun publicKeyMatchesCertificateLeaf(certificate: X509Certificate, publicKeyBase64: String): Boolean {
-    val expected = MlDsa.decodePublicKey(publicKeyBase64) ?: return false
-    val actual = try {
-        MlDsa.rawPublicKey(Certificate.getInstance(certificate.encoded).subjectPublicKeyInfo)
-    } catch (_: Exception) {
-        null
-    } ?: return false
+    val (algorithm, actual) = certificateKey(certificate) ?: return false
+    val expected = algorithm.decodePublicKey(publicKeyBase64) ?: return false
     return MessageDigest.isEqual(actual, expected)
 }
 
+/** An authority signature, checked with the algorithm of the authority certificate's key. */
 internal fun verifyPayloadSignatureWithPublicKey(publicKey: PublicKey, signatureBase64: String, payload: String): VerificationResult {
-    val signatureBytes = MlDsa.decodeBase64Strict(signatureBase64)
+    val signatureBytes = SignatureAlgorithms.decodeBase64Strict(signatureBase64)
         ?: return VerificationResult(false, "signature is not valid base64")
 
-    return if (MlDsa.verify(publicKey, payload.toByteArray(StandardCharsets.UTF_8), signatureBytes)) {
+    return if (SignatureAlgorithms.verifyWithKey(publicKey, payload.toByteArray(StandardCharsets.UTF_8), signatureBytes)) {
         VerificationResult(true, null)
     } else {
         VerificationResult(false, "Signature verification failed against certificate public key")
     }
 }
 
-/** ML-DSA-65 only: the certificate's signatureAlgorithm must be the ML-DSA-65 OID with absent parameters. */
+/**
+ * The certificate's signatureAlgorithm must be the OID of the issuer key's registry algorithm, with
+ * absent parameters, and the signature is verified with that algorithm.
+ */
 private fun verifyCertificateSignature(certificate: X509Certificate, issuerPublicKey: PublicKey): Boolean {
-    if (certificate.sigAlgOID != MlDsa.OID || certificate.sigAlgParams != null) return false
-    return MlDsa.verify(issuerPublicKey, certificate.tbsCertificate, certificate.signature)
+    val (issuerAlgorithm, issuerKey) = SignatureAlgorithms.fromPublicKey(issuerPublicKey) ?: return false
+    if (certificate.sigAlgOID != issuerAlgorithm.oid || certificate.sigAlgParams != null) return false
+    return try {
+        issuerAlgorithm.verify(issuerKey, certificate.signature, certificate.tbsCertificate)
+    } catch (_: Exception) {
+        false
+    }
 }
 
 private const val LUKUROOT_EXTERNAL_IDENTITY_OID = "1.3.6.1.4.1.65432.1.4"
@@ -574,8 +639,8 @@ internal fun verifyExternalIdentity(input: ExternalIdentityInput, revocationMana
     val lukuRoot = PINNED_ROOT_CERTIFICATES.any { sha256Hex(it.encoded) == actualRootFingerprint }
     if (lukuRoot) {
         // Lukuroot exception: only for a leaf carrying the LukuID external-identity OID (unless the
-        // auditor listed the root), and the whole chain under the LukuID root is ML-DSA-65
-        // (dotluku "Signature Algorithm Profile").
+        // auditor listed the root), and the whole chain under the LukuID root uses registry
+        // algorithms (dotluku "Signature Algorithms").
         val leaf = certs[0]
         if (!explicitlyTrusted &&
             leaf.criticalExtensionOIDs?.contains(LUKUROOT_EXTERNAL_IDENTITY_OID) != true &&
@@ -583,15 +648,15 @@ internal fun verifyExternalIdentity(input: ExternalIdentityInput, revocationMana
             return VerificationResult(false, "Root fingerprint $actualRootFingerprint is not in the trusted list")
         }
         for ((index, cert) in certs.withIndex()) {
-            if (!isMlDsa65Certificate(cert)) {
-                return VerificationResult(false, "External identity certificate at level $index is not ML-DSA-65")
+            if (!isRegistryCertificate(cert)) {
+                return VerificationResult(false, "External identity certificate at level $index is not a registry signature algorithm certificate", true)
             }
             val issuerKey = if (index + 1 < certs.size) certs[index + 1].publicKey else cert.publicKey
             if (!verifyCertificateSignature(cert, issuerKey)) {
                 return VerificationResult(false, "External identity chain signature verification failed at level $index")
             }
         }
-        return if (MlDsa.verify(leaf.publicKey, payloadBytes, signatureBytes)) {
+        return if (SignatureAlgorithms.verifyWithKey(leaf.publicKey, payloadBytes, signatureBytes)) {
             VerificationResult(true, null)
         } else {
             VerificationResult(false, "External identity signature verification failed")
@@ -637,7 +702,7 @@ private fun sha256Hex(input: ByteArray): String {
  * (never guessed from signature length). LukuID evidence never uses this path.
  */
 private fun verifyThirdPartySignature(signatureBytes: ByteArray, payloadBytes: ByteArray, publicKey: PublicKey): Boolean {
-    MlDsa.rawPublicKey(publicKey)?.let { return MlDsa.verify(it, payloadBytes, signatureBytes) }
+    SignatureAlgorithms.fromPublicKey(publicKey)?.let { (algorithm, raw) -> return algorithm.verify(raw, signatureBytes, payloadBytes) }
     val algorithm = when (publicKey.algorithm.uppercase()) {
         "ED25519", "EDDSA" -> "Ed25519"
         "EC", "ECDSA" -> "SHA256withECDSA"
