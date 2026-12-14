@@ -13,12 +13,13 @@ if (!globalThis.crypto) {
 }
 
 // Index of `firmware` in each type's canonical string, and whether it lives in `payload`.
+// (dotluku 1.2.0 Algorithm Binding: `alg` follows public_key, so every index is one later.)
 const SLOT: Record<string, { index: number; inPayload: boolean }> = {
-  scan: { index: 9, inPayload: true },
-  environment: { index: 7, inPayload: true },
-  attachment: { index: 7, inPayload: false },
-  custody: { index: 7, inPayload: false },
-  location: { index: 6, inPayload: false }
+  scan: { index: 10, inPayload: true },
+  environment: { index: 8, inPayload: true },
+  attachment: { index: 8, inPayload: false },
+  custody: { index: 8, inPayload: false },
+  location: { index: 7, inPayload: false }
 };
 
 // ML-DSA-65 exports shaped like the Environment card and Animal Reader exports: one native

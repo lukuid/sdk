@@ -6837,6 +6837,9 @@ export namespace lukuid {
 
         /** HeartbeatInitResponse lastSlacSerial */
         lastSlacSerial?: (string|null);
+
+        /** HeartbeatInitResponse alg */
+        alg?: (string|null);
     }
 
     /** Represents a HeartbeatInitResponse. */
@@ -6874,6 +6877,9 @@ export namespace lukuid {
 
         /** HeartbeatInitResponse lastSlacSerial. */
         public lastSlacSerial: string;
+
+        /** HeartbeatInitResponse alg. */
+        public alg: string;
 
         /**
          * Creates a new HeartbeatInitResponse instance using the specified properties.

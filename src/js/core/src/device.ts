@@ -412,6 +412,7 @@ class LukuidDevice implements Device {
         key: normalized.attestation.key,
         attestationSig: normalized.attestation.attestationSig,
         attestationAlg: normalized.attestation.attestationAlg,
+        attestationAlgReported: normalized.attestation.attestationAlgReported,
         certificateChain: normalized.attestation.certificateChain
       }, this.context.options?.revocationManager)
       : { ok: false, reason: 'INFO response missing attestation' };
@@ -490,6 +491,8 @@ class LukuidDevice implements Device {
                             attestation_root_fingerprint: info.attestation_root_fingerprint,
                             counter: counter,
                             firmware: firmware || undefined,
+                            // dotluku 1.2.0: a device that reports its alg signs it into the request.
+                            alg: typeof hbInit?.alg === 'string' && hbInit.alg.length > 0 ? hbInit.alg : undefined,
                             source: {
                                 platform: 'web',
                                 version: '1.0.0', // SDK Version
@@ -853,7 +856,8 @@ export function parseInfoPayload(
         key,
         attestationSig,
         certificateChain,
-        attestationAlg
+        attestationAlg,
+        attestationAlgReported: typeof record.alg === 'string' && record.alg.length > 0
       }
     : undefined;
 

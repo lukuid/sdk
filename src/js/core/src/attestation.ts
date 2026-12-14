@@ -6,6 +6,7 @@
 // Third-party `external_identity` roots keep their issuers' algorithms (out of scope).
 import type { RevocationManager } from './revocation.js';
 import {
+  LEGACY_UNDECLARED_DEVICE_ALG,
   SIGNATURE_ALGORITHMS,
   publicKeyFromSpki,
   signatureAlgorithm,
@@ -41,6 +42,12 @@ export interface DeviceAttestationInputs {
    * firmware that predates `alg` is mapped to ML-DSA-65 by parseInfoPayload.)
    */
   attestationAlg?: string;
+  /**
+   * True when the device itself reported `attestationAlg` (device info `alg`). Its info proof then
+   * signs `"{id}:{key}:{alg}"` (dotluku 1.2.0 Algorithm Binding); otherwise the legacy
+   * `"{id}:{key}"`, which is valid only for ML-DSA-65.
+   */
+  attestationAlgReported?: boolean;
   vendor?: string;
   trustProfile?: string;
   /** TEST ONLY: see {@link CertificateChainValidationInputs.testOnlyTrustedRootsPem}. */
@@ -617,7 +624,11 @@ export async function verifyDeviceAttestation(
     if (!signature) {
       return { ok: false, reason: `Attestation signature is not a ${alg.signatureBytes}-byte ${alg.name} signature` };
     }
-    if (!verifyRaw(alg, devicePublicKey, signature, `${inputs.id}:${inputs.key}`)) {
+    if (!inputs.attestationAlgReported && alg.name !== LEGACY_UNDECLARED_DEVICE_ALG) {
+      return { ok: false, algUnsupported: true, reason: `RECORD_ALG_UNSUPPORTED: a device that does not report its alg signs the legacy info proof, valid only for ${LEGACY_UNDECLARED_DEVICE_ALG}` };
+    }
+    const proof = inputs.attestationAlgReported ? `${inputs.id}:${inputs.key}:${alg.name}` : `${inputs.id}:${inputs.key}`;
+    if (!verifyRaw(alg, devicePublicKey, signature, proof)) {
       return { ok: false, reason: 'Attestation signature verification failed against the device key' };
     }
   }

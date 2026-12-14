@@ -20056,6 +20056,7 @@ export const lukuid = $root.lukuid = (() => {
          * @property {number|Long|null} [currentTimestamp] HeartbeatInitResponse currentTimestamp
          * @property {string|null} [lastIntermediateSerial] HeartbeatInitResponse lastIntermediateSerial
          * @property {string|null} [lastSlacSerial] HeartbeatInitResponse lastSlacSerial
+         * @property {string|null} [alg] HeartbeatInitResponse alg
          */
 
         /**
@@ -20146,6 +20147,14 @@ export const lukuid = $root.lukuid = (() => {
         HeartbeatInitResponse.prototype.lastSlacSerial = "";
 
         /**
+         * HeartbeatInitResponse alg.
+         * @member {string} alg
+         * @memberof lukuid.HeartbeatInitResponse
+         * @instance
+         */
+        HeartbeatInitResponse.prototype.alg = "";
+
+        /**
          * Creates a new HeartbeatInitResponse instance using the specified properties.
          * @function create
          * @memberof lukuid.HeartbeatInitResponse
@@ -20187,6 +20196,8 @@ export const lukuid = $root.lukuid = (() => {
                 writer.uint32(/* id 8, wireType 2 =*/66).string(message.lastIntermediateSerial);
             if (message.lastSlacSerial != null && Object.hasOwnProperty.call(message, "lastSlacSerial"))
                 writer.uint32(/* id 9, wireType 2 =*/74).string(message.lastSlacSerial);
+            if (message.alg != null && Object.hasOwnProperty.call(message, "alg"))
+                writer.uint32(/* id 10, wireType 2 =*/82).string(message.alg);
             return writer;
         };
 
@@ -20259,6 +20270,10 @@ export const lukuid = $root.lukuid = (() => {
                         message.lastSlacSerial = reader.string();
                         break;
                     }
+                case 10: {
+                        message.alg = reader.string();
+                        break;
+                    }
                 default:
                     reader.skipType(tag & 7);
                     break;
@@ -20321,6 +20336,9 @@ export const lukuid = $root.lukuid = (() => {
             if (message.lastSlacSerial != null && message.hasOwnProperty("lastSlacSerial"))
                 if (!$util.isString(message.lastSlacSerial))
                     return "lastSlacSerial: string expected";
+            if (message.alg != null && message.hasOwnProperty("alg"))
+                if (!$util.isString(message.alg))
+                    return "alg: string expected";
             return null;
         };
 
@@ -20382,6 +20400,8 @@ export const lukuid = $root.lukuid = (() => {
                 message.lastIntermediateSerial = String(object.lastIntermediateSerial);
             if (object.lastSlacSerial != null)
                 message.lastSlacSerial = String(object.lastSlacSerial);
+            if (object.alg != null)
+                message.alg = String(object.alg);
             return message;
         };
 
@@ -20424,6 +20444,7 @@ export const lukuid = $root.lukuid = (() => {
                     object.currentTimestamp = options.longs === String ? "0" : 0;
                 object.lastIntermediateSerial = "";
                 object.lastSlacSerial = "";
+                object.alg = "";
             }
             if (message.signatureB64 != null && message.hasOwnProperty("signatureB64"))
                 object.signatureB64 = message.signatureB64;
@@ -20455,6 +20476,8 @@ export const lukuid = $root.lukuid = (() => {
                 object.lastIntermediateSerial = message.lastIntermediateSerial;
             if (message.lastSlacSerial != null && message.hasOwnProperty("lastSlacSerial"))
                 object.lastSlacSerial = message.lastSlacSerial;
+            if (message.alg != null && message.hasOwnProperty("alg"))
+                object.alg = message.alg;
             return object;
         };
 

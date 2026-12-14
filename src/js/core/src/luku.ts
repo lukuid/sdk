@@ -15,7 +15,7 @@ import {
   verifyRaw,
   verifySignature
 } from './mldsa.js';
-import { DEFAULT_SIGNATURE_ALG, SIGNATURE_ALGORITHMS, signatureAlgorithm, type SignatureAlgorithm } from './algorithms.js';
+import { DEFAULT_SIGNATURE_ALG, LEGACY_UNDECLARED_DEVICE_ALG, SIGNATURE_ALGORITHMS, signatureAlgorithm, type SignatureAlgorithm } from './algorithms.js';
 import type { SelfTestResult } from './types.js';
 import type { RevocationManager } from './revocation.js';
 
@@ -435,6 +435,9 @@ function recordAlgIssue(record: JsonObject, publicKey: string | undefined, signa
   const alg = signatureAlgorithm(record.alg);
   if (!alg) {
     reasons.push(record.alg === undefined ? 'alg is missing' : `alg ${JSON.stringify(record.alg)} is not in the signature algorithm registry`);
+  } else if (!recordBindsAlg(record) && alg.name !== LEGACY_UNDECLARED_DEVICE_ALG) {
+    // Algorithm Binding: only ML-DSA-65 existed before alg was signed.
+    reasons.push(`a record version ${JSON.stringify(record.version ?? null)} (before 1.1) does not sign its alg and is valid only as ${LEGACY_UNDECLARED_DEVICE_ALG}, not ${alg.name}`);
   }
   if (identity?.alg !== undefined && identity.alg !== record.alg) {
     reasons.push(`identity.alg ${JSON.stringify(identity.alg)} does not match the record alg ${JSON.stringify(record.alg)}`);
@@ -927,6 +930,24 @@ function identityBindingSuffix(record: JsonObject): string[] {
   ];
 }
 
+/**
+ * dotluku "Algorithm Binding": a record whose `version` is 1.1 or later (major.minor compared
+ * numerically; strings only) signs its `alg` right after `public_key`. Earlier, absent or
+ * unparseable versions are the legacy form, which is valid only for ML-DSA-65.
+ */
+export function recordBindsAlg(record: JsonObject): boolean {
+  const match = typeof record.version === 'string' ? /^(\d+)\.(\d+)(?:\.\d+)?$/.exec(record.version) : null;
+  if (!match) return false;
+  const major = Number(match[1]);
+  const minor = Number(match[2]);
+  return major > 1 || (major === 1 && minor >= 1);
+}
+
+/** The `alg` canonical component of a new-form record, or nothing for a legacy record. */
+function algSlot(record: JsonObject): string[] {
+  return recordBindsAlg(record) ? [asString(record.alg) ?? ''] : [];
+}
+
 function recomputeScanCanonicalString(record: JsonObject, deviceId: string, publicKey: string): string | null {
   const payload = asJsonObject(record.payload) ?? {};
   const profile = asString(payload.profile);
@@ -943,7 +964,7 @@ function recomputeScanCanonicalString(record: JsonObject, deviceId: string, publ
   const content = buildSortedContentString(payload, contentFields);
   const metrics = formatCanonicalField(payload.metrics, 'floatArray');
   const previousSignature = asString(record.previous_signature) ?? '';
-  return [deviceId, publicKey, 'scan', id, ctr, timestampUtc, uptimeUs, profile, nonce, firmware, content, metrics, previousSignature, ...identityBindingSuffix(record)].join(
+  return [deviceId, publicKey, ...algSlot(record), 'scan', id, ctr, timestampUtc, uptimeUs, profile, nonce, firmware, content, metrics, previousSignature, ...identityBindingSuffix(record)].join(
     ':'
   );
 }
@@ -967,7 +988,7 @@ function recomputeEnvironmentCanonicalString(record: JsonObject, deviceId: strin
   if (nonce) fieldKinds.nonce = 'string';
   const content = buildSortedContentString(contentSource, fieldKinds);
   const previousSignature = asString(record.previous_signature) ?? '';
-  return [deviceId, publicKey, 'environment', id, ctr, timestampUtc, uptimeUs, ...firmwareSlot(payload), content, previousSignature, ...identityBindingSuffix(record)].join(':');
+  return [deviceId, publicKey, ...algSlot(record), 'environment', id, ctr, timestampUtc, uptimeUs, ...firmwareSlot(payload), content, previousSignature, ...identityBindingSuffix(record)].join(':');
 }
 
 function recomputeBiometricCanonicalString(record: JsonObject, deviceId: string, publicKey: string): string {
@@ -983,7 +1004,7 @@ function recomputeBiometricCanonicalString(record: JsonObject, deviceId: string,
   const firmware = asString(payload.firmware) ?? '';
   const content = buildSortedContentString(payload, BIOMETRIC_CONTENT_FIELDS);
   const previousSignature = asString(record.previous_signature) ?? '';
-  return [deviceId, publicKey, 'biometric', eventId, ctr, timestampUtc, uptimeUs, firmware, content, previousSignature, ...identityBindingSuffix(record)].join(':');
+  return [deviceId, publicKey, ...algSlot(record), 'biometric', eventId, ctr, timestampUtc, uptimeUs, firmware, content, previousSignature, ...identityBindingSuffix(record)].join(':');
 }
 
 function recomputeAttachmentCanonicalString(record: JsonObject, deviceId: string, publicKey: string): string {
@@ -993,7 +1014,7 @@ function recomputeAttachmentCanonicalString(record: JsonObject, deviceId: string
   const timestampUtc = formatCanonicalField(record.timestamp_utc, 'int');
   const content = buildSortedContentString(record, ATTACHMENT_CONTENT_FIELDS);
   const externalSignature = asString(asJsonObject(record.external_identity)?.signature) ?? '';
-  return [parentSignature, deviceId, publicKey, 'attachment', id, parentId, timestampUtc, ...firmwareSlot(record), content, externalSignature, ...identityBindingSuffix(record)].join(':');
+  return [parentSignature, deviceId, publicKey, ...algSlot(record), 'attachment', id, parentId, timestampUtc, ...firmwareSlot(record), content, externalSignature, ...identityBindingSuffix(record)].join(':');
 }
 
 function recomputeLocationCanonicalString(record: JsonObject, deviceId: string, publicKey: string): string {
@@ -1002,7 +1023,7 @@ function recomputeLocationCanonicalString(record: JsonObject, deviceId: string, 
   const timestampUtc = formatCanonicalField(record.timestamp_utc, 'int');
   const content = buildSortedContentString(record, LOCATION_CONTENT_FIELDS);
   const externalSignature = asString(asJsonObject(record.external_identity)?.signature) ?? '';
-  return [parentSignature, deviceId, publicKey, 'location', parentId, timestampUtc, ...firmwareSlot(record), content, externalSignature, ...identityBindingSuffix(record)].join(':');
+  return [parentSignature, deviceId, publicKey, ...algSlot(record), 'location', parentId, timestampUtc, ...firmwareSlot(record), content, externalSignature, ...identityBindingSuffix(record)].join(':');
 }
 
 function recomputeCustodyCanonicalString(record: JsonObject, deviceId: string, publicKey: string): string {
@@ -1013,7 +1034,7 @@ function recomputeCustodyCanonicalString(record: JsonObject, deviceId: string, p
   const payload = asJsonObject(record.payload) ?? {};
   const content = buildSortedContentString(payload, CUSTODY_CONTENT_FIELDS);
   const externalSignature = asString(asJsonObject(record.external_identity)?.signature) ?? '';
-  return [parentSignature, deviceId, publicKey, 'custody', id, parentId, timestampUtc, ...firmwareSlot(record), content, externalSignature, ...identityBindingSuffix(record)].join(':');
+  return [parentSignature, deviceId, publicKey, ...algSlot(record), 'custody', id, parentId, timestampUtc, ...firmwareSlot(record), content, externalSignature, ...identityBindingSuffix(record)].join(':');
 }
 
 /**
@@ -1040,10 +1061,12 @@ function verificationSignaturePayload(record: JsonObject, signerId: string): str
 function recomputeVerificationCanonicalString(record: JsonObject): string {
   const collector = asJsonObject(record.collector_attestation);
   const externalIdentity = asJsonObject(record.external_identity);
-  return verificationSignaturePayload(
+  const payload = verificationSignaturePayload(
     record,
     asString(collector?.device_id) ?? asString(externalIdentity?.endorser_id) ?? ''
   );
+  // Algorithm Binding: a version 1.1+ collector payload ends with collector_attestation.alg.
+  return collector && recordBindsAlg(record) ? `${payload}:${asString(collector.alg) ?? ''}` : payload;
 }
 
 /**
@@ -1440,7 +1463,7 @@ async function evaluateVerificationRecord(
         'critical'
       ));
     }
-    if (!signatureAlgorithm(caAlg)) {
+    if (!signatureAlgorithm(caAlg) || (!recordBindsAlg(record) && caAlg !== LEGACY_UNDECLARED_DEVICE_ALG)) {
       collectorAttestationVerified = false;
       issues.push(issue(
         'RECORD_VERIFICATION_COLLECTOR_ATTESTATION_ALG_UNSUPPORTED',
@@ -1587,10 +1610,14 @@ export interface BuiltVerificationRecord {
  * `collectorAttestation.signature` before passing it back into
  * `buildVerificationRecord()`.
  */
-export function verificationCollectorAttestationPayload(record: JsonObject, collectorDeviceId?: string): string {
-  // The payload ends with the collecting device's ID. Pass it when the record does not
-  // carry collector_attestation yet (the builder flow); otherwise it is read from the record.
-  if (collectorDeviceId !== undefined) return verificationSignaturePayload(record, collectorDeviceId);
+export function verificationCollectorAttestationPayload(record: JsonObject, collectorDeviceId?: string, collectorAlg: string = DEFAULT_SIGNATURE_ALG): string {
+  // The payload ends with the collecting device's ID (and, for a version 1.1+ record, its key
+  // algorithm: dotluku 1.2.0 Algorithm Binding). Pass them when the record does not carry
+  // collector_attestation yet (the builder flow); otherwise they are read from the record.
+  if (collectorDeviceId !== undefined) {
+    const payload = verificationSignaturePayload(record, collectorDeviceId);
+    return recordBindsAlg(record) ? `${payload}:${collectorAlg}` : payload;
+  }
   return recomputeVerificationCanonicalString(record);
 }
 
@@ -1640,7 +1667,8 @@ export async function buildVerificationRecord(input: BuildVerificationRecordInpu
   const record: JsonObject = {
     type: 'verification',
     id: input.id,
-    version: input.version ?? '1.0.0',
+    // 1.1.0: the collector attestation payload signs the collector's alg (dotluku 1.2.0).
+    version: input.version ?? '1.1.0',
     ...(input.parentId ? { parent_id: input.parentId } : {}),
     ...(input.parentSignature ? { parent_signature: input.parentSignature } : {}),
     scheme: input.scheme,

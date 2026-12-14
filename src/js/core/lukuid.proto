@@ -629,6 +629,10 @@ message HeartbeatInitResponse {
   int64 current_timestamp = 7;
   string last_intermediate_serial = 8;
   string last_slac_serial = 9;
+  // Signature Algorithm Registry name of the device key. When present, signature_b64 signs
+  // "{device_id}:{public_key}:{alg}:{counter}:{firmware}" (dotluku 1.2.0 Algorithm Binding);
+  // absent from older firmware, whose ML-DSA-65 signature omits the alg.
+  string alg = 10;
 }
 
 message CommandResponse {

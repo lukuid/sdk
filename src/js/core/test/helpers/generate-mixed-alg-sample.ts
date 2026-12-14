@@ -17,13 +17,14 @@ mkdirSync(outDir, { recursive: true });
 const pki = createTestPki('lukuid-dev', { root: 'ML-DSA-65', intermediate: 'ML-DSA-87', authorities: 'ML-DSA-65' });
 const lastSyncUtc = 1_796_000_000;
 
-function scans(device: TestDevice, tagBase: number): JsonObject[] {
+function scans(device: TestDevice, tagBase: number, version = '1.1'): JsonObject[] {
   const records: JsonObject[] = [];
   let previous = genesisLink(device.key.publicKeyBase64);
   for (let i = 1; i <= 3; i += 1) {
     const record = signRecord({
       type: 'scan',
       id: `${device.deviceId}-${i}`,
+      version,
       previous_signature: previous,
       identity: { ...device.identity },
       payload: {
@@ -65,6 +66,15 @@ writeFileSync(path.join(outDir, 'mixed-algorithms-wrong-alg.luku'), zipSync(entr
 const verify = async (file: Uint8Array): Promise<string[]> => (await (await LukuFile.openBytes(file)).verify({
   trustProfile: 'dev', testOnlyTrustedRootsPem: pki.roots
 })).filter((entry) => entry.criticality === 'critical').map((entry) => entry.code);
+// Variant: the ML-DSA-87 device's records in the legacy form (version 1.0, alg not signed).
+// dotluku 1.2.0 allows the legacy form only for ML-DSA-65, so verifiers must reject it.
+const legacyDevice = devices[1];
+const legacyRecords = scans(legacyDevice, 3000, '1.0');
+const legacyBlock = await LukuFile.buildBlockFromRecords(0, lastSyncUtc + 700, null,
+  { device_id: legacyDevice.deviceId, public_key: legacyDevice.key.publicKeyBase64, vendor: legacyDevice.vendor }, legacyRecords, legacyDevice.commonCerts);
+const legacyBytes = await (await LukuFile.exportBlocksWithManifest([legacyBlock], {}, 'Legacy-form ML-DSA-87 records (must be rejected)', {}, exporterSigner('ML-DSA-65'))).saveToBytes();
+writeFileSync(path.join(outDir, 'mixed-algorithms-legacy-87.luku'), legacyBytes);
+console.log('mixed-algorithms-legacy-87.luku critical:', await verify(legacyBytes));
 console.log('mixed-algorithms.luku critical:', await verify(bytes));
 console.log('mixed-algorithms-wrong-alg.luku critical:', await verify(zipSync(entries)));
 console.log('devices:', devices.map((device) => `${device.deviceId} ${device.key.alg}`).join(', '));

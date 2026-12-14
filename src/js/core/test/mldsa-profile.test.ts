@@ -218,7 +218,8 @@ describe('ML-DSA-65 profile: archives', () => {
     const [r1] = chain(device);
     r1.alg = 'ED25519';
     const codes = critical(await (await archive(device, [r1])).verify(options()));
-    assert.deepEqual(codes, ['RECORD_ALG_UNSUPPORTED']);
+    // dotluku 1.2.0: alg is inside the signed canonical string, so the relabel is also a mismatch.
+    assert.deepEqual(codes, ['RECORD_ALG_UNSUPPORTED', 'RECORD_CANONICAL_MISMATCH']);
   });
 });
 

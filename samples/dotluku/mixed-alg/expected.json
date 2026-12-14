@@ -6,18 +6,19 @@
     "exporter_alg": "ML-DSA-87",
     "blocks": [
       {
-        "device_id": "8FD547C8",
+        "device_id": "8F154800",
         "alg": "ML-DSA-65",
         "public_key_bytes": 1952,
         "records": 3
       },
       {
-        "device_id": "3DB502BD",
+        "device_id": "F68F38D8",
         "alg": "ML-DSA-87",
         "public_key_bytes": 2592,
         "records": 3
       }
-    ]
+    ],
+    "record_version": "1.1"
   },
   "mixed-algorithms-wrong-alg.luku": {
     "critical_codes_include": [
@@ -36,5 +37,10 @@
       "custody"
     ],
     "record_alg": "ML-DSA-65"
+  },
+  "mixed-algorithms-legacy-87.luku": {
+    "critical_codes_include": [
+      "RECORD_ALG_UNSUPPORTED"
+    ]
   }
 }

@@ -68,9 +68,11 @@ export function identitySuffix(identity?: { dac_serial?: string; slac_serial?: s
  * Returns the record for chaining.
  */
 export function signRecord(record: JsonObject, device: { deviceId: string; key: MlDsaKey }): JsonObject {
+  // Records are made in the current (dotluku 1.2.0) form: version 1.1 signs `alg` after public_key.
+  record.version ??= '1.1';
+  record.alg = device.key.alg;
   const canonical = recomputeRecordCanonicalString(record, String(record.type), device.deviceId, device.key.publicKeyBase64);
   if (canonical === null) throw new Error(`cannot build canonical string for ${String(record.type)}`);
-  record.alg = device.key.alg;
   record.canonical_string = canonical;
   record.signature = signText(device.key.secretKey, canonical);
   return record;
