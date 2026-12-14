@@ -313,10 +313,14 @@ impl TestDevice {
         BASE64.encode(Sha256::digest(&self.public_key))
     }
 
-    /// Sets `alg`, recomputes the canonical string (Identity Binding Suffix included) from the
-    /// record's own fields, signs it, and stores both. Returns the signature (base64).
+    /// Sets `alg` (and record `version` "1.1" when the record has none, so `alg` is signed per
+    /// Algorithm Binding), recomputes the canonical string (Identity Binding Suffix included)
+    /// from the record's own fields, signs it, and stores both. Returns the signature (base64).
     pub fn sign_record(&self, record: &mut Value) -> String {
         record["alg"] = json!(mldsa::ALG);
+        if record.get("version").is_none() {
+            record["version"] = json!(RECORD_VERSION);
+        }
         let canonical = LukuFile::recompute_canonical_string(record, &self.device_id, &self.public_key_b64)
             .expect("known record type");
         record["canonical_string"] = json!(canonical);
@@ -346,6 +350,9 @@ impl TestDevice {
         envelope
     }
 }
+
+/// Record version producers emit: 1.1 signs `alg` in the canonical string (Algorithm Binding).
+pub const RECORD_VERSION: &str = "1.1";
 
 /// Signature Digest Link: base64(SHA-256(raw signature bytes)).
 pub fn link(signature_b64: &str) -> String {

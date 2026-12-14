@@ -117,13 +117,14 @@ fn critical_codes(luku: &LukuFile) -> Vec<String> {
         .collect()
 }
 
-/// Where the record keeps `firmware`, and its index in the canonical string.
+/// Where the record keeps `firmware`, and its index in the canonical string (version 1.1
+/// records: `alg` follows `public_key`, Algorithm Binding).
 fn firmware_slot(record_type: &str) -> (bool, usize) {
     match record_type {
-        "scan" => (true, 9),
-        "environment" => (true, 7),
-        "attachment" | "custody" => (false, 7),
-        "location" => (false, 6),
+        "scan" => (true, 10),
+        "environment" => (true, 8),
+        "attachment" | "custody" => (false, 8),
+        "location" => (false, 7),
         other => panic!("unexpected record type {other}"),
     }
 }

@@ -304,6 +304,7 @@ impl Device {
                 "type": "scan",
                 "id": format!("S{}", base + i),
                 "previous_signature": previous,
+                "version": "1.1",
                 "alg": alg_name,
                 "identity": {
                     "version": 1, "alg": alg_name, "dac_serial": "00a1020304", "slac_serial": "51ac0001",
@@ -491,4 +492,325 @@ fn real_hardware_evidence_with_mldsa87_exporter_verifies_under_test_profile() {
     assert_eq!(json!(types), want["record_types"]);
     assert!(archive.blocks[0].batch.iter().all(|r| r["alg"] == want["record_alg"]));
     assert!(critical(&archive.verify(options("prod"))).contains(&"ATTESTATION_FAILED".to_string()));
+}
+
+// ---------------------------------------------------------------- Algorithm Binding (dotluku 1.2.0)
+
+#[test]
+fn registry_algorithms_have_unique_key_and_signature_sizes() {
+    // Unsigned positions (seals, legacy records) stay unambiguous only while no two algorithms
+    // share a public-key size or a signature size.
+    for (i, a) in SIGNATURE_ALGORITHMS.iter().enumerate() {
+        for b in &SIGNATURE_ALGORITHMS[i + 1..] {
+            assert_ne!(a.public_key_bytes(), b.public_key_bytes(), "{a} and {b} share a public-key size");
+            assert_ne!(a.signature_bytes(), b.signature_bytes(), "{a} and {b} share a signature size");
+        }
+    }
+}
+
+impl Device {
+    fn identity_json(&self) -> Value {
+        json!({
+            "version": 1, "alg": self.key.alg().name(), "dac_serial": "00a1020304", "slac_serial": "51ac0001",
+            "attestation_root_fingerprint": self.root_fingerprint,
+            "heartbeat_root_fingerprint": self.root_fingerprint,
+            "last_sync_utc": 1_767_300_000,
+        })
+    }
+
+    /// Sets `alg` and `version`, recomputes the canonical string, signs it. Returns the signature.
+    fn sign_record_as(&self, record: &mut Value, version: Option<&str>) -> String {
+        record["alg"] = json!(self.key.alg().name());
+        match version {
+            Some(v) => record["version"] = json!(v),
+            None => {
+                record.as_object_mut().unwrap().remove("version");
+            }
+        }
+        let canonical = LukuFile::recompute_canonical_string(record, &self.device_id, &self.public_key_b64).unwrap();
+        let signature = self.key.sign_b64(canonical.as_bytes());
+        record["canonical_string"] = json!(canonical);
+        record["signature"] = json!(signature);
+        signature
+    }
+
+    /// One record of every device-signed type (scan, environment, biometric chained from genesis;
+    /// attachment, location, custody on the scan) plus a collector-attested verification record,
+    /// all of record `version` `version`. Returns the records and the attachment bytes.
+    fn every_record_type(&self, version: Option<&str>) -> (Vec<Value>, HashMap<String, Vec<u8>>) {
+        let genesis = BASE64.encode(Sha256::digest(BASE64.decode(&self.public_key_b64).unwrap()));
+        let mut scan = json!({
+            "type": "scan", "id": "S1", "previous_signature": genesis, "identity": self.identity_json(),
+            "payload": { "ctr": 1, "timestamp_utc": 1_767_400_060, "uptime_us": 1000000, "firmware": "v1.0.0",
+                "profile": "animal", "protocol": "FDX-B", "scan_version": "1.0.0", "tag_id": "982000000000001", "temperature_c": 38.5 }
+        });
+        let scan_sig = self.sign_record_as(&mut scan, version);
+        let mut environment = json!({
+            "type": "environment", "id": "ENV-2", "previous_signature": algorithms::signature_digest_link(&scan_sig).unwrap(),
+            "identity": self.identity_json(),
+            "payload": { "ctr": 2, "timestamp_utc": 1_767_400_120, "uptime_us": 2000000, "firmware": "v1.0.0",
+                "battery_percent": 85, "lux": 350.5, "temp_c": 22.4, "humidity_pct": 45.2, "pressure_hpa": 1013.2,
+                "tamper": false, "vbus_present": false, "accel_g": { "x": 0.01, "y": 0.02, "z": 1.0 } }
+        });
+        let env_sig = self.sign_record_as(&mut environment, version);
+        let mut biometric = json!({
+            "type": "biometric", "id": "BIO-3", "previous_signature": algorithms::signature_digest_link(&env_sig).unwrap(),
+            "identity": self.identity_json(),
+            "payload": { "ctr": 3, "timestamp_utc": 1_767_400_180, "uptime_us": 3000000, "firmware": "v1.0.0",
+                "checks": ["liveness_check", "minutiae_valid"], "confidence": 0.98, "match": true,
+                "metrics": [1.0, 2.5], "modality": "fingerprint", "template_id_hash": "abc123" }
+        });
+        self.sign_record_as(&mut biometric, version);
+        let attachment_bytes = b"algorithm binding attachment".to_vec();
+        let checksum = hex::encode(Sha256::digest(&attachment_bytes));
+        let parent_signature = algorithms::signature_digest_link(&scan_sig).unwrap();
+        let mut aux = vec![
+            json!({ "type": "attachment", "id": "ATT-1", "parent_id": "S1", "parent_signature": parent_signature,
+                "timestamp_utc": 1_767_400_070, "firmware": "v1.0.0", "checksum": checksum, "mime": "text/plain", "title": "note",
+                "identity": self.identity_json() }),
+            json!({ "type": "location", "parent_id": "S1", "parent_signature": parent_signature,
+                "timestamp_utc": 1_767_400_080, "firmware": "v1.0.0", "lat": 52.370216, "lng": 4.895168, "identity": self.identity_json() }),
+            json!({ "type": "custody", "id": "CUS-1", "parent_id": "S1", "parent_signature": parent_signature,
+                "timestamp_utc": 1_767_400_090, "firmware": "v1.0.0", "identity": self.identity_json(),
+                "payload": { "event": "handover", "status": "ok", "context_ref": "lot-7" } }),
+        ];
+        for record in aux.iter_mut() {
+            self.sign_record_as(record, version);
+        }
+        let verification = self.collector_verification(version, &parent_signature);
+        let mut records = vec![scan, environment, biometric];
+        records.extend(aux);
+        records.push(verification);
+        (records, HashMap::from([(checksum, attachment_bytes)]))
+    }
+
+    /// A `verification` record attested by this device as collector.
+    fn collector_verification(&self, version: Option<&str>, parent_signature: &str) -> Value {
+        let mut record = json!({
+            "type": "verification", "id": "VER-1", "parent_id": "S1", "parent_signature": parent_signature,
+            "scheme": "registry", "provider": "example-registry", "checked_at_utc": 1_767_400_100,
+            "status": "verified", "result_code": "OK",
+            "subject": { "type": "animal_tag", "identifier": "982000000000001", "commitment": "" },
+            "response": { "checksum": "a".repeat(64), "size_bytes": 10, "mime": "application/json", "format": "json" },
+            "collector_attestation": { "device_id": self.device_id, "alg": self.key.alg().name(), "attested_at_utc": 1_767_400_101 },
+        });
+        if let Some(v) = version {
+            record["version"] = json!(v);
+        }
+        let payload = LukuFile::recompute_canonical_string(&record, &self.device_id, &self.public_key_b64).unwrap();
+        let signature = self.key.sign_b64(payload.as_bytes());
+        record["collector_attestation"]["signature"] = json!(signature);
+        record["signature"] = json!(signature);
+        record["alg"] = json!(self.key.alg().name());
+        record["canonical_string"] = json!(payload);
+        record
+    }
+}
+
+fn export_with(exporter: &SignatureKeyPair, device: &Device, records: Vec<Value>, attachments: HashMap<String, Vec<u8>>) -> LukuFile {
+    let block = LukuFile::build_block_from_records(0, 0, None, &device.identity(), records, Some(&device.certs));
+    let path = std::env::temp_dir().join(format!("alg-binding-{}.luku", hex::encode(random_seed())));
+    LukuFile::export_blocks_with_manifest(&path, vec![block], attachments, "alg binding".into(), HashMap::new(), exporter, LukuExportOptions::default()).unwrap();
+    let archive = LukuFile::open(&path).unwrap();
+    let _ = std::fs::remove_file(&path);
+    archive
+}
+
+#[test]
+fn new_form_records_of_every_type_verify_and_sign_their_alg() {
+    let pki = mixed_pki();
+    let exporter = alg("ML-DSA-65").generate();
+    for alg_name in ["ML-DSA-65", "ML-DSA-87"] {
+        let device = device(&pki, alg_name);
+        for version in ["1.1", "1.1.0", "1.2"] {
+            let (records, attachments) = device.every_record_type(Some(version));
+            for record in &records {
+                let canonical = record["canonical_string"].as_str().unwrap();
+                if record["type"] == "verification" {
+                    assert!(canonical.ends_with(&format!(":{}:{alg_name}", device.device_id)), "{canonical}");
+                } else {
+                    assert!(canonical.contains(&format!(":{}:{alg_name}:{}:", device.public_key_b64, record["type"].as_str().unwrap())), "{}", record["type"]);
+                }
+            }
+            let archive = export_with(&exporter, &device, records, attachments);
+            let issues = archive.verify(options(&pki));
+            assert!(critical(&issues).is_empty(), "{alg_name} {version}: {issues:?}");
+        }
+    }
+}
+
+/// Critical codes after `edit` is applied to record `index` of a freshly exported archive.
+fn tampered_codes(pki: &Pki, device: &Device, version: Option<&str>, index: usize, edit: impl Fn(&mut Value)) -> Vec<String> {
+    let (records, attachments) = device.every_record_type(version);
+    let mut archive = export_with(&alg("ML-DSA-65").generate(), device, records, attachments);
+    edit(&mut archive.blocks[0].batch[index]);
+    critical(&archive.verify(options(pki)))
+}
+
+#[test]
+fn a_changed_alg_or_version_on_a_new_form_record_fails() {
+    let pki = mixed_pki();
+    for alg_name in ["ML-DSA-65", "ML-DSA-87"] {
+        let device = device(&pki, alg_name);
+        let other = if alg_name == "ML-DSA-65" { "ML-DSA-87" } else { "ML-DSA-65" };
+        for index in 0..6 {
+            let codes = tampered_codes(&pki, &device, Some("1.1"), index, |r| r["alg"] = json!(other));
+            assert!(codes.contains(&"RECORD_CANONICAL_MISMATCH".to_string()), "{alg_name}[{index}] alg: {codes:?}");
+            let codes = tampered_codes(&pki, &device, Some("1.1"), index, |r| r["version"] = json!("1.0"));
+            assert!(codes.contains(&"RECORD_CANONICAL_MISMATCH".to_string()), "{alg_name}[{index}] version: {codes:?}");
+            // Stripping alg from the signed string too (posing as legacy) fails the signature.
+            let codes = tampered_codes(&pki, &device, Some("1.1"), index, |r| {
+                r["version"] = json!("1.0");
+                let stripped = r["canonical_string"].as_str().unwrap().replacen(&format!(":{alg_name}:"), ":", 1);
+                r["canonical_string"] = json!(stripped);
+            });
+            assert!(codes.contains(&"RECORD_SIGNATURE_INVALID".to_string()), "{alg_name}[{index}] stripped: {codes:?}");
+        }
+    }
+}
+
+#[test]
+fn legacy_form_records_verify_only_for_mldsa65() {
+    let pki = mixed_pki();
+    let exporter = alg("ML-DSA-65").generate();
+    for version in [None, Some("1.0"), Some("1.0.0"), Some("x.y")] {
+        let d65 = device(&pki, "ML-DSA-65");
+        let (records, attachments) = d65.every_record_type(version);
+        assert!(!records[0]["canonical_string"].as_str().unwrap().contains(":ML-DSA-65:"));
+        let issues = export_with(&exporter, &d65, records, attachments).verify(options(&pki));
+        assert!(critical(&issues).is_empty(), "{version:?}: {issues:?}");
+
+        let d87 = device(&pki, "ML-DSA-87");
+        let (records, attachments) = d87.every_record_type(version);
+        let archive = export_with(&exporter, &d87, records, attachments);
+        let issues = archive.verify(options(&pki));
+        let unsupported = issues.iter().filter(|i| i.code == "RECORD_ALG_UNSUPPORTED" && i.criticality == Criticality::Critical).count();
+        assert!(unsupported >= 7, "{version:?}: every record is rejected: {issues:?}");
+    }
+}
+
+#[test]
+fn collector_attestation_binds_its_alg() {
+    let pki = mixed_pki();
+    let link = "x".repeat(44);
+    for alg_name in ["ML-DSA-65", "ML-DSA-87"] {
+        let device = device(&pki, alg_name);
+        let record = device.collector_verification(Some("1.1"), &link);
+        let (result, issues) = LukuFile::evaluate_verification_record(&record, &HashMap::new(), &device.device_id, &device.public_key_b64, &LukuVerifyOptions::default());
+        assert_eq!(result.collector_attestation_verified, Some(true), "{issues:?}");
+        assert!(critical(&issues).is_empty(), "{issues:?}");
+
+        // Relabelled collector alg: the payload no longer matches.
+        let mut relabelled = record.clone();
+        let other = if alg_name == "ML-DSA-65" { "ML-DSA-87" } else { "ML-DSA-65" };
+        relabelled["collector_attestation"]["alg"] = json!(other);
+        relabelled["alg"] = json!(other);
+        let (result, _) = LukuFile::evaluate_verification_record(&relabelled, &HashMap::new(), &device.device_id, &device.public_key_b64, &LukuVerifyOptions::default());
+        assert_eq!(result.collector_attestation_verified, Some(false));
+
+        let legacy = device.collector_verification(None, &link);
+        assert!(legacy["canonical_string"].as_str().unwrap().ends_with(&format!(":{}", device.device_id)));
+        let (result, issues) = LukuFile::evaluate_verification_record(&legacy, &HashMap::new(), &device.device_id, &device.public_key_b64, &LukuVerifyOptions::default());
+        if alg_name == "ML-DSA-65" {
+            assert_eq!(result.collector_attestation_verified, Some(true), "{issues:?}");
+        } else {
+            assert_eq!(result.collector_attestation_verified, Some(false));
+            assert!(critical(&issues).contains(&"RECORD_ALG_UNSUPPORTED".to_string()), "{issues:?}");
+        }
+    }
+}
+
+#[test]
+fn device_info_proof_signs_the_reported_alg() {
+    use lukuid_sdk::attestation::{build_device_info_proof_payload, verify_device_attestation, DeviceAttestationInputs};
+    let pki = mixed_pki();
+    let pem = |der: &str| {
+        let b64 = der.as_bytes().chunks(64).map(|c| std::str::from_utf8(c).unwrap()).collect::<Vec<_>>().join("\n");
+        format!("-----BEGIN CERTIFICATE-----\n{b64}\n-----END CERTIFICATE-----\n")
+    };
+    for alg_name in ["ML-DSA-65", "ML-DSA-87"] {
+        let device = device(&pki, alg_name);
+        let chain = [&device.certs["dac_der"], &device.certs["attestation_manufacturer_der"], &device.certs["attestation_intermediate_der"]]
+            .iter()
+            .map(|d| pem(d))
+            .collect::<String>();
+        let inputs = |reported: Option<&str>, signed: &str| DeviceAttestationInputs {
+            id: device.device_id.clone(),
+            key: device.public_key_b64.clone(),
+            attestation_sig: device.key.sign_b64(signed.as_bytes()),
+            ctr: None,
+            vendor: None,
+            record_id: None,
+            certificate_chain: Some(chain.clone()),
+            created: None,
+            attestation_alg: reported.map(str::to_string),
+            attestation_payload_version: None,
+            trust_profile: "dev".to_string(),
+            additional_trusted_roots_der: vec![pki.root_der.clone()],
+        };
+        let new_form = build_device_info_proof_payload(&device.device_id, &device.public_key_b64, Some(alg_name));
+        assert_eq!(new_form, format!("{}:{}:{alg_name}", device.device_id, device.public_key_b64));
+        let legacy = build_device_info_proof_payload(&device.device_id, &device.public_key_b64, None);
+
+        let result = verify_device_attestation(&inputs(Some(alg_name), &new_form), None);
+        assert!(result.ok, "{alg_name}: {:?}", result.reason);
+        // Reported alg, legacy signature: never both forms.
+        assert!(!verify_device_attestation(&inputs(Some(alg_name), &legacy), None).ok);
+        // No alg reported: the legacy proof, accepted only for ML-DSA-65.
+        let result = verify_device_attestation(&inputs(None, &legacy), None);
+        if alg_name == "ML-DSA-65" {
+            assert!(result.ok, "{:?}", result.reason);
+        } else {
+            assert!(!result.ok);
+            assert!(result.reason.unwrap().contains("RECORD_ALG_UNSUPPORTED"));
+        }
+        // A reported alg that is not the device key's algorithm.
+        let other = if alg_name == "ML-DSA-65" { "ML-DSA-87" } else { "ML-DSA-65" };
+        let relabelled = build_device_info_proof_payload(&device.device_id, &device.public_key_b64, Some(other));
+        assert!(!verify_device_attestation(&inputs(Some(other), &relabelled), None).ok);
+    }
+}
+
+#[test]
+fn capture_reply_record_version_selects_the_form() {
+    use lukuid_sdk::capture::verify_capture_reply;
+    let pki = mixed_pki();
+    for alg_name in ["ML-DSA-65", "ML-DSA-87"] {
+        let device = device(&pki, alg_name);
+        let (records, _) = device.every_record_type(Some("1.1"));
+        let reply = |record: &Value| json!({ "records": [{ "scan_full": record }] });
+        verify_capture_reply(&reply(&records[0]), &device.device_id, &device.public_key_b64, None).unwrap();
+
+        let mut relabelled = records[0].clone();
+        relabelled["alg"] = json!(if alg_name == "ML-DSA-65" { "ML-DSA-87" } else { "ML-DSA-65" });
+        assert!(verify_capture_reply(&reply(&relabelled), &device.device_id, &device.public_key_b64, None).is_err());
+
+        let (legacy, _) = device.every_record_type(Some("1.0"));
+        let result = verify_capture_reply(&reply(&legacy[0]), &device.device_id, &device.public_key_b64, None);
+        if alg_name == "ML-DSA-65" {
+            result.unwrap();
+        } else {
+            assert!(result.unwrap_err().starts_with("RECORD_ALG_UNSUPPORTED"));
+        }
+    }
+}
+
+#[test]
+fn shared_legacy_mldsa87_sample_is_rejected() {
+    let dir = samples().join("dotluku/mixed-alg");
+    let expected = read_json(dir.join("expected.json"));
+    let archive = LukuFile::open(dir.join("mixed-algorithms-legacy-87.luku")).unwrap();
+    let options = LukuVerifyOptions {
+        trust_profile: expected["trust_profile"].as_str().unwrap().to_string(),
+        additional_trusted_roots_der: vec![sample_root_der(expected["trusted_root"].as_str().unwrap())],
+        ..Default::default()
+    };
+    let codes = critical(&archive.verify(options));
+    for code in expected["mixed-algorithms-legacy-87.luku"]["critical_codes_include"].as_array().unwrap() {
+        assert!(codes.contains(&code.as_str().unwrap().to_string()), "{code} in {codes:?}");
+    }
+    // The regenerated new-form sample carries the expected record version.
+    let sample = LukuFile::open(dir.join("mixed-algorithms.luku")).unwrap();
+    let want = &expected["mixed-algorithms.luku"]["record_version"];
+    assert!(sample.blocks.iter().flat_map(|b| b.batch.iter()).all(|r| &r["version"] == want));
 }

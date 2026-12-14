@@ -65,7 +65,7 @@ fn test_mldsa_device_info_attestation_passes_and_binds_the_dac_key() {
     let pki = TestPki::new("dev");
     let device = TestDevice::new(&pki);
     let chain = [pem(&device.dac_der), pem(&device.manufacturer_der), pem(&device.intermediate_der)].concat();
-    let payload = format!("{}:{}", device.device_id, device.public_key_b64);
+    let payload = format!("{}:{}:ML-DSA-65", device.device_id, device.public_key_b64);
     let mut ok = inputs(device.public_key_b64.clone(), device.sign(payload.as_bytes()), Some(chain.clone()));
     ok.id = device.device_id.clone();
     ok.vendor = Some(VENDOR.to_string());

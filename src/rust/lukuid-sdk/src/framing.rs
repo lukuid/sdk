@@ -2590,6 +2590,8 @@ fn decode_heartbeat_init_response(bytes: &[u8]) -> Option<Map<String, Value>> {
                 "last_intermediate_serial",
             )?,
             9 => insert_string(bytes, &mut cursor, wire_type, &mut out, "last_slac_serial")?,
+            // Algorithm Binding: the device signed its alg into the heartbeat request.
+            10 => insert_string(bytes, &mut cursor, wire_type, &mut out, "alg")?,
             _ => skip_field(bytes, &mut cursor, wire_type)?,
         }
     }
@@ -2600,6 +2602,20 @@ fn decode_heartbeat_init_response(bytes: &[u8]) -> Option<Map<String, Value>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn heartbeat_init_response_decodes_the_reported_alg() {
+        // field 1 signature_b64 "sig", field 10 alg "ML-DSA-87" (Algorithm Binding).
+        let mut bytes = vec![(1 << 3) | 2, 3];
+        bytes.extend_from_slice(b"sig");
+        bytes.extend_from_slice(&[(10 << 3) | 2, 9]);
+        bytes.extend_from_slice(b"ML-DSA-87");
+        let decoded = decode_heartbeat_init_response(&bytes).expect("decoded");
+        assert_eq!(decoded["signature"], json!("sig"));
+        assert_eq!(decoded["alg"], json!("ML-DSA-87"));
+        let legacy = decode_heartbeat_init_response(&bytes[..5]).expect("decoded");
+        assert!(legacy.get("alg").is_none());
+    }
 
     fn decode_string_fields(bytes: &[u8]) -> Map<String, Value> {
         let mut cursor = 0usize;

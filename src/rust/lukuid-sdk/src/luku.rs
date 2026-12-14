@@ -57,6 +57,26 @@ fn genesis_record_issue(
     None
 }
 
+/// dotluku "Algorithm Binding": a record (or `verification` record) whose `version` string is
+/// "M.m" or "M.m.p" with (M, m) >= (1, 1) carries `alg` inside its signed canonical string.
+/// An absent, earlier, non-string or unparseable `version` is the legacy form without it.
+pub fn record_binds_alg(record: &Value) -> bool {
+    let Some(version) = record.get("version").and_then(Value::as_str) else {
+        return false;
+    };
+    let parts: Vec<&str> = version.split('.').collect();
+    if !(2..=3).contains(&parts.len()) || parts.iter().any(|p| p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit())) {
+        return false;
+    }
+    match (parts[0].parse::<u64>(), parts[1].parse::<u64>()) {
+        (Ok(major), Ok(minor)) => (major, minor) >= (1, 1),
+        _ => false,
+    }
+}
+
+/// The only algorithm a legacy-form (unbound) signature may use: it existed before Algorithm Binding.
+const LEGACY_FORM_ALG: SignatureAlgorithm = SignatureAlgorithm::MlDsa65;
+
 /// dotluku "Signature Algorithms": a device-signed record (or envelope) declares its `alg`,
 /// which must be in the registry, and its key and signature must have that algorithm's sizes;
 /// `identity.alg`, if present, must equal it. Otherwise (or for a record that still carries the
@@ -79,6 +99,13 @@ fn record_alg_issues(record: &Value, public_key_b64: &str, context: &str) -> Vec
         }
     }
     if let Some(alg) = alg {
+        if alg != LEGACY_FORM_ALG && !record_binds_alg(record) {
+            reasons.push(format!(
+                "record version {} predates Algorithm Binding (its canonical string does not sign alg), which is accepted only for {}",
+                record.get("version").map(Value::to_string).unwrap_or_else(|| "(absent)".to_string()),
+                LEGACY_FORM_ALG
+            ));
+        }
         if alg.decode_public_key_b64(public_key_b64).is_none() {
             reasons.push(format!("public_key is not a {}-byte {alg} key", alg.public_key_bytes()));
         }
@@ -619,6 +646,26 @@ impl LukuFile {
         }
     }
 
+    /// Algorithm Binding: a record of version 1.1 or later signs its `alg` right after
+    /// `public_key`; an earlier record has no such component (LUKU.md).
+    fn push_bound_alg(parts: &mut Vec<String>, record: &Value) {
+        if record_binds_alg(record) {
+            parts.push(record.get("alg").and_then(Value::as_str).unwrap_or("").to_string());
+        }
+    }
+
+    /// The `alg` a `collector_attestation` payload ends with (Algorithm Binding), or `None` for a
+    /// verification record from before the rule.
+    fn collector_bound_alg(record: &Value) -> Option<&str> {
+        record_binds_alg(record).then(|| {
+            record
+                .get("collector_attestation")
+                .and_then(|c| c.get("alg"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+        })
+    }
+
     pub fn recompute_canonical_string(record: &Value, device_id: &str, public_key: &str) -> Option<String> {
         Self::expected_canonical_string(record, device_id, public_key)
     }
@@ -680,6 +727,7 @@ impl LukuFile {
 
                 parts.push(device_id.to_string());
                 parts.push(public_key.to_string());
+                Self::push_bound_alg(&mut parts, record);
                 parts.push("scan".to_string());
                 parts.push(record.get("id").and_then(Value::as_str).unwrap_or("").to_string());
                 parts.push(Self::format_canonical_field(payload.and_then(|p| p.get("ctr")), CanonKind::IntRaw));
@@ -818,6 +866,7 @@ impl LukuFile {
 
                 parts.push(device_id.to_string());
                 parts.push(public_key.to_string());
+                Self::push_bound_alg(&mut parts, record);
                 parts.push("environment".to_string());
                 parts.push(record.get("id").and_then(Value::as_str).unwrap_or("").to_string());
                 parts.push(Self::format_canonical_field(payload.and_then(|p| p.get("ctr")), CanonKind::IntRaw));
@@ -855,6 +904,7 @@ impl LukuFile {
 
                 parts.push(device_id.to_string());
                 parts.push(public_key.to_string());
+                Self::push_bound_alg(&mut parts, record);
                 parts.push("biometric".to_string());
                 parts.push(event_id.to_string());
                 parts.push(Self::format_canonical_field(payload.and_then(|p| p.get("ctr")), CanonKind::IntRaw));
@@ -883,6 +933,7 @@ impl LukuFile {
                 parts.push(parent_signature.to_string());
                 parts.push(device_id.to_string());
                 parts.push(public_key.to_string());
+                Self::push_bound_alg(&mut parts, record);
                 parts.push("attachment".to_string());
                 parts.push(record.get("id").and_then(Value::as_str).unwrap_or("").to_string());
                 parts.push(record.get("parent_id").and_then(Value::as_str).unwrap_or("").to_string());
@@ -908,6 +959,7 @@ impl LukuFile {
                 parts.push(parent_signature.to_string());
                 parts.push(device_id.to_string());
                 parts.push(public_key.to_string());
+                Self::push_bound_alg(&mut parts, record);
                 parts.push("location".to_string());
                 parts.push(record.get("parent_id").and_then(Value::as_str).unwrap_or("").to_string());
                 parts.push(Self::format_canonical_field(record.get("timestamp_utc"), CanonKind::IntRaw));
@@ -936,6 +988,7 @@ impl LukuFile {
                 parts.push(parent_signature.to_string());
                 parts.push(device_id.to_string());
                 parts.push(public_key.to_string());
+                Self::push_bound_alg(&mut parts, record);
                 parts.push("custody".to_string());
                 parts.push(record.get("id").and_then(Value::as_str).unwrap_or("").to_string());
                 parts.push(record.get("parent_id").and_then(Value::as_str).unwrap_or("").to_string());
@@ -945,24 +998,12 @@ impl LukuFile {
                 parts.push(external_signature.to_string());
             }
             "verification" => {
-                let response = record.get("response");
-                let subject = record.get("subject");
-                let signer_id = record.get("collector_attestation").and_then(|c| c.get("device_id")).and_then(Value::as_str)
-                    .or_else(|| record.get("external_identity").and_then(|e| e.get("endorser_id")).and_then(Value::as_str)).unwrap_or("");
-                return Some(vec![
-                    response.and_then(|v| v.get("checksum")).and_then(Value::as_str).unwrap_or("").to_string(),
-                    record.get("scheme").and_then(Value::as_str).unwrap_or("").to_string(),
-                    record.get("provider").and_then(Value::as_str).unwrap_or("").to_string(),
-                    Self::format_canonical_field(record.get("checked_at_utc"), CanonKind::IntRaw),
-                    record.get("status").and_then(Value::as_str).unwrap_or("").to_string(),
-                    record.get("result_code").and_then(Value::as_str).unwrap_or("").to_string(),
-                    subject.and_then(|v| v.get("type")).and_then(Value::as_str).unwrap_or("").to_string(),
-                    subject.and_then(|v| v.get("identifier")).and_then(Value::as_str).unwrap_or("").to_string(),
-                    subject.and_then(|v| v.get("commitment")).and_then(Value::as_str).unwrap_or("").to_string(),
-                    Self::format_canonical_field(record.get("valid_from_utc"), CanonKind::IntRaw),
-                    Self::format_canonical_field(record.get("valid_until_utc"), CanonKind::IntRaw),
-                    signer_id.to_string(),
-                ].join(":"));
+                // The collector payload (with its bound alg), or the endorser payload (unchanged).
+                if let Some(signer) = record.get("collector_attestation").and_then(|c| c.get("device_id")).and_then(Value::as_str) {
+                    return Some(Self::verification_payload(record, signer, Self::collector_bound_alg(record)));
+                }
+                let endorser = record.get("external_identity").and_then(|e| e.get("endorser_id")).and_then(Value::as_str).unwrap_or("");
+                return Some(Self::verification_payload(record, endorser, None));
             }
             _ => return None,
         }
@@ -975,10 +1016,12 @@ impl LukuFile {
         matches!(record_type, "attachment" | "location" | "custody")
     }
 
-    fn verification_payload(record: &Value, signer_id: &str) -> String {
+    /// The fixed verification payload ending in `signer_id`; a collector payload of a version
+    /// 1.1+ record also ends in the collector `alg` (`bound_alg`).
+    fn verification_payload(record: &Value, signer_id: &str, bound_alg: Option<&str>) -> String {
         let response = record.get("response");
         let subject = record.get("subject");
-        vec![
+        let mut parts = vec![
             response.and_then(|v| v.get("checksum")).and_then(Value::as_str).unwrap_or("").to_string(),
             record.get("scheme").and_then(Value::as_str).unwrap_or("").to_string(),
             record.get("provider").and_then(Value::as_str).unwrap_or("").to_string(),
@@ -991,7 +1034,11 @@ impl LukuFile {
             Self::format_canonical_field(record.get("valid_from_utc"), CanonKind::IntRaw),
             Self::format_canonical_field(record.get("valid_until_utc"), CanonKind::IntRaw),
             signer_id.to_string(),
-        ].join(":")
+        ];
+        if let Some(alg) = bound_alg {
+            parts.push(alg.to_string());
+        }
+        parts.join(":")
     }
 
     pub fn evaluate_verification_record(
@@ -1057,7 +1104,7 @@ impl LukuFile {
                     root_fingerprint: ext.get("root_fingerprint").and_then(Value::as_str).unwrap_or("").to_string(),
                     cert_chain_der: chain,
                     signature: ext.get("signature").and_then(Value::as_str).unwrap_or("").to_string(),
-                    expected_payload: Self::verification_payload(record, endorser),
+                    expected_payload: Self::verification_payload(record, endorser, None),
                     trusted_fingerprints: options.trusted_external_fingerprints.clone(),
                 };
                 let checked = crate::attestation::verify_external_identity(&inputs, options.revocation_manager.as_deref());
@@ -1073,11 +1120,18 @@ impl LukuFile {
             let sig = ca.get("signature").and_then(Value::as_str).unwrap_or("");
             let alg = ca.get("alg").and_then(Value::as_str).unwrap_or("");
             let signer = ca.get("device_id").and_then(Value::as_str).unwrap_or("");
-            let canonical = Self::verification_payload(record, signer);
-            if SignatureAlgorithm::from_name(alg).is_none() {
+            let canonical = Self::verification_payload(record, signer, Self::collector_bound_alg(record));
+            let registry_alg = SignatureAlgorithm::from_name(alg);
+            if registry_alg.is_none() {
                 issues.push(VerificationIssue { code: "RECORD_ALG_UNSUPPORTED".into(), message: format!("verification record {record_id} collector_attestation uses {alg}, which is not in the signature algorithm registry ({}).", registry_names()), criticality: Criticality::Critical });
             }
-            let verified = sig == record.get("signature").and_then(Value::as_str).unwrap_or("")
+            // Algorithm Binding: a legacy (pre-1.1) collector payload does not sign its alg.
+            let legacy_form_rejected = registry_alg.is_some_and(|a| a != LEGACY_FORM_ALG) && !record_binds_alg(record);
+            if legacy_form_rejected {
+                issues.push(VerificationIssue { code: "RECORD_ALG_UNSUPPORTED".into(), message: format!("verification record {record_id} collector_attestation uses {alg} in a payload from before Algorithm Binding (record version below 1.1), which is accepted only for {LEGACY_FORM_ALG}."), criticality: Criticality::Critical });
+            }
+            let verified = !legacy_form_rejected
+                && sig == record.get("signature").and_then(Value::as_str).unwrap_or("")
                 && alg == record.get("alg").and_then(Value::as_str).unwrap_or("")
                 && signer == block_device_id
                 && algorithms::verify_b64(alg, block_public_key, canonical.as_bytes(), sig);
@@ -2905,7 +2959,7 @@ impl LukuFile {
                                         .unwrap_or("");
                                     format!("{}:{}:{}:{}", event, status, context_ref, endorser_id)
                                 }
-                                "verification" => LukuFile::verification_payload(record_or_attachment, endorser_id),
+                                "verification" => LukuFile::verification_payload(record_or_attachment, endorser_id, None),
                                 _ => {
                                     let checksum = record_or_attachment
                                         .get("checksum")

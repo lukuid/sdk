@@ -155,6 +155,48 @@ impl LukuidSdk {
         telemetry: Option<serde_json::Value>,
         firmware: Option<&str>,
     ) -> Result<serde_json::Value, reqwest::Error> {
+        self.heartbeat_with_api_url_and_alg(
+            api_url,
+            device_id,
+            public_key,
+            signature,
+            csr,
+            attestation,
+            attestation_root_fingerprint,
+            counter,
+            previous_state,
+            source,
+            network_participation_enabled,
+            telemetry,
+            firmware,
+            None,
+        )
+        .await
+    }
+
+    /**
+     * As `heartbeat_with_api_url`, relaying the `alg` the device reported with its heartbeat
+     * request (Algorithm Binding): the device then signs
+     * "device_id:public_key:alg:counter:firmware" and the API verifies that form. Without it
+     * the API verifies the legacy form, accepted only for ML-DSA-65 keys.
+     */
+    pub async fn heartbeat_with_api_url_and_alg(
+        &self,
+        api_url: &str,
+        device_id: &str,
+        public_key: &str,
+        signature: &str,
+        csr: &str,
+        attestation: &str,
+        attestation_root_fingerprint: Option<&str>,
+        counter: u64,
+        previous_state: serde_json::Value,
+        source: serde_json::Value,
+        network_participation_enabled: bool,
+        telemetry: Option<serde_json::Value>,
+        firmware: Option<&str>,
+        alg: Option<&str>,
+    ) -> Result<serde_json::Value, reqwest::Error> {
         let clean_api_url = api_url.trim_end_matches('/');
         if !url_utils::is_external_call_allowed(clean_api_url, self.options.disable_external_calls)
         {
@@ -195,6 +237,10 @@ impl LukuidSdk {
         // includes the firmware in the verified string when it is sent.
         if let Some(firmware) = firmware.map(str::trim).filter(|value| !value.is_empty()) {
             payload["firmware"] = serde_json::Value::String(firmware.to_string());
+        }
+
+        if let Some(alg) = alg.map(str::trim).filter(|value| !value.is_empty()) {
+            payload["alg"] = serde_json::Value::String(alg.to_string());
         }
 
         if let Some(mut tel) = telemetry {

@@ -75,3 +75,18 @@ async fn heartbeat_request_omits_an_unknown_firmware_version() {
         assert!(body.get("firmware").is_none(), "unexpected firmware for {:?}", firmware);
     }
 }
+
+#[tokio::test]
+async fn heartbeat_request_relays_the_reported_alg() {
+    for (alg, expected) in [(Some("ML-DSA-87"), Some(json!("ML-DSA-87"))), (None, None), (Some(" "), None)] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api_url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(capture_one_request(listener));
+        let sdk = LukuidSdk::with_options(LukuidSdkOptions::default());
+        sdk.heartbeat_with_api_url_and_alg(&api_url, "DEV-1", "key", "sig", "csr", "", None, 7, json!({}), json!({}), false, None, Some("v1.0.0"), alg)
+            .await
+            .unwrap();
+        let body = server.await.unwrap();
+        assert_eq!(body.get("alg").cloned(), expected, "{alg:?}");
+    }
+}

@@ -524,13 +524,16 @@ impl Device {
             .and_then(|v| v.as_str())
             .map(String::from);
 
-        // The device key's Signature Algorithm Registry name (device info `alg`). Firmware that
-        // predates the field sends none, and its key is always ML-DSA-65.
-        let device_alg = ["alg", "attestationAlg"]
+        // The device key's Signature Algorithm Registry name (DeviceInfoResponse `alg`, field 33).
+        // A reported alg is signed in the device-info proof (Algorithm Binding). Firmware that
+        // predates the field reports none, signs the legacy proof, and its key is ML-DSA-65.
+        let reported_alg = ["alg", "attestationAlg"]
             .iter()
             .find_map(|field| info_obj.get(*field).and_then(|v| v.as_str()).filter(|s| !s.is_empty()))
-            .unwrap_or(crate::algorithms::LEGACY_UNDECLARED_DEVICE_ALG)
-            .to_string();
+            .map(str::to_string);
+        let device_alg = reported_alg
+            .clone()
+            .unwrap_or_else(|| crate::algorithms::LEGACY_UNDECLARED_DEVICE_ALG.to_string());
 
         let inputs = DeviceAttestationInputs {
             id: id.clone(),
@@ -541,7 +544,7 @@ impl Device {
             record_id: None,
             certificate_chain,
             created: None,
-            attestation_alg: Some(device_alg.clone()),
+            attestation_alg: reported_alg,
             attestation_payload_version: info_obj
                 .get("attestationPayloadVersion")
                 .and_then(|v| v.as_u64())
@@ -815,8 +818,17 @@ impl Device {
             );
         }
 
+        // The algorithm the device signed into its heartbeat request (Algorithm Binding);
+        // firmware from before the rule reports none and signs the legacy form.
+        let heartbeat_alg = generate_response
+            .get("alg")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_string);
+
         let heartbeat_payload = sdk
-            .heartbeat_with_api_url(
+            .heartbeat_with_api_url_and_alg(
                 &api_url,
                 &self.info.id,
                 &self.info.key,
@@ -830,6 +842,7 @@ impl Device {
                 self.info.network_participation_enabled,
                 None,
                 firmware.as_deref(),
+                heartbeat_alg.as_deref(),
             )
             .await
             .map_err(|error| {

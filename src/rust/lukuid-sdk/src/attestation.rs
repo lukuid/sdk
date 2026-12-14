@@ -165,10 +165,12 @@ fn trusted_root_keys(additional_roots_der: &[Vec<u8>]) -> Vec<(SignatureAlgorith
     keys
 }
 
-/// Device info attestation (`info` command): the device signs `{device_id}:{public_key}`
-/// (or the record-bound attestation payload) with its key, and the DAC chain must bind that
-/// same key. `attestation_alg` is the device key's registry algorithm (device info `alg`);
-/// absent, the DAC leaf key's algorithm is used.
+/// Device info attestation (`info` command): the device signs the device-info proof
+/// `{device_id}:{public_key}:{alg}` (or the record-bound attestation payload) with its key, and
+/// the DAC chain must bind that same key. `attestation_alg` is the algorithm the device reported
+/// (DeviceInfoResponse `alg`); it is signed in the proof (Algorithm Binding) and must equal the
+/// DAC leaf key's algorithm. `None` means the device reported none (firmware from before the
+/// rule): the legacy proof `{device_id}:{public_key}`, accepted only for an ML-DSA-65 key.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct DeviceAttestationInputs {
     pub id: String,
@@ -255,6 +257,15 @@ pub fn build_record_attestation_payload(id: &str, key: &str, ctr: Option<u64>, v
     }
 }
 
+/// Device-info proof payload (Algorithm Binding): `{id}:{key}:{alg}` when the device reported its
+/// algorithm, the legacy `{id}:{key}` when it did not.
+pub fn build_device_info_proof_payload(id: &str, key: &str, alg: Option<&str>) -> String {
+    match alg {
+        Some(alg) => format!("{}:{}:{}", id, key, alg),
+        None => format!("{}:{}", id, key),
+    }
+}
+
 pub fn build_record_heartbeat_payload(
     id: &str,
     last_sync_utc: i64,
@@ -324,6 +335,11 @@ pub fn verify_device_attestation(
     let Some((key_alg, device_key)) = decode_device_key(inputs.key.trim(), declared) else {
         return fail(format!("Device key is not a public key of the declared algorithm (only {} is accepted)", registry_names()));
     };
+    if declared.is_none() && key_alg != SignatureAlgorithm::MlDsa65 {
+        return fail(format!(
+            "RECORD_ALG_UNSUPPORTED: the device reported no alg (proof from before Algorithm Binding), which is accepted only for an ML-DSA-65 key, not {key_alg}"
+        ));
+    }
     let Some(signature_bytes) = key_alg.decode_signature_b64(inputs.attestation_sig.trim()) else {
         return fail(format!("attestationSig is not a {}-byte {} signature", key_alg.signature_bytes(), key_alg));
     };
@@ -353,13 +369,16 @@ pub fn verify_device_attestation(
         return fail(reason);
     }
 
-    let payload = build_record_attestation_payload(
-        &inputs.id,
-        &inputs.key,
-        inputs.ctr,
-        inputs.vendor.as_deref(),
-        inputs.record_id.as_deref(),
-    );
+    let payload = match (inputs.ctr, inputs.vendor.as_deref(), inputs.record_id.as_deref()) {
+        (Some(_), Some(_), Some(record_id)) if !record_id.is_empty() => build_record_attestation_payload(
+            &inputs.id,
+            &inputs.key,
+            inputs.ctr,
+            inputs.vendor.as_deref(),
+            inputs.record_id.as_deref(),
+        ),
+        _ => build_device_info_proof_payload(&inputs.id, &inputs.key, declared.map(SignatureAlgorithm::name)),
+    };
     if key_alg.verify(&device_key, payload.as_bytes(), &signature_bytes) {
         VerificationResult { ok: true, reason: None }
     } else {

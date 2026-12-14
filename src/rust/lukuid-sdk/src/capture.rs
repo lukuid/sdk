@@ -38,7 +38,8 @@ pub fn create_challenge_token() -> Result<String, String> {
 
 /// Checks a `capture` reply before it is handed to the app: the record's canonical
 /// string must recompute from its own fields, its signature (record `alg`) must verify with
-/// the device key, and, when a token was sent, its signed nonce must equal the token.
+/// the device key (the record `version` picks whether `alg` is signed, Algorithm Binding), and,
+/// when a token was sent, its signed nonce must equal the token.
 /// Errors carry a code prefix (`RECORD_CANONICAL_MISMATCH`, `RECORD_SIGNATURE_INVALID`,
 /// `NONCE_MISMATCH`, `CAPTURE_INVALID_REPLY`). Certificate chains are verified when the
 /// record is exported or checked as evidence.
@@ -70,6 +71,16 @@ pub fn verify_capture_reply(reply: &Value, device_id: &str, public_key: &str, to
     let Some(alg) = crate::algorithms::SignatureAlgorithm::from_name(alg_name) else {
         return Err(format!("RECORD_ALG_UNSUPPORTED: the captured record uses {alg_name}, which is not in the signature algorithm registry"));
     };
+    // Algorithm Binding: a record of version 1.1 or later signs its declared alg (the canonical
+    // string above was recomputed with it); an earlier record does not, so only ML-DSA-65 is
+    // accepted in that form.
+    let binds_alg = crate::luku::record_binds_alg(record);
+    if binds_alg && record.get("alg").and_then(Value::as_str).is_none_or(str::is_empty) {
+        return Err("RECORD_ALG_UNSUPPORTED: the captured record version signs alg but declares none".into());
+    }
+    if !binds_alg && alg != crate::algorithms::SignatureAlgorithm::MlDsa65 {
+        return Err(format!("RECORD_ALG_UNSUPPORTED: the captured record uses {alg} in the form from before Algorithm Binding (record version below 1.1), which is accepted only for ML-DSA-65"));
+    }
     let Some(key) = alg.decode_public_key_b64(public_key.trim()) else {
         return Err(format!("RECORD_ALG_UNSUPPORTED: the device key is not a {}-byte {alg} public key", alg.public_key_bytes()));
     };
