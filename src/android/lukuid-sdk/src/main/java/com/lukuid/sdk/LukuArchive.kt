@@ -1045,9 +1045,16 @@ class LukuArchive private constructor(
                 val signerId = collector.optString("device_id")
                 val signature = collector.optString("signature")
                 val algorithm = collector.optString("alg")
+                // Algorithm Binding: a legacy (before 1.1) collector payload does not sign its alg and is
+                // accepted only for ML-DSA-65.
+                val legacyAlgRejected = !recordBindsAlg(record) && SignatureAlgorithms.byName(algorithm) != null &&
+                    algorithm != SignatureAlgorithms.LEGACY_UNDECLARED_DEVICE_ALG
+                if (legacyAlgRejected) {
+                    issues += VerificationIssue("RECORD_ALG_UNSUPPORTED", "verification record $id is a legacy record (before version 1.1) whose collector payload does not sign its alg; only ${SignatureAlgorithms.LEGACY_UNDECLARED_DEVICE_ALG} may use that form, not $algorithm.", Criticality.CRITICAL)
+                }
                 // Verified with collector_attestation.alg, which must be a registry algorithm.
-                val valid = signature == record.optString("signature") && algorithm == record.optString("alg") && signerId == blockDeviceId &&
-                    SignatureAlgorithms.verify(algorithm, blockPublicKey, verificationPayload(record, signerId).toByteArray(StandardCharsets.UTF_8), signature)
+                val valid = !legacyAlgRejected && signature == record.optString("signature") && algorithm == record.optString("alg") && signerId == blockDeviceId &&
+                    SignatureAlgorithms.verify(algorithm, blockPublicKey, collectorPayload(record, collector).toByteArray(StandardCharsets.UTF_8), signature)
                 collectorVerified = valid
                 if (!valid) issues += VerificationIssue("RECORD_VERIFICATION_COLLECTOR_ATTESTATION_INVALID", "verification record $id collector signature could not be authenticated.", Criticality.CRITICAL)
             } else if (record.has("signature") || record.has("alg")) {
@@ -1256,8 +1263,8 @@ class LukuArchive private constructor(
                         "access" -> SCAN_ACCESS_FIELDS
                         else -> return null
                     }
-                    val prefix = listOf(
-                        deviceId, publicKey, "scan",
+                    val prefix = listOf(deviceId, publicKey) + algSlot(record) + listOf(
+                        "scan",
                         record.optString("id"),
                         canonicalScalar(payload, "ctr"),
                         canonicalScalar(payload, "timestamp_utc"),
@@ -1276,8 +1283,8 @@ class LukuArchive private constructor(
                         if (payload != null && payload.has("initial_temp_c")) add("initial_temp_c")
                         if ((payload?.opt("nonce") as? String).orEmpty().isNotEmpty()) add("nonce")
                     }
-                    val prefix = listOf(
-                        deviceId, publicKey, "environment",
+                    val prefix = listOf(deviceId, publicKey) + algSlot(record) + listOf(
+                        "environment",
                         record.optString("id"),
                         canonicalScalar(payload, "ctr"),
                         canonicalScalar(payload, "timestamp_utc"),
@@ -1288,8 +1295,8 @@ class LukuArchive private constructor(
                 }
                 "biometric" -> {
                     val eventId = record.optString("id").ifBlank { record.optString("event_id") }
-                    val prefix = listOf(
-                        deviceId, publicKey, "biometric",
+                    val prefix = listOf(deviceId, publicKey) + algSlot(record) + listOf(
+                        "biometric",
                         eventId,
                         canonicalScalar(payload, "ctr"),
                         canonicalScalar(payload, "timestamp_utc"),
@@ -1302,8 +1309,8 @@ class LukuArchive private constructor(
                 "attachment" -> {
                     val parentSignature = record.optString("parent_signature")
                     val parentId = record.optString("parent_id").ifBlank { record.optString("parent_record_id") }
-                    val prefix = listOf(
-                        parentSignature, deviceId, publicKey, "attachment",
+                    val prefix = listOf(parentSignature, deviceId, publicKey) + algSlot(record) + listOf(
+                        "attachment",
                         record.optString("id"), parentId,
                         canonicalScalar(record, "timestamp_utc")
                     ) + firmwareSlot(record)
@@ -1314,8 +1321,8 @@ class LukuArchive private constructor(
                 "location" -> {
                     val parentSignature = record.optString("parent_signature")
                     val parentId = record.optString("parent_id").ifBlank { record.optString("parent_record_id") }
-                    val prefix = listOf(
-                        parentSignature, deviceId, publicKey, "location",
+                    val prefix = listOf(parentSignature, deviceId, publicKey) + algSlot(record) + listOf(
+                        "location",
                         parentId,
                         canonicalScalar(record, "timestamp_utc")
                     ) + firmwareSlot(record)
@@ -1326,8 +1333,8 @@ class LukuArchive private constructor(
                 "custody" -> {
                     val parentSignature = record.optString("parent_signature")
                     val parentId = record.optString("parent_id").ifBlank { record.optString("parent_record_id") }
-                    val prefix = listOf(
-                        parentSignature, deviceId, publicKey, "custody",
+                    val prefix = listOf(parentSignature, deviceId, publicKey) + algSlot(record) + listOf(
+                        "custody",
                         record.optString("id"), parentId,
                         canonicalScalar(record, "timestamp_utc")
                     ) + firmwareSlot(record)
@@ -1335,11 +1342,45 @@ class LukuArchive private constructor(
                     val externalSignature = record.optJSONObject("external_identity")?.optString("signature").orEmpty()
                     (prefix + content + listOf(externalSignature)).joinToString(":")
                 }
-                "verification" -> verificationPayload(record,
-                    record.optJSONObject("collector_attestation")?.optString("device_id")
-                        ?: record.optJSONObject("external_identity")?.optString("endorser_id").orEmpty())
+                "verification" -> {
+                    val collector = record.optJSONObject("collector_attestation")
+                    if (collector != null) collectorPayload(record, collector)
+                    else verificationPayload(record, record.optJSONObject("external_identity")?.optString("endorser_id").orEmpty())
+                }
                 else -> null
             }
+        }
+
+        /**
+         * dotluku "Algorithm Binding": a record whose `version` is 1.1 or later ("M.m" or "M.m.p",
+         * strings only, major.minor compared numerically) signs its `alg` right after `public_key`.
+         * An earlier, absent or unparseable version is the legacy form, valid only for ML-DSA-65.
+         */
+        fun recordBindsAlg(record: JSONObject): Boolean = versionBindsAlg(record.opt("version"))
+
+        /** [recordBindsAlg] for a raw record `version` value (only a string can bind). */
+        fun versionBindsAlg(value: Any?): Boolean {
+            val version = value as? String ?: return false
+            val match = RECORD_VERSION.matchEntire(version) ?: return false
+            val major = match.groupValues[1].toBigInteger()
+            val minor = match.groupValues[2].toBigInteger()
+            return major > java.math.BigInteger.ONE || (major == java.math.BigInteger.ONE && minor >= java.math.BigInteger.ONE)
+        }
+
+        private val RECORD_VERSION = Regex("^(\\d+)\\.(\\d+)(?:\\.\\d+)?$")
+
+        /** The `alg` canonical component of a new-form record; empty for a legacy record. */
+        private fun algSlot(record: JSONObject): List<String> =
+            if (recordBindsAlg(record)) listOf((record.opt("alg") as? String).orEmpty()) else emptyList()
+
+        /**
+         * The collector_attestation payload: the fixed verification payload signed by
+         * `collector_attestation.device_id`, ending with `collector_attestation.alg` for a version 1.1+
+         * verification record (Algorithm Binding).
+         */
+        private fun collectorPayload(record: JSONObject, collector: JSONObject): String {
+            val payload = verificationPayload(record, collector.optString("device_id"))
+            return if (recordBindsAlg(record)) payload + ":" + (collector.opt("alg") as? String).orEmpty() else payload
         }
 
         private val DEVICE_SIGNED_TYPES = setOf("scan", "environment", "biometric", "attachment", "location", "custody")
@@ -1390,6 +1431,9 @@ class LukuArchive private constructor(
             val reasons = mutableListOf<String>()
             if (algorithm == null) {
                 reasons += if (recordAlg.isEmpty()) "does not declare alg" else "declares alg $recordAlg, which is not in the signature algorithm registry"
+            } else if (recordType in DEVICE_SIGNED_TYPES && !recordBindsAlg(record) && algorithm.name != SignatureAlgorithms.LEGACY_UNDECLARED_DEVICE_ALG) {
+                // Algorithm Binding: only ML-DSA-65 existed before alg was signed.
+                reasons += "is a legacy record (version ${record.opt("version") ?: "absent"}, before 1.1) that does not sign its alg and is valid only as ${SignatureAlgorithms.LEGACY_UNDECLARED_DEVICE_ALG}, not ${algorithm.name}"
             }
             if (identityAlg.isNotEmpty() && identityAlg != recordAlg) {
                 reasons += "declares identity alg $identityAlg, which differs from the record alg"

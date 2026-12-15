@@ -353,7 +353,9 @@ internal class BleDeviceSession(
                                 networkParticipationEnabled = info.networkParticipationEnabled,
                                 telemetry = telemetryPayload,
                                 customUrl = info.customHeartbeatUrl,
-                                firmware = info.firmware
+                                firmware = info.firmware,
+                                // Firmware that reports its alg signs it into the heartbeat request.
+                                alg = hbInit?.get("alg")?.toString()
                             )
                             val payload = mutableMapOf<String, Any>()
                             payload["slac_der"] = hbResp.getString("slac_der")
@@ -421,9 +423,10 @@ internal class BleDeviceSession(
         val lastSync = (normalized["slac"] as? Map<*, *>)?.get("valid_from")?.toString()?.toLongOrNull()
         val counter = normalized["counter"]?.toString()?.toLongOrNull() ?: 0L
         val syncRequired = normalized["sync_required"] as? Boolean ?: false
-        // The device key's registry algorithm; firmware that predates the `alg` field has an ML-DSA-65 key.
-        val attestationAlg = normalized["alg"]?.toString()?.takeIf { it.isNotEmpty() }
-            ?: com.lukuid.sdk.SignatureAlgorithms.LEGACY_UNDECLARED_DEVICE_ALG
+        // The device key's registry algorithm; firmware that predates the `alg` field has an ML-DSA-65 key
+        // and signs the legacy info proof (Algorithm Binding).
+        val reportedAlg = normalized["alg"]?.toString()?.takeIf { it.isNotEmpty() }
+        val attestationAlg = reportedAlg ?: com.lukuid.sdk.SignatureAlgorithms.LEGACY_UNDECLARED_DEVICE_ALG
 
         val info = DeviceInfo(
             transportId = transportId,
@@ -463,7 +466,7 @@ internal class BleDeviceSession(
                 key = key,
                 attestationSig = it,
                 certificateChain = certificateChain,
-                attestationAlg = attestationAlg,
+                attestationAlg = reportedAlg,
                 attestationPayloadVersion = attestationPayloadVersion
             )
         }

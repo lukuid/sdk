@@ -295,6 +295,8 @@ internal class LukuCodec(
                 map["current_timestamp"] = heartbeat.currentTimestamp
                 if (heartbeat.lastIntermediateSerial.isNotEmpty()) map["last_intermediate_serial"] = heartbeat.lastIntermediateSerial
                 if (heartbeat.lastSlacSerial.isNotEmpty()) map["last_slac_serial"] = heartbeat.lastSlacSerial
+                // Algorithm Binding: when set, signature_b64 signs "{device_id}:{public_key}:{alg}:{counter}:{firmware}".
+                if (heartbeat.alg.isNotEmpty()) map["alg"] = heartbeat.alg
             }
             LukuIDProto.CommandResponse.PayloadCase.CERTIFICATE_RESPONSE -> {
                 val der = response.certificateResponse.der

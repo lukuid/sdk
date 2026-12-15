@@ -43,7 +43,9 @@ object Capture {
     /**
      * Checks a `capture` reply: the record's signature over its canonical string must verify with
      * the device key under the record's `alg` (absent: ML-DSA-65, firmware that predates the
-     * field; an alg outside the registry is RECORD_ALG_UNSUPPORTED), and with a token the signed canonical string and the payload
+     * field; an alg outside the registry is RECORD_ALG_UNSUPPORTED). A version 1.1+ record must sign
+     * that alg right after its public key (Algorithm Binding); an earlier record is accepted only as
+     * ML-DSA-65. With a token the signed canonical string and the payload
      * must both carry it as the nonce. Field-by-field canonical recomputation and certificate
      * chains are checked when the record is exported or verified as evidence.
      */
@@ -57,9 +59,24 @@ object Capture {
         val canonical = record["canonical_string"] as? String ?: ""
         val signature = bytesOf(record["signature"])
         // The record names its algorithm; a reply without one comes from firmware that predates `alg`.
-        val algName = (record["alg"] as? String)?.takeIf { it.isNotEmpty() } ?: SignatureAlgorithms.LEGACY_UNDECLARED_DEVICE_ALG
+        val declaredAlg = (record["alg"] as? String)?.takeIf { it.isNotEmpty() }
+        val algName = declaredAlg ?: SignatureAlgorithms.LEGACY_UNDECLARED_DEVICE_ALG
         val algorithm = SignatureAlgorithms.byName(algName)
             ?: throw CaptureException("RECORD_ALG_UNSUPPORTED", "The captured record declares $algName, which is not in the signature algorithm registry")
+        // Algorithm Binding: a version 1.1+ record signs its alg right after public_key; an earlier
+        // (legacy) record does not and is valid only for ML-DSA-65.
+        val bindsAlg = LukuArchive.versionBindsAlg(record["version"])
+        val fields = canonical.split(':')
+        if (bindsAlg) {
+            if (declaredAlg == null) {
+                throw CaptureException("RECORD_ALG_UNSUPPORTED", "The captured version ${record["version"]} record does not declare the alg it signs")
+            }
+            if (fields.getOrNull(2) != algName) {
+                throw CaptureException("RECORD_CANONICAL_MISMATCH", "The captured record does not sign its declared alg $algName after its public key")
+            }
+        } else if (algorithm.name != SignatureAlgorithms.LEGACY_UNDECLARED_DEVICE_ALG) {
+            throw CaptureException("RECORD_ALG_UNSUPPORTED", "The captured record is a legacy record (before version 1.1) that does not sign its alg; only ${SignatureAlgorithms.LEGACY_UNDECLARED_DEVICE_ALG} may use that form, not ${algorithm.name}")
+        }
         if (canonical.isEmpty() || signature == null ||
             !algorithm.verifyBase64(publicKey, canonical.toByteArray(Charsets.UTF_8), Base64.getEncoder().encodeToString(signature))
         ) {
@@ -67,9 +84,9 @@ object Capture {
         }
         val nonce = ((record["payload"] as? Map<*, *>)?.get("nonce") as? String).orEmpty()
         if (token != null) {
-            // Scan: nonce is the 9th canonical field; environment: an alphabetical content field.
-            val fields = canonical.split(':')
-            val signed = if (type == "scan") fields.getOrNull(8) == token else fields.contains(token)
+            // Scan: nonce is the 9th canonical field (10th with the alg component); environment: an
+            // alphabetical content field.
+            val signed = if (type == "scan") fields.getOrNull(if (bindsAlg) 9 else 8) == token else fields.contains(token)
             if (nonce != token || !signed) {
                 throw CaptureException("NONCE_MISMATCH", "The captured record does not carry the challenge token")
             }

@@ -54,6 +54,8 @@ class LukuArchiveTest {
      * Field Order rule) plus the Identity Binding Suffix, and returns its Signature Digest Link.
      */
     private fun signInPlace(signer: TestSigner, record: JSONObject, deviceId: String): String {
+        // Version 1.1 records sign their alg (Algorithm Binding).
+        record.put("version", "1.1").put("alg", "ML-DSA-65")
         val canonical = LukuArchive.recomputeSignedCanonicalString(
             record, record.optJSONObject("payload"), deviceId, signer.publicKeyBase64, record.optString("previous_signature")
         ) ?: error("unknown record type")

@@ -39,6 +39,13 @@ internal fun buildRecordAttestationPayload(id: String, key: String, ctr: Long? =
     }
 }
 
+/**
+ * The device-info proof payload (dotluku "The algorithm is signed"): "{device_id}:{public_key}:{alg}"
+ * when the device reports its `alg`, the legacy "{device_id}:{public_key}" when it does not.
+ */
+internal fun buildDeviceInfoProofPayload(id: String, key: String, reportedAlg: String?): String =
+    if (reportedAlg.isNullOrEmpty()) "$id:$key" else "$id:$key:$reportedAlg"
+
 internal fun buildRecordHeartbeatPayload(id: String, lastSyncUtc: Long, ctr: Long? = null, recordId: String? = null): String {
     return if (ctr != null && !recordId.isNullOrBlank()) {
         "heartbeat:$id:$lastSyncUtc:$ctr:$recordId"
@@ -233,11 +240,13 @@ private fun certificateKey(certificate: X509Certificate): Pair<SignatureAlgorith
 private fun registryNames(): String = SignatureAlgorithms.names.joinToString(", ")
 
 /**
- * Verifies a device `info` attestation: the device signature over "{device_id}:{public_key}" (or the
- * record binding payload) with the device algorithm ([DeviceAttestationInput.attestationAlg]; absent
- * means ML-DSA-65, firmware that predates the field), a valid registry-algorithm DAC chain to the
- * pinned root, and a DAC leaf whose key is the device key of that algorithm. There is no fallback
- * to any other key or algorithm.
+ * Verifies a device `info` attestation: the device signature over "{device_id}:{public_key}:{alg}"
+ * (or the record binding payload) with the device algorithm ([DeviceAttestationInput.attestationAlg],
+ * the `alg` the device reported), a valid registry-algorithm DAC chain to the pinned root, and a DAC
+ * leaf whose key is the device key of that algorithm. Algorithm Binding: a device that reports no
+ * `alg` (firmware that predates the field) signs the legacy "{device_id}:{public_key}", accepted only
+ * for ML-DSA-65. The form follows the reported alg alone; there is no fallback to any other payload,
+ * key or algorithm.
  */
 internal fun verifyDeviceAttestation(
     input: DeviceAttestationInput,
@@ -254,7 +263,8 @@ internal fun verifyDeviceAttestation(
         ?: return VerificationResult(false, "attestationSig is not valid base64")
 
     // Exact, case-sensitive registry name; absent means a device that predates the `alg` field.
-    val declared = input.attestationAlg?.takeIf { it.isNotEmpty() } ?: SignatureAlgorithms.LEGACY_UNDECLARED_DEVICE_ALG
+    val reportedAlg = input.attestationAlg?.takeIf { it.isNotEmpty() }
+    val declared = reportedAlg ?: SignatureAlgorithms.LEGACY_UNDECLARED_DEVICE_ALG
     val algorithm = SignatureAlgorithms.byName(declared)
         ?: return VerificationResult(false, "RECORD_ALG_UNSUPPORTED: Unsupported attestation algorithm $declared; only ${registryNames()} are accepted", true)
     if (signatureBytes.size != algorithm.signatureBytes) {
@@ -286,18 +296,13 @@ internal fun verifyDeviceAttestation(
     vendorMismatch(leaf, input.vendor)?.let { return it }
 
     val hasModernAttestationBinding = input.ctr != null && !input.vendor.isNullOrEmpty() && !input.recordId.isNullOrBlank()
-    val payloads = if (hasModernAttestationBinding) {
-        listOf(buildRecordAttestationPayload(input.id, input.key, input.ctr, input.vendor, input.recordId))
+    val payloadString = if (hasModernAttestationBinding) {
+        buildRecordAttestationPayload(input.id, input.key, input.ctr, input.vendor, input.recordId)
     } else {
-        linkedSetOf(
-            buildRecordAttestationPayload(input.id, input.key, input.ctr, input.vendor, input.recordId),
-            "${input.id}:${input.key}"
-        ).toList()
+        buildDeviceInfoProofPayload(input.id, input.key, reportedAlg)
     }
-    for (payloadString in payloads) {
-        if (algorithm.verify(devicePublicKey, signatureBytes, payloadString.toByteArray(StandardCharsets.UTF_8))) {
-            return VerificationResult(true, null)
-        }
+    if (algorithm.verify(devicePublicKey, signatureBytes, payloadString.toByteArray(StandardCharsets.UTF_8))) {
+        return VerificationResult(true, null)
     }
     return VerificationResult(false, "Attestation verification failed")
 }

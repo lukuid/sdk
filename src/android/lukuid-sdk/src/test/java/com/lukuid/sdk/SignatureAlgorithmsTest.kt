@@ -60,6 +60,14 @@ class SignatureAlgorithmsTest {
     // --- registry and shared vectors ---------------------------------------------------------
 
     @Test
+    fun noTwoRegistryAlgorithmsShareAPublicKeyOrSignatureSize() {
+        // Registry rule: sizes keep every unsigned position (seals, legacy records) unambiguous.
+        val all = SignatureAlgorithms.all
+        assertEquals(all.map { it.publicKeyBytes }, all.map { it.publicKeyBytes }.distinct())
+        assertEquals(all.map { it.signatureBytes }, all.map { it.signatureBytes }.distinct())
+    }
+
+    @Test
     fun registryMatchesSamplesRegistryJson() {
         val registry = json(File(algorithmsDir, "registry.json"))
         assertEquals(registry.getString("default"), SignatureAlgorithms.DEFAULT_ALG)
@@ -248,6 +256,7 @@ class SignatureAlgorithmsTest {
                 val record = JSONObject().put("type", "scan").put("vendor", "LUKUID").put("id", "$deviceId-$ctr").put("device_id", deviceId)
                     .put("public_key", publicKeyBase64).put("previous_signature", previous).put("payload", payload)
                     .put("identity", JSONObject().put("dac_serial", serial(dac)).put("slac_serial", serial(slac)).put("last_sync_utc", 900))
+                    .put("version", "1.1").put("alg", alg) // Algorithm Binding: version 1.1 records sign their alg.
                 val canonical = LukuArchive.recomputeSignedCanonicalString(record, payload, deviceId, publicKeyBase64, previous)!!
                 val signature = SignatureAlgorithms.encodeBase64(SignatureAlgorithms.byName(alg)!!.sign(key.private, canonical.toByteArray(StandardCharsets.UTF_8)))
                 record.put("alg", alg).put("canonical_string", canonical).put("signature", signature)
