@@ -1493,7 +1493,7 @@ dependencies = [
 
 [[package]]
 name = "lukuid-sdk"
-version = "1.0.22"
+version = "1.0.23"
 dependencies = [
  "async-trait",
  "base64",

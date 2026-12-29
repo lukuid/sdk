@@ -1,6 +1,6 @@
 {
   "name": "@lukuid/transport-webble",
-  "version": "1.0.22",
+  "version": "1.0.23",
   "description": "WebBluetooth transport for Lukuid devices.",
   "private": false,
   "type": "module",
