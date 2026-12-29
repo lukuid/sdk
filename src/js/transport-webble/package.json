@@ -14,7 +14,7 @@
   "scripts": {
     "build": "tsup src/index.ts --format esm,cjs --dts --sourcemap --outDir dist",
     "lint": "pnpm --dir ../core build && tsc --noEmit",
-    "test": "echo 'No tests yet'"
+    "test": "pnpm build && node --test test/*.test.mjs"
   },
   "exports": {
     ".": {

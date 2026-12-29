@@ -38,9 +38,10 @@ const issues = await LukuFile.verifyEnvelope(envelopeJson, {
 
 ## Browser requirements
 
-- Requires `navigator.bluetooth`.
-- Device selection must be triggered by a user gesture.
-- The transport manages the LukuID BLE service and characteristic wiring, including chunked writes for larger payloads.
+- Requires `navigator.bluetooth` (Chromium-based browsers such as Chrome, Edge, Opera, and Android Chrome; not supported in Safari on iOS/iPadOS/macOS or Firefox).
+- For iOS, iPadOS, and macOS apps, use the native Swift/CoreBluetooth SDK (`LukuIDSDK`).
+- Device selection must be triggered by a user gesture. By default `requestDevice()` filters by the LukuID BLE service UUID.
+- The transport manages the LukuID BLE service and characteristic wiring, including serialized chunked writes with response and `gattserverdisconnected` cleanup.
 
 ## Documentation
 

@@ -222,7 +222,7 @@ interface DeviceSummary {
 
 export class LukuidRequestError extends Error {
   constructor(
-    public readonly code: 'NO_CANDIDATES' | 'AMBIGUOUS' | 'FAILED',
+    public readonly code: 'NO_CANDIDATES' | 'AMBIGUOUS' | 'FAILED' | 'UNSUPPORTED',
     message: string,
     public readonly candidates?: DeviceSummary[]
   ) {
@@ -412,17 +412,19 @@ export class LukuidSdk {
       isBrowser: isBrowser()
     });
     if (isBrowser()) {
-      for (const transport of transports) {
-        if (!transport.requestDevice) {
-          this.log('debug', 'Skipping transport without requestDevice support', {
-            transport: transport.name
-          });
-          continue;
-        }
+      const requestable = transports.filter((transport) => typeof transport.requestDevice === 'function');
+      if (requestable.length === 0) {
+        const requested = mergedOptions.preferredTransports?.join(', ');
+        const detail = requested
+          ? `None of the requested browser transports (${requested}) are supported in this browser.`
+          : 'This browser does not support WebBluetooth, WebUSB, or WebSerial.';
+        throw new LukuidRequestError('UNSUPPORTED', detail);
+      }
 
+      for (const transport of requestable) {
         try {
           const requestOptions = mergedOptions.transportOptions?.[transport.name];
-          const candidate = await transport.requestDevice(requestOptions);
+          const candidate = await transport.requestDevice!(requestOptions);
           if (!candidate) {
             continue;
           }
@@ -928,7 +930,7 @@ export class LukuidSdk {
     const device = controller.device;
     this.devices.set(key, { device, transport: transport.name, candidateId: candidate.transportId });
     this.deviceKeys.set(device, key);
-    this.attachDeviceListeners(device, key, transport.name);
+    this.attachDeviceListeners(device, key, transport.name, candidate.transportId);
     this.emitter.emit('device', { kind: 'added', device });
     this.log('debug', 'Device added without deep validation', {
       transport: transport.name,
@@ -959,8 +961,8 @@ export class LukuidSdk {
     });
   }
 
-  private attachDeviceListeners(device: Device, key: string, transport: string): void {
-    const offError = device.on('error', (payload) => this.emitError(payload.where, payload.error, transport, device.info.transportId));
+  private attachDeviceListeners(device: Device, key: string, transport: string, candidateId: string): void {
+    const offError = device.on('error', (payload) => this.emitError(payload.where, payload.error, transport, candidateId));
     const offClose = device.on('close', () => {
       const record = this.devices.get(key);
       if (!record || record.device !== device) {

@@ -60,8 +60,10 @@ The same folder holds `lukuid-sdk.global.js` (unminified), source maps, `SHA256S
 The JS SDK automatically detects its environment and registers appropriate transports.
 
 ### Browser
-- **WebUSB**: Supported in Chrome, Edge, Opera.
-- **WebBluetooth**: Supported in modern browsers.
+- **WebUSB**: Supported in Chromium-based browsers (Chrome, Edge, Opera).
+- **WebSerial**: Supported in Chromium-based browsers (Chrome, Edge, Opera).
+- **WebBluetooth**: Supported in Chromium-based browsers (Chrome, Edge, Opera, Android Chrome).
+- **Safari (iOS, iPadOS, macOS) & Firefox**: Do not implement WebBluetooth, WebUSB, or WebSerial; `requestDevice()` rejects with `err.code === "UNSUPPORTED"`. For Apple platforms, use the native Swift/CoreBluetooth SDK ([Apple SDK](apple.md)). Offline `.luku` parsing and verification work in all browsers.
 
 ### Node.js
 - **Serial**: Supports USB CDC and UART ports.
@@ -153,6 +155,7 @@ connectBtn.addEventListener("click", async () => {
     });
     console.log("Connected to:", device.info.id);
   } catch (err) {
+    if (err.code === "UNSUPPORTED") console.log("Browser does not support WebUSB/WebBluetooth");
     if (err.code === "NO_CANDIDATES") console.log("User cancelled picker");
   }
 });

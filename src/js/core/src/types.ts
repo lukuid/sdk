@@ -7,6 +7,8 @@ export type Logger = (level: 'debug' | 'warn' | 'error', message: string, contex
 export interface Connection {
   write(data: Uint8Array): Promise<void>;
   onData(handler: (chunk: Uint8Array) => void): Unsubscribe;
+  /** Optional hook invoked when the underlying transport closes or disconnects remotely. */
+  onClose?(handler: (reason?: string) => void): Unsubscribe;
   close(reason?: string): Promise<void>;
 }
 

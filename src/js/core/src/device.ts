@@ -142,6 +142,7 @@ class LukuidDevice implements Device {
   private connection: Connection | null = null;
   private connectionPromise: Promise<Connection> | null = null;
   private dataSubscription: Unsubscribe | null = null;
+  private closeSubscription: Unsubscribe | null = null;
   private closed = false;
   private validationPromise: Promise<DeviceInfo> | null = null;
   private infoValue: DeviceInfo | null = null;
@@ -274,6 +275,15 @@ class LukuidDevice implements Device {
     }
 
     this.closed = true;
+
+    if (this.closeSubscription) {
+      try {
+        this.closeSubscription();
+      } catch (error) {
+        this.emitError('device.close', error);
+      }
+      this.closeSubscription = null;
+    }
 
     if (this.dataSubscription) {
       try {
@@ -558,6 +568,9 @@ class LukuidDevice implements Device {
 
   private setupConnection(connection: Connection): void {
     this.dataSubscription = connection.onData((chunk) => this.handleChunk(chunk));
+    this.closeSubscription = connection.onClose?.((reason) => {
+      void this.close(reason ?? 'disconnect');
+    }) ?? null;
   }
 
   private handleChunk(chunk: Uint8Array): void {

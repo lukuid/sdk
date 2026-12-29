@@ -193,6 +193,13 @@ function errorCode(error: unknown): string {
 export function describeCaptureError(error: unknown): { title: string; detail: string; retry: boolean } {
   const code = errorCode(error);
   const message = String((error as { message?: unknown } | null)?.message ?? '');
+  if (code === 'UNSUPPORTED') {
+    return {
+      title: 'Browser not supported',
+      detail: 'Browser hardware access requires a Chromium-based browser (Chrome, Edge, or Opera). On iPhone, iPad, or Mac Safari, use the native LukuID app.',
+      retry: false
+    };
+  }
   if (code === 'BUSY' || message.includes('capture_in_progress')) {
     return { title: 'Device busy', detail: 'The device is still finishing another capture. Try again in a moment.', retry: true };
   }
@@ -224,7 +231,9 @@ function el<K extends keyof HTMLElementTagNameMap>(tag: K, className?: string, t
   return node;
 }
 
-class CaptureDialogElement extends HTMLElement {
+const ElementBase = (typeof HTMLElement !== 'undefined' ? HTMLElement : class {}) as typeof HTMLElement;
+
+class CaptureDialogElement extends ElementBase {
   private readonly root: ShadowRoot;
   private text: CaptureDialogText = {};
   private view: View = { kind: 'connect' };
@@ -464,7 +473,7 @@ class CaptureDialogElement extends HTMLElement {
       focusTarget = addButton('Cancel', 'secondary', this.onCancel);
       live.textContent = 'Checking record';
     } else {
-      const text = view.connecting
+      const text = view.connecting && errorCode(view.error) !== 'UNSUPPORTED'
         ? { title: 'No device connected', detail: 'Make sure the device is on and Bluetooth is enabled, then try again.', retry: true }
         : describeCaptureError(view.error);
       title.textContent = text.title;

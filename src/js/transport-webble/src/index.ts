@@ -64,7 +64,7 @@ export function createWebBleTransport(options: WebBleTransportOptions = {}): Tra
       }
 
       const tracked = new Map<string, BluetoothDevice>();
-      let timer: number | null = null;
+      let timer: ReturnType<typeof setInterval> | null = null;
       let stopped = false;
 
       const refresh = async () => {
@@ -94,7 +94,7 @@ export function createWebBleTransport(options: WebBleTransportOptions = {}): Tra
         }
       };
 
-      timer = window.setInterval(() => {
+      timer = globalThis.setInterval(() => {
         void refresh();
       }, normalized.pollIntervalMs);
 
@@ -144,13 +144,16 @@ async function createConnection(device: BluetoothDevice): Promise<Connection> {
     throw new Error('WebBluetooth device does not expose GATT');
   }
 
-  const server = device.gatt.connected ? device.gatt : await device.gatt.connect();
-  const service = await server.getPrimaryService(BLE_UUIDS.SERVICE);
-  const rx = await service.getCharacteristic(BLE_UUIDS.RX);
-  const tx = await service.getCharacteristic(BLE_UUIDS.TX);
-  await tx.startNotifications();
+  const alreadyConnected = device.gatt.connected;
+  const server = alreadyConnected ? device.gatt : await device.gatt.connect();
 
+  let tx: BluetoothRemoteGATTCharacteristic | null = null;
+  let rx: BluetoothRemoteGATTCharacteristic;
   const listeners = new Set<(chunk: Uint8Array) => void>();
+  const closeListeners = new Set<(reason?: string) => void>();
+  let closed = false;
+  let writeQueue: Promise<void> = Promise.resolve();
+
   const valueListener = (event: Event) => {
     const target = event.target as BluetoothRemoteGATTCharacteristic;
     const value = target.value;
@@ -164,36 +167,96 @@ async function createConnection(device: BluetoothDevice): Promise<Connection> {
     }
   };
 
-  tx.addEventListener('characteristicvaluechanged', valueListener);
-  let closed = false;
+  const cleanup = (reason?: string) => {
+    if (closed) {
+      return;
+    }
+
+    closed = true;
+    listeners.clear();
+    device.removeEventListener('gattserverdisconnected', disconnectListener);
+    tx?.removeEventListener('characteristicvaluechanged', valueListener);
+
+    const pendingCloseListeners = Array.from(closeListeners);
+    closeListeners.clear();
+    for (const listener of pendingCloseListeners) {
+      try {
+        listener(reason);
+      } catch {
+        // ignored
+      }
+    }
+  };
+
+  const disconnectListener = () => {
+    cleanup('gattserverdisconnected');
+  };
+
+  try {
+    const service = await server.getPrimaryService(BLE_UUIDS.SERVICE);
+    rx = await service.getCharacteristic(BLE_UUIDS.RX);
+    tx = await service.getCharacteristic(BLE_UUIDS.TX);
+    tx.addEventListener('characteristicvaluechanged', valueListener);
+    await tx.startNotifications();
+    device.addEventListener('gattserverdisconnected', disconnectListener);
+  } catch (error) {
+    tx?.removeEventListener('characteristicvaluechanged', valueListener);
+    device.removeEventListener('gattserverdisconnected', disconnectListener);
+    if (!alreadyConnected && server.connected) {
+      server.disconnect();
+    }
+    throw error;
+  }
 
   return {
-    async write(data: Uint8Array): Promise<void> {
-      for (let offset = 0; offset < data.length; offset += BLE_WRITE_CHUNK_SIZE) {
-        const chunk = data.slice(offset, offset + BLE_WRITE_CHUNK_SIZE);
-        if (typeof (rx as WriteValueWithoutResponse).writeValueWithoutResponse === 'function') {
-          await (rx as WriteValueWithoutResponse).writeValueWithoutResponse(chunk as BufferSource);
-        } else {
-          await rx.writeValue(chunk as BufferSource);
+    write(data: Uint8Array): Promise<void> {
+      const run = async () => {
+        if (closed || !server.connected) {
+          throw new Error('WebBluetooth GATT server is disconnected');
         }
-      }
+        for (let offset = 0; offset < data.length; offset += BLE_WRITE_CHUNK_SIZE) {
+          if (closed || !server.connected) {
+            throw new Error('WebBluetooth GATT server is disconnected');
+          }
+          const chunk = data.slice(offset, offset + BLE_WRITE_CHUNK_SIZE);
+          await writeCharacteristicChunk(rx, chunk);
+        }
+      };
+
+      const next = writeQueue.then(run, run);
+      writeQueue = next.catch(() => undefined);
+      return next;
     },
     onData(handler: (chunk: Uint8Array) => void) {
+      if (closed) {
+        return () => undefined;
+      }
       listeners.add(handler);
       return () => listeners.delete(handler);
     },
-    async close(): Promise<void> {
+    onClose(handler: (reason?: string) => void) {
+      if (closed) {
+        handler('closed');
+        return () => undefined;
+      }
+      closeListeners.add(handler);
+      return () => closeListeners.delete(handler);
+    },
+    async close(reason?: string): Promise<void> {
       if (closed) {
         return;
       }
 
-      closed = true;
-      listeners.clear();
-      tx.removeEventListener('characteristicvaluechanged', valueListener);
-      try {
-        await tx.stopNotifications();
-      } catch {
-        // ignored
+      const activeTx = tx;
+      const wasConnected = server.connected;
+      cleanup(reason);
+
+      if (activeTx && wasConnected) {
+        try {
+          await activeTx.stopNotifications();
+        } catch {
+          // ignored
+        }
       }
 
       if (server.connected) {
@@ -203,12 +266,54 @@ async function createConnection(device: BluetoothDevice): Promise<Connection> {
   };
 }
 
-type WriteValueWithoutResponse = BluetoothRemoteGATTCharacteristic & {
+type ModernWritableCharacteristic = BluetoothRemoteGATTCharacteristic & {
+  writeValueWithResponse?(data: BufferSource): Promise<void>;
   writeValueWithoutResponse?(data: BufferSource): Promise<void>;
 };
 
+async function writeCharacteristicChunk(
+  characteristic: BluetoothRemoteGATTCharacteristic,
+  chunk: Uint8Array
+): Promise<void> {
+  const writable = characteristic as ModernWritableCharacteristic;
+  const props = characteristic.properties;
+  const canWriteWithResponse =
+    typeof writable.writeValueWithResponse === 'function' && props?.write !== false;
+  const canWriteWithoutResponse =
+    typeof writable.writeValueWithoutResponse === 'function' && props?.writeWithoutResponse !== false;
+
+  // Prefer acknowledged writes so unencrypted links receive ATT INSUFFICIENT_ENC
+  // (triggering pairing/encryption) and large ML-DSA frames stay flow-controlled.
+  if (canWriteWithResponse) {
+    await writable.writeValueWithResponse!(chunk as BufferSource);
+    return;
+  }
+
+  if (canWriteWithoutResponse) {
+    await writable.writeValueWithoutResponse!(chunk as BufferSource);
+    return;
+  }
+
+  await characteristic.writeValue(chunk as BufferSource);
+}
+
 function normalizeRequestOptions(options?: RequestDeviceOptions): RequestDeviceOptions {
-  const normalized: RequestDeviceOptions = options ? { ...options } : { acceptAllDevices: true };
+  if (!options) {
+    return {
+      filters: [{ services: [BLE_UUIDS.SERVICE] }],
+      optionalServices: [BLE_UUIDS.SERVICE]
+    };
+  }
+
+  const normalized = { ...options } as RequestDeviceOptions & {
+    filters?: BluetoothLEScanFilter[];
+    acceptAllDevices?: boolean;
+  };
+
+  if (!normalized.acceptAllDevices && (!normalized.filters || normalized.filters.length === 0)) {
+    normalized.filters = [{ services: [BLE_UUIDS.SERVICE] }];
+  }
+
   const optionalServices = new Set(normalized.optionalServices ?? []);
   optionalServices.add(BLE_UUIDS.SERVICE);
   normalized.optionalServices = Array.from(optionalServices);
