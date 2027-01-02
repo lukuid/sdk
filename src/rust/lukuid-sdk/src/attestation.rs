@@ -508,6 +508,23 @@ pub fn validate_certificate_chain_with_roots(
     )
 }
 
+/// As [`validate_certificate_chain_with_roots`], using the DAC validity anchor (leaf notBefore + 60 min).
+pub(crate) fn validate_dac_certificate_chain_with_roots(
+    chain_pem: &str,
+    trust_profile: &str,
+    revocation_manager: Option<&RevocationManager>,
+    additional_trusted_roots_der: &[Vec<u8>],
+) -> CertificateChainValidationResult {
+    validate_certificate_chain_with_anchor(
+        chain_pem,
+        None,
+        trust_profile,
+        revocation_manager,
+        CertificateValidityAnchor::DacNotBeforePlusGrace,
+        additional_trusted_roots_der,
+    )
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct ValidationCacheKey {
     chain_pem: String,

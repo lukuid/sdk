@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 pub mod algorithms;
 pub mod attestation;
-mod archive_seals;
+pub mod archive_seals;
 pub mod capture;
 pub mod device;
 pub mod framing;
@@ -16,6 +16,10 @@ pub(crate) mod url_utils;
 
 pub use algorithms::{
     SignatureAlgorithm, SignatureKeyPair, SignatureSigner, DEFAULT_SIGNATURE_ALG, SIGNATURE_ALGORITHMS,
+};
+pub use archive_seals::{
+    ArchiveSealReport, DeviceArchiveSeal, DeviceOriginMatch, SealAlgorithm, SealStrength,
+    VerifiedSeal, DEFAULT_SELF_SEAL_ALGORITHMS, SEAL_SELF_TEST_KNOWN_ANSWERS,
 };
 pub use device::{Device, DeviceError};
 pub use luku::{
@@ -492,6 +496,91 @@ impl LukuidSdk {
             let mut tampered = sig.clone();
             tampered[100] ^= 0x01;
             push("REJECT", !alg.verify(&pk, message.as_bytes(), &tampered), "REJECT-SIG-01");
+        }
+
+        // 5. Seal-only NIST algorithms: FIPS 205 SLH-DSA deterministic KATs + FIPS 186-5 ES384
+        // sign/verify/reject self-test.
+        for &(name, known_pk, known_sk, known_sig) in SEAL_SELF_TEST_KNOWN_ANSWERS {
+            use sha2::{Digest, Sha256};
+            let tag = name.replace('-', "");
+            let mut push = |operation: &str, passed: bool, suffix: &str| {
+                results.push(SelfTestResult {
+                    alg: name.to_string(),
+                    operation: operation.to_string(),
+                    passed,
+                    id: format!("LUKUID-KAT-{tag}-{suffix}"),
+                });
+            };
+            let Some(alg) = SealAlgorithm::from_name(name) else {
+                push("KEYGEN", false, "KEYGEN-01");
+                continue;
+            };
+            let seed_len = if alg == SealAlgorithm::SlhDsaSha2_192f { 72 } else { 48 };
+            let seed: Vec<u8> = (0..seed_len).map(|i| i as u8).collect();
+            let message = format!("LUKUID-KAT-{name}");
+            match alg.slh_dsa_deterministic_kat(&seed, message.as_bytes()) {
+                Ok((pk, sk, sig)) => {
+                    push(
+                        "KEYGEN",
+                        hex::encode(Sha256::digest(&pk)) == known_pk
+                            && hex::encode(Sha256::digest(&sk)) == known_sk,
+                        "KEYGEN-01",
+                    );
+                    push(
+                        "SIGN",
+                        sig.len() == alg.signature_bytes()
+                            && hex::encode(Sha256::digest(&sig)) == known_sig,
+                        "SIGN-01",
+                    );
+                    push("VERIFY", alg.verify(&pk, message.as_bytes(), &sig), "VERIFY-01");
+                    push(
+                        "REJECT",
+                        !alg.verify(&pk, format!("{message}!").as_bytes(), &sig),
+                        "REJECT-MSG-01",
+                    );
+                    let mut tampered = sig.clone();
+                    tampered[100] ^= 0x01;
+                    push("REJECT", !alg.verify(&pk, message.as_bytes(), &tampered), "REJECT-SIG-01");
+                }
+                Err(_) => {
+                    push("KEYGEN", false, "KEYGEN-01");
+                    push("SIGN", false, "SIGN-01");
+                    push("VERIFY", false, "VERIFY-01");
+                    push("REJECT", false, "REJECT-MSG-01");
+                    push("REJECT", false, "REJECT-SIG-01");
+                }
+            }
+        }
+        {
+            let alg = SealAlgorithm::Es384;
+            let message = b"LUKUID-KAT-ES384";
+            let mut push = |operation: &str, passed: bool, suffix: &str| {
+                results.push(SelfTestResult {
+                    alg: "ES384".to_string(),
+                    operation: operation.to_string(),
+                    passed,
+                    id: format!("LUKUID-KAT-ES384-{suffix}"),
+                });
+            };
+            match alg.generate_and_sign(message) {
+                Ok((pk, sig)) => {
+                    push("SIGN", pk.len() == 97 && sig.len() == 96, "SIGN-01");
+                    push("VERIFY", alg.verify(&pk, message, &sig), "VERIFY-01");
+                    let mut tampered = sig.clone();
+                    tampered[10] ^= 0x01;
+                    push(
+                        "REJECT",
+                        !alg.verify(&pk, b"LUKUID-KAT-ES384!", &sig)
+                            && !alg.verify(&pk, message, &tampered),
+                        "REJECT-01",
+                    );
+                }
+                Err(_) => {
+                    push("SIGN", false, "SIGN-01");
+                    push("VERIFY", false, "VERIFY-01");
+                    push("REJECT", false, "REJECT-01");
+                }
+            }
         }
 
         results

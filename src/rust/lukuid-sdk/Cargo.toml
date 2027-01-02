@@ -34,6 +34,7 @@ zip = "8.1.0"
 reqwest = { version = "0.12", features = ["json"] }
 sha2 = "0.10"
 ml-dsa = "=0.1.0-rc.10"
+slh-dsa = "0.2.0"
 hex = "0.4"
 dirs = "6.0.0"
 chrono = "0.4.44"
@@ -44,3 +45,15 @@ rand = { version = "0.10.1", features = ["std_rng"] }
 rand_core = { version = "0.6", features = ["getrandom"] }
 serde_json = "1.0"
 tokio-test = "0.4"
+
+# Optimize PQC primitives in debug/test builds so ML-DSA + SLH-DSA stay fast in tests.
+[profile.dev.package.ml-dsa]
+opt-level = 3
+[profile.dev.package.slh-dsa]
+opt-level = 3
+[profile.dev.package.sha2]
+opt-level = 3
+[profile.dev.package.sha3]
+opt-level = 3
+[profile.dev.package.keccak]
+opt-level = 3

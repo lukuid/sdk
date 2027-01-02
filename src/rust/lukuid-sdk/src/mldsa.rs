@@ -140,7 +140,11 @@ mod tests {
     fn self_test_known_answers_pass() {
         let results = crate::LukuidSdk::self_test();
         assert!(results.iter().all(|r| r.passed), "{results:?}");
-        assert!(results.iter().all(|r| SignatureAlgorithm::from_name(&r.alg).is_some() || r.alg == "SHA-256"));
+        assert!(results.iter().all(|r| {
+            SignatureAlgorithm::from_name(&r.alg).is_some()
+                || crate::archive_seals::SealAlgorithm::from_name(&r.alg).is_some()
+                || r.alg == "SHA-256"
+        }));
     }
 
     #[test]

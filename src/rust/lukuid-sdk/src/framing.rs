@@ -400,6 +400,17 @@ fn encode_command_request(input: &Value) -> Option<Vec<u8>> {
             }
             write_message(&mut out, if action == "challenge" { 19 } else { 20 }, &nested);
         }
+        "seal_archive" => {
+            if let Some(hash) = first_string(source, &["manifest_hash"]) {
+                write_string(&mut nested, 1, &hash);
+            }
+            if let Some(ts) = as_i64(source.get("created_at_utc")) {
+                if ts != 0 {
+                    write_i64(&mut nested, 2, ts);
+                }
+            }
+            write_message(&mut out, 21, &nested);
+        }
         "generate_heartbeat" => {
             write_message(&mut out, 13, &nested);
         }
@@ -505,6 +516,11 @@ fn decode_command_response(bytes: &[u8]) -> Option<Value> {
                 let export = decode_historical_export_response(message)?;
                 out.insert("historical_export".to_string(), Value::Object(export));
             }
+            24 => {
+                let message = read_length_delimited(bytes, &mut cursor, wire_type)?;
+                let sealed = decode_seal_archive_response(message)?;
+                out.extend(sealed);
+            }
             18 => insert_bool(bytes, &mut cursor, wire_type, &mut out, "has_more")?,
             23 => insert_u32(bytes, &mut cursor, wire_type, &mut out, "frame_seq")?,
             14 => {
@@ -572,6 +588,25 @@ fn decode_command_response(bytes: &[u8]) -> Option<Value> {
     }
 
     Some(Value::Object(out))
+}
+
+fn decode_seal_archive_response(bytes: &[u8]) -> Option<serde_json::Map<String, Value>> {
+    let mut cursor = 0usize;
+    let mut out = serde_json::Map::new();
+    while cursor < bytes.len() {
+        let key = read_varint(bytes, &mut cursor)?;
+        let field = (key >> 3) as u32;
+        let wire_type = (key & 0x07) as u8;
+        match field {
+            1 => insert_string(bytes, &mut cursor, wire_type, &mut out, "device_id")?,
+            2 => insert_string(bytes, &mut cursor, wire_type, &mut out, "alg")?,
+            3 => insert_bytes(bytes, &mut cursor, wire_type, &mut out, "public_key")?,
+            4 => insert_bytes(bytes, &mut cursor, wire_type, &mut out, "signature")?,
+            5 => insert_i64(bytes, &mut cursor, wire_type, &mut out, "created_at_utc")?,
+            _ => skip_field(bytes, &mut cursor, wire_type)?,
+        }
+    }
+    Some(out)
 }
 
 fn decode_fetch_response(bytes: &[u8]) -> Vec<Value> {

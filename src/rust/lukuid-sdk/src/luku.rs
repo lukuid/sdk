@@ -233,6 +233,10 @@ pub struct LukuPolicy {
 #[derive(Debug, Clone, Default)]
 pub struct LukuExportOptions {
     pub policy: Option<LukuPolicy>,
+    /// Optional pre-signed hardware device seals (`type: "device"` in `seals.json`).
+    pub device_seals: Vec<crate::archive_seals::DeviceArchiveSeal>,
+    /// Optional explicit list of `self` seal algorithms (defaults to all 5 NIST algorithms).
+    pub self_seal_algs: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone)]
@@ -2077,12 +2081,18 @@ impl LukuFile {
     }
 
     pub fn verify(&self, options: LukuVerifyOptions) -> Vec<VerificationIssue> {
+        self.verify_with_seal_report(options).0
+    }
+
+    pub fn verify_with_seal_report(
+        &self,
+        options: LukuVerifyOptions,
+    ) -> (Vec<VerificationIssue>, crate::archive_seals::ArchiveSealReport) {
         let debug_logging = Self::debug_logging_enabled();
         let mut issues = Vec::new();
-        issues.extend(crate::archive_seals::verify(
-            self.seals_raw.as_deref(),
-            self.manifest_raw.as_deref().unwrap_or("").as_bytes(),
-        ));
+        let mut block_dac_ok: Vec<bool> = vec![false; self.blocks.len()];
+        let mut block_dac_failed: Vec<bool> = vec![false; self.blocks.len()];
+        let mut block_algs: Vec<Option<String>> = vec![None; self.blocks.len()];
 
         if !SUPPORTED_ARCHIVE_VERSIONS.contains(&self.manifest.version.as_str()) {
             Self::push_issue(
@@ -2692,6 +2702,7 @@ impl LukuFile {
                             .filter(|v| !v.is_empty());
 
                         if dac_chain.is_empty() {
+                            block_dac_failed[block_index] = true;
                             Self::push_issue(
                                 &mut issues,
                                 debug_logging,
@@ -2731,8 +2742,15 @@ impl LukuFile {
                                 additional_trusted_roots_der: options.additional_trusted_roots_der.clone(),
                             };
 
-                            let result = verify_dac_binding_for_alg(&inputs, record.get("alg").and_then(Value::as_str), options.revocation_manager.as_deref());
-                            if !result.ok {
+                            let record_alg = record.get("alg").and_then(Value::as_str);
+                            if block_algs[block_index].is_none() {
+                                block_algs[block_index] = record_alg.map(String::from);
+                            }
+                            let result = verify_dac_binding_for_alg(&inputs, record_alg, options.revocation_manager.as_deref());
+                            if result.ok {
+                                block_dac_ok[block_index] = true;
+                            } else {
+                                block_dac_failed[block_index] = true;
                                 if debug_logging {
                                     Self::debug_log(format!(
                                         "{record_context} attestation_check certs={} reason={}",
@@ -3349,29 +3367,53 @@ impl LukuFile {
             }
         }
 
+        let verified_blocks: Vec<crate::archive_seals::VerifiedBlockIdentity> = self
+            .blocks
+            .iter()
+            .enumerate()
+            .map(|(idx, block)| crate::archive_seals::VerifiedBlockIdentity {
+                device_id: block.device.device_id.clone(),
+                public_key: block.device.public_key.clone(),
+                alg: block_algs[idx].clone(),
+                dac_verified: !options.allow_untrusted_roots
+                    && block_dac_ok[idx]
+                    && !block_dac_failed[idx],
+            })
+            .collect();
+        let (seal_report, seal_issues) = crate::archive_seals::verify_with_context(
+            self.seals_raw.as_deref(),
+            self.manifest_raw.as_deref().unwrap_or("").as_bytes(),
+            &verified_blocks,
+            Some(&options),
+        );
+        // Prepend archive-level seal issues so ordering matches prior verify() behavior.
+        let mut all_issues = seal_issues;
+        all_issues.extend(issues);
+
         if debug_logging {
-            let critical = issues
+            let critical = all_issues
                 .iter()
                 .filter(|issue| issue.criticality == Criticality::Critical)
                 .count();
-            let warning = issues
+            let warning = all_issues
                 .iter()
                 .filter(|issue| issue.criticality == Criticality::Warning)
                 .count();
-            let info = issues
+            let info = all_issues
                 .iter()
                 .filter(|issue| issue.criticality == Criticality::Info)
                 .count();
             Self::debug_log(format!(
-                "verify complete issues={} critical={} warning={} info={}",
-                issues.len(),
+                "verify complete issues={} critical={} warning={} info={} seal_strength={:?}",
+                all_issues.len(),
                 critical,
                 warning,
-                info
+                info,
+                seal_report.strength
             ));
         }
 
-        issues
+        (all_issues, seal_report)
     }
 
     pub fn add_attachment(&mut self, content: Vec<u8>) -> String {
@@ -3635,7 +3677,12 @@ impl LukuFile {
 
         let manifest_json = serde_json::to_string_pretty(&manifest).unwrap();
         let manifest_sig = Self::sign_manifest(exporter_key, &manifest_json)?;
-        let seals_raw = crate::archive_seals::create(manifest_json.as_bytes(), timestamp as i64)?;
+        let seals_raw = crate::archive_seals::create_with_options(
+            manifest_json.as_bytes(),
+            timestamp as i64,
+            options.self_seal_algs.as_deref(),
+            &options.device_seals,
+        )?;
 
         let luku = Self {
             manifest,
@@ -3651,6 +3698,110 @@ impl LukuFile {
         };
 
         luku.save_to(path)
+    }
+
+    /// Async export that prepares `manifest.json`, asks connected LukuID device(s) (originating
+    /// devices + same-root witnesses) to hardware-attest the `manifest_hash` via `seal_archive`,
+    /// emits all 5 NIST self seals plus verified device seals, and writes the `.luku` file.
+    pub async fn export_blocks_with_manifest_and_devices<P: AsRef<Path>>(
+        path: P,
+        mut blocks: Vec<LukuBlock>,
+        attachments: HashMap<String, Vec<u8>>,
+        description: String,
+        manifest_extra: HashMap<String, Value>,
+        exporter_key: &(impl SignatureSigner + ?Sized),
+        mut options: LukuExportOptions,
+        connected_devices: &[Arc<crate::device::Device>],
+    ) -> Result<Vec<crate::archive_seals::DeviceArchiveSeal>, String> {
+        let timestamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+
+        let mut manifest = LukuManifest {
+            r#type: "LukuArchive".to_string(),
+            version: "1.0.0".to_string(),
+            created_at_utc: timestamp,
+            description,
+            blocks_hash: String::new(),
+            native_continuity_gap_seconds: None,
+            extra: manifest_extra,
+        };
+
+        Self::apply_export_options(&mut manifest, &options)?;
+        Self::default_exporter_key(&mut manifest, exporter_key);
+
+        let mut prev_hash = None;
+        for (index, block) in blocks.iter_mut().enumerate() {
+            block.block_id = index as u32;
+            block.previous_block_hash = prev_hash.clone();
+            if block.timestamp_utc == 0 {
+                block.timestamp_utc = timestamp;
+            }
+            let (batch_hash, block_canonical_string, block_hash) =
+                Self::recompute_block_fields(block);
+            block.batch_hash = batch_hash;
+            block.block_canonical_string = block_canonical_string;
+            block.block_hash = block_hash;
+            prev_hash = Some(block.block_hash.clone());
+        }
+
+        let blocks_content: String = blocks
+            .iter()
+            .map(|b| serde_json::to_string(b).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+
+        let mut hasher = Sha256::new();
+        hasher.update(blocks_content.as_bytes());
+        manifest.blocks_hash = format!("{:x}", hasher.finalize());
+
+        let manifest_json = serde_json::to_string_pretty(&manifest).unwrap();
+        let manifest_sig = Self::sign_manifest(exporter_key, &manifest_json)?;
+
+        if !connected_devices.is_empty() {
+            let archive_pks: Vec<String> = blocks
+                .iter()
+                .map(|b| b.device.public_key.clone())
+                .filter(|pk| !pk.is_empty())
+                .collect();
+            let archive_root_fp = blocks
+                .iter()
+                .find_map(|b| b.attestation_root_fingerprint.as_deref())
+                .filter(|s| !s.is_empty());
+            let mut gathered = crate::device::seal_archive_with_connected_devices(
+                manifest_json.as_bytes(),
+                archive_root_fp,
+                &archive_pks,
+                connected_devices,
+            )
+            .await;
+            options.device_seals.append(&mut gathered);
+        }
+
+        let seals_raw = crate::archive_seals::create_with_options(
+            manifest_json.as_bytes(),
+            timestamp as i64,
+            options.self_seal_algs.as_deref(),
+            &options.device_seals,
+        )?;
+
+        let luku = Self {
+            manifest,
+            manifest_sig,
+            seals_raw: Some(seals_raw),
+            blocks,
+            attachments,
+            path: None,
+            manifest_raw: Some(manifest_json),
+            blocks_raw: Some(blocks_content),
+            mimetype_is_first: true,
+            mimetype_is_stored: true,
+        };
+
+        luku.save_to(path)?;
+        Ok(options.device_seals)
     }
 
     pub fn export<P: AsRef<Path>>(

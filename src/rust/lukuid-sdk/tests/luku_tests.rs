@@ -253,6 +253,7 @@ fn test_luku_manifest_preserves_temporal_continuity_metadata() {
                 name: "test_policy".to_string(),
                 native_continuity_gap_seconds: Some(600),
             }),
+            ..Default::default()
         },
     )
     .unwrap();
@@ -337,6 +338,7 @@ fn test_luku_verify_enforces_native_continuity_when_requested() {
                 name: "environment".to_string(),
                 native_continuity_gap_seconds: Some(600),
             }),
+            ..Default::default()
         },
     )
     .unwrap();
@@ -1101,7 +1103,11 @@ fn test_lukuid_sdk_self_test() {
             "missing self-test {alg} {operation}"
         );
     }
-    assert!(results.iter().all(|r| lukuid_sdk::SignatureAlgorithm::from_name(&r.alg).is_some() || r.alg == "SHA-256"));
+    assert!(results.iter().all(|r| {
+        lukuid_sdk::SignatureAlgorithm::from_name(&r.alg).is_some()
+            || lukuid_sdk::SealAlgorithm::from_name(&r.alg).is_some()
+            || r.alg == "SHA-256"
+    }));
     for result in results {
         println!(
             "{} {} {} : {}",

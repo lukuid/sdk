@@ -814,3 +814,199 @@ fn shared_legacy_mldsa87_sample_is_rejected() {
     let want = &expected["mixed-algorithms.luku"]["record_version"];
     assert!(sample.blocks.iter().flat_map(|b| b.batch.iter()).all(|r| &r["version"] == want));
 }
+
+#[test]
+fn seal_only_registry_and_vectors_match_shared_samples() {
+    use lukuid_sdk::archive_seals::{
+        SealAlgorithm, DEFAULT_SELF_SEAL_ALGORITHMS, SEAL_ONLY_ALGORITHMS,
+        SEAL_SELF_TEST_KNOWN_ANSWERS,
+    };
+    let registry = read_json(samples().join("algorithms/registry.json"));
+    let ours: Vec<Value> = SEAL_ONLY_ALGORITHMS
+        .iter()
+        .map(|a| {
+            json!({
+                "name": a.name(),
+                "oid": a.oid(),
+                "public_key_bytes": a.public_key_bytes(),
+                "signature_bytes": a.signature_bytes(),
+            })
+        })
+        .collect();
+    let shared: Vec<Value> = registry["seal_only_algorithms"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| {
+            json!({
+                "name": a["name"],
+                "oid": a["oid"],
+                "public_key_bytes": a["public_key_bytes"],
+                "signature_bytes": a["signature_bytes"],
+            })
+        })
+        .collect();
+    assert_eq!(ours, shared);
+    let default_names: Vec<&str> = DEFAULT_SELF_SEAL_ALGORITHMS.iter().map(|a| a.name()).collect();
+    let shared_defaults: Vec<&str> = registry["default_self_seal_algorithms"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(default_names, shared_defaults);
+
+    // Seal-only algorithms must NEVER be accepted as primary registry algorithms.
+    for alg in SEAL_ONLY_ALGORITHMS {
+        assert!(SignatureAlgorithm::from_name(alg.name()).is_none());
+    }
+
+    let vectors = read_json(samples().join("algorithms/vectors.json"));
+    for vector in vectors["seal_vectors"].as_array().unwrap() {
+        let name = vector["name"].as_str().unwrap();
+        let alg = SealAlgorithm::from_name(vector["alg"].as_str().unwrap()).expect(name);
+        let key = vector["public_key"].as_str().unwrap();
+        let sig = vector["signature"].as_str().unwrap();
+        let msg = vector["message"].as_str().unwrap().as_bytes();
+        match vector["expect"].as_str().unwrap() {
+            "valid" => assert!(alg.verify_b64(key, msg, sig), "{name}"),
+            "invalid" | "malformed" => assert!(!alg.verify_b64(key, msg, sig), "{name}"),
+            other => panic!("unexpected expect {other}"),
+        }
+    }
+
+    let shared_kats: Vec<(String, String, String, String)> = vectors["seal_known_answers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|k| {
+            let s = |f: &str| k[f].as_str().unwrap().to_string();
+            (
+                s("alg"),
+                s("public_key_sha256"),
+                s("secret_key_sha256"),
+                s("deterministic_signature_sha256"),
+            )
+        })
+        .collect();
+    let our_kats: Vec<(String, String, String, String)> = SEAL_SELF_TEST_KNOWN_ANSWERS
+        .iter()
+        .map(|(a, b, c, d)| (a.to_string(), b.to_string(), c.to_string(), d.to_string()))
+        .collect();
+    assert_eq!(our_kats, shared_kats);
+}
+
+#[test]
+fn archive_device_seal_origin_and_witness_end_to_end() {
+    use lukuid_sdk::archive_seals::{
+        canonical_payload, manifest_hash, DeviceArchiveSeal, DeviceOriginMatch, SealStrength,
+    };
+    let pki = mixed_pki();
+    let origin = device(&pki, "ML-DSA-65");
+    let witness = device(&pki, "ML-DSA-87");
+    let (records, attachments) = origin.every_record_type(Some("1.1"));
+    let exporter = SignatureAlgorithm::MlDsa65.generate();
+
+    let dir = std::env::temp_dir().join(format!("lukuid-dev-seal-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("origin-and-witness.luku");
+    let block = LukuFile::build_block_from_records(
+        0,
+        1_800_000_000,
+        None,
+        &origin.identity(),
+        records,
+        Some(&origin.certs),
+    );
+    // First export to obtain the canonical manifest_raw, then re-seal with origin + witness device seals.
+    LukuFile::export_blocks_with_manifest(
+        &path,
+        vec![block.clone()],
+        attachments.clone(),
+        "Hardware-sealed test".into(),
+        std::collections::HashMap::new(),
+        &exporter,
+        lukuid_sdk::luku::LukuExportOptions::default(),
+    )
+    .unwrap();
+    let mut luku = LukuFile::open(&path).unwrap();
+    // Read exact raw manifest bytes from the archive ZIP.
+    let raw_zip = std::fs::read(&path).unwrap();
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(raw_zip)).unwrap();
+    let mut exact_manifest = String::new();
+    std::io::Read::read_to_string(&mut zip.by_name("manifest.json").unwrap(), &mut exact_manifest)
+        .unwrap();
+    let mhash = manifest_hash(exact_manifest.as_bytes());
+    let ts = luku.manifest.created_at_utc as i64;
+    let payload = canonical_payload(&mhash, ts);
+
+    let witness_certs = &witness.certs;
+    let origin_seal = DeviceArchiveSeal {
+        alg: "ML-DSA-65".into(),
+        created_at_utc: ts,
+        device_id: origin.device_id.clone(),
+        public_key: origin.public_key_b64.clone(),
+        signature: origin.key.sign_b64(&payload),
+        attestation_dac_der: None,
+        attestation_manufacturer_der: None,
+        attestation_intermediate_der: None,
+        attestation_root_fingerprint: None,
+    };
+    let witness_seal = DeviceArchiveSeal {
+        alg: "ML-DSA-87".into(),
+        created_at_utc: ts,
+        device_id: witness.device_id.clone(),
+        public_key: witness.public_key_b64.clone(),
+        signature: witness.key.sign_b64(&payload),
+        attestation_dac_der: witness_certs.get("dac_der").cloned(),
+        attestation_manufacturer_der: witness_certs.get("attestation_manufacturer_der").cloned(),
+        attestation_intermediate_der: witness_certs.get("attestation_intermediate_der").cloned(),
+        attestation_root_fingerprint: witness_certs.get("attestation_root_fingerprint").cloned(),
+    };
+    luku.seals_raw = Some(
+        lukuid_sdk::archive_seals::create_with_options(
+            exact_manifest.as_bytes(),
+            ts,
+            None,
+            &[origin_seal, witness_seal],
+        )
+        .unwrap(),
+    );
+    let options = LukuVerifyOptions {
+        trust_profile: "dev".into(),
+        additional_trusted_roots_der: vec![pki.root_der.clone()],
+        ..Default::default()
+    };
+    let (issues, report) = luku.verify_with_seal_report(options.clone());
+    assert!(
+        critical(&issues).is_empty(),
+        "unexpected critical issues: {issues:?}"
+    );
+    assert_eq!(report.strength, SealStrength::HardwareOriginAttested);
+    assert!(report.origin_device_matched_all);
+    assert_eq!(report.witness_device_count, 1);
+    assert_eq!(report.self_seal_algs.len(), 5);
+    assert!(report.seals.iter().any(|s| s.seal_type == "device"
+        && s.device_id.as_deref() == Some(origin.device_id.as_str())
+        && s.origin_match == Some(DeviceOriginMatch::AllBlocks)));
+    assert!(report.seals.iter().any(|s| s.seal_type == "device"
+        && s.device_id.as_deref() == Some(witness.device_id.as_str())
+        && s.origin_match == Some(DeviceOriginMatch::WitnessVerified)));
+
+    // Tampered device signature fails closed.
+    let mut bad_seals: Value = serde_json::from_str(luku.seals_raw.as_deref().unwrap()).unwrap();
+    for seal in bad_seals["seals"].as_array_mut().unwrap() {
+        if seal["type"] == "device" && seal["device_id"] == origin.device_id {
+            let mut raw = base64::engine::general_purpose::STANDARD
+                .decode(seal["signature"].as_str().unwrap())
+                .unwrap();
+            raw[10] ^= 0x01;
+            seal["signature"] = json!(base64::engine::general_purpose::STANDARD.encode(raw));
+        }
+    }
+    luku.seals_raw = Some(bad_seals.to_string());
+    let (bad_issues, bad_report) = luku.verify_with_seal_report(options);
+    assert_eq!(bad_report.strength, SealStrength::Invalid);
+    assert!(critical(&bad_issues).contains(&"ARCHIVE_DEVICE_SEAL_INVALID".to_string()));
+    let _ = std::fs::remove_dir_all(&dir);
+}

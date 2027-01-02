@@ -963,6 +963,113 @@ impl Device {
         crate::capture::verify_capture_reply(&reply, &device_id, &public_key, token).map_err(DeviceError::Verification)
     }
 
+    /// Requests this connected hardware device to sign an archive's `manifest_hash`
+    /// (64 lowercase hex chars = SHA-256 of `manifest.json`) over the domain-separated
+    /// `LUKUID-ARCHIVE-SEAL-V1` canonical payload. Fails closed on untrusted time,
+    /// clock skew > ±15 s, or invalid cryptographic signature.
+    pub async fn seal_archive(
+        &self,
+        manifest_hash: &str,
+        created_at_utc: Option<i64>,
+    ) -> Result<crate::archive_seals::DeviceArchiveSeal, DeviceError> {
+        if manifest_hash.len() != 64
+            || !manifest_hash
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            return Err(DeviceError::Protocol(
+                "manifest_hash must be 64 lowercase hexadecimal characters".into(),
+            ));
+        }
+        let mut payload = json!({ "manifest_hash": manifest_hash });
+        if let Some(ts) = created_at_utc {
+            if ts < 0 {
+                return Err(DeviceError::Protocol(
+                    "created_at_utc must be non-negative".into(),
+                ));
+            }
+            if ts > 0 {
+                payload["created_at_utc"] = json!(ts);
+            }
+        }
+        let resp = self
+            .call_with_timeout("seal_archive", payload, Duration::from_secs(DEFAULT_RPC_TIMEOUT_SEC))
+            .await?;
+        let device_id = resp
+            .get("device_id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| DeviceError::Protocol("seal_archive response missing device_id".into()))?
+            .to_string();
+        let alg_name = resp
+            .get("alg")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| DeviceError::Protocol("seal_archive response missing alg".into()))?
+            .to_string();
+        let public_key = resp
+            .get("public_key")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                DeviceError::Protocol("seal_archive response missing public_key".into())
+            })?
+            .to_string();
+        let signature = resp
+            .get("signature")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| DeviceError::Protocol("seal_archive response missing signature".into()))?
+            .to_string();
+        let seal_ts = resp
+            .get("created_at_utc")
+            .and_then(Value::as_i64)
+            .filter(|ts| *ts >= 0)
+            .ok_or_else(|| {
+                DeviceError::Protocol("seal_archive response missing created_at_utc".into())
+            })?;
+        if let Some(expected_ts) = created_at_utc.filter(|ts| *ts > 0) {
+            if seal_ts != expected_ts {
+                return Err(DeviceError::Verification(format!(
+                    "seal_archive returned timestamp {seal_ts}, expected {expected_ts}"
+                )));
+            }
+        }
+
+        let alg = crate::algorithms::SignatureAlgorithm::from_name(&alg_name).ok_or_else(|| {
+            DeviceError::Verification(format!("Unsupported device seal algorithm {alg_name:?}"))
+        })?;
+        let pk_raw = alg.decode_public_key_b64(&public_key).ok_or_else(|| {
+            DeviceError::Verification("Invalid device seal public_key length or encoding".into())
+        })?;
+        let derived_id = crate::algorithms::device_id_for_public_key(&pk_raw).ok_or_else(|| {
+            DeviceError::Verification("Failed to derive device_id from public_key".into())
+        })?;
+        if derived_id != device_id {
+            return Err(DeviceError::Verification(format!(
+                "seal_archive device_id {device_id} does not match public key ({derived_id})"
+            )));
+        }
+        let canonical = crate::archive_seals::canonical_payload(manifest_hash, seal_ts);
+        if !alg.verify_b64(&public_key, &canonical, &signature) {
+            return Err(DeviceError::Verification(
+                "seal_archive returned an invalid cryptographic signature".into(),
+            ));
+        }
+
+        Ok(crate::archive_seals::DeviceArchiveSeal {
+            alg: alg_name,
+            created_at_utc: seal_ts,
+            device_id,
+            public_key,
+            signature,
+            attestation_dac_der: None,
+            attestation_manufacturer_der: None,
+            attestation_intermediate_der: None,
+            attestation_root_fingerprint: None,
+        })
+    }
+
     pub async fn call(&self, key: &str, opts: Value) -> Result<Value, DeviceError> {
         self.call_with_timeout(key, opts, Duration::from_secs(self.command_timeout))
             .await
@@ -1334,6 +1441,134 @@ fn process_frame(
         };
         let _ = events.send(payload);
     }
+}
+
+/// Asks every eligible connected LukuID device to hardware-attest `manifest_raw`:
+/// 1. Originating devices (whose public key appears in `archive_device_pks`) are queried first.
+/// 2. Additional connected co-witness devices are included ONLY when they share the archive's
+///    `attestation_root_fingerprint` (preventing cross-PKI dev/prod leakage) and carry a DAC chain.
+/// 3. The first responding device establishes the trusted `created_at_utc`; remaining devices are
+///    queried in parallel with that shared timestamp (enforced within ±15 s on-device).
+/// 4. Co-witness devices attach their DAC chain so offline verifiers can authenticate them.
+pub async fn seal_archive_with_connected_devices(
+    manifest_raw: &[u8],
+    archive_root_fingerprint: Option<&str>,
+    archive_device_pks: &[String],
+    connected_devices: &[Arc<Device>],
+) -> Vec<crate::archive_seals::DeviceArchiveSeal> {
+    use futures::future::join_all;
+    use std::collections::HashSet;
+
+    if connected_devices.is_empty() {
+        return Vec::new();
+    }
+    let manifest_hash = crate::archive_seals::manifest_hash(manifest_raw);
+    let origin_pks: HashSet<&str> = archive_device_pks.iter().map(String::as_str).collect();
+    let expected_root = archive_root_fingerprint.map(|s| s.trim().to_ascii_lowercase());
+
+    let mut ordered: Vec<(Arc<Device>, bool)> = Vec::new();
+    let mut seen_ids: HashSet<String> = HashSet::new();
+
+    // Originating devices first.
+    for dev in connected_devices {
+        let is_origin = !dev.info.key.is_empty() && origin_pks.contains(dev.info.key.as_str());
+        if is_origin && seen_ids.insert(dev.info.id.clone()) {
+            ordered.push((dev.clone(), true));
+        }
+    }
+    // Same-root co-witness devices second (must have a DAC chain to be verifiable offline).
+    for dev in connected_devices {
+        if !seen_ids.contains(&dev.info.id) {
+            let has_dac = dev
+                .info
+                .attestation_dac_der
+                .as_deref()
+                .is_some_and(|s| !s.is_empty());
+            if !has_dac {
+                continue;
+            }
+            let same_root = match (&expected_root, dev.info.attestation_root_fingerprint.as_deref())
+            {
+                (Some(expected), Some(actual)) => actual.trim().to_ascii_lowercase() == *expected,
+                (None, _) => true,
+                (Some(_), None) => false,
+            };
+            if same_root && seen_ids.insert(dev.info.id.clone()) {
+                ordered.push((dev.clone(), false));
+            }
+        }
+    }
+
+    if ordered.is_empty() {
+        return Vec::new();
+    }
+
+    let attach_witness_dac =
+        |seal: &mut crate::archive_seals::DeviceArchiveSeal, dev: &Device, is_origin: bool| {
+            if !is_origin {
+                seal.attestation_dac_der = dev.info.attestation_dac_der.clone();
+                seal.attestation_manufacturer_der = dev.info.attestation_manufacturer_der.clone();
+                seal.attestation_intermediate_der = dev.info.attestation_intermediate_der.clone();
+                seal.attestation_root_fingerprint = dev.info.attestation_root_fingerprint.clone();
+            }
+        };
+
+    // Establish shared trusted timestamp from the first device that succeeds.
+    let mut results = Vec::new();
+    let mut shared_ts: Option<i64> = None;
+    let mut remaining_start = ordered.len();
+
+    for (idx, (dev, is_origin)) in ordered.iter().enumerate() {
+        match dev.seal_archive(&manifest_hash, None).await {
+            Ok(mut seal) => {
+                shared_ts = Some(seal.created_at_utc);
+                attach_witness_dac(&mut seal, dev, *is_origin);
+                results.push(seal);
+                remaining_start = idx + 1;
+                break;
+            }
+            Err(err) => {
+                log::warn!("Device {} skipped archive sealing: {err}", dev.info.id);
+            }
+        }
+    }
+
+    if let Some(ts) = shared_ts {
+        if remaining_start < ordered.len() {
+            let futs = ordered[remaining_start..].iter().map(|(dev, is_origin)| {
+                let dev = dev.clone();
+                let is_origin = *is_origin;
+                let hash = manifest_hash.clone();
+                async move {
+                    match dev.seal_archive(&hash, Some(ts)).await {
+                        Ok(mut seal) => {
+                            if !is_origin {
+                                seal.attestation_dac_der = dev.info.attestation_dac_der.clone();
+                                seal.attestation_manufacturer_der =
+                                    dev.info.attestation_manufacturer_der.clone();
+                                seal.attestation_intermediate_der =
+                                    dev.info.attestation_intermediate_der.clone();
+                                seal.attestation_root_fingerprint =
+                                    dev.info.attestation_root_fingerprint.clone();
+                            }
+                            Some(seal)
+                        }
+                        Err(err) => {
+                            log::warn!("Co-witness device {} skipped archive sealing: {err}", dev.info.id);
+                            None
+                        }
+                    }
+                }
+            });
+            for maybe_seal in join_all(futs).await {
+                if let Some(seal) = maybe_seal {
+                    results.push(seal);
+                }
+            }
+        }
+    }
+
+    results
 }
 
 #[cfg(test)]
