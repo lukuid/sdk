@@ -17,5 +17,42 @@
       "public_key_bytes": 2592,
       "signature_bytes": 4627
     }
+  ],
+  "seal_only_algorithms": [
+    {
+      "name": "SLH-DSA-SHA2-192f",
+      "standard": "FIPS 205 SLH-DSA-SHA2-192f, pure, empty context",
+      "family": "hash-pqc",
+      "oid": "2.16.840.1.101.3.4.3.23",
+      "public_key_bytes": 48,
+      "secret_key_bytes": 96,
+      "signature_bytes": 35664,
+      "seed_bytes": 72
+    },
+    {
+      "name": "SLH-DSA-SHAKE-128f",
+      "standard": "FIPS 205 SLH-DSA-SHAKE-128f, pure, empty context",
+      "family": "hash-pqc",
+      "oid": "2.16.840.1.101.3.4.3.27",
+      "public_key_bytes": 32,
+      "secret_key_bytes": 64,
+      "signature_bytes": 17088,
+      "seed_bytes": 48
+    },
+    {
+      "name": "ES384",
+      "standard": "FIPS 186-5 ECDSA P-384 with SHA-384 (uncompressed SEC1 public key, IEEE P1363 r||s signature)",
+      "family": "classical-ec",
+      "oid": "1.2.840.10045.4.3.3",
+      "public_key_bytes": 97,
+      "signature_bytes": 96
+    }
+  ],
+  "default_self_seal_algorithms": [
+    "ML-DSA-65",
+    "ML-DSA-87",
+    "SLH-DSA-SHA2-192f",
+    "SLH-DSA-SHAKE-128f",
+    "ES384"
   ]
 }

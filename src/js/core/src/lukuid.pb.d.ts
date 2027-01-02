@@ -1884,6 +1884,230 @@ export namespace lukuid {
         public static getTypeUrl(typeUrlPrefix?: string): string;
     }
 
+    /** Properties of a SealArchiveRequest. */
+    interface ISealArchiveRequest {
+
+        /** SealArchiveRequest manifestHash */
+        manifestHash?: (string|null);
+
+        /** SealArchiveRequest createdAtUtc */
+        createdAtUtc?: (number|Long|null);
+    }
+
+    /** Represents a SealArchiveRequest. */
+    class SealArchiveRequest implements ISealArchiveRequest {
+
+        /**
+         * Constructs a new SealArchiveRequest.
+         * @param [properties] Properties to set
+         */
+        constructor(properties?: lukuid.ISealArchiveRequest);
+
+        /** SealArchiveRequest manifestHash. */
+        public manifestHash: string;
+
+        /** SealArchiveRequest createdAtUtc. */
+        public createdAtUtc: (number|Long);
+
+        /**
+         * Creates a new SealArchiveRequest instance using the specified properties.
+         * @param [properties] Properties to set
+         * @returns SealArchiveRequest instance
+         */
+        public static create(properties?: lukuid.ISealArchiveRequest): lukuid.SealArchiveRequest;
+
+        /**
+         * Encodes the specified SealArchiveRequest message. Does not implicitly {@link lukuid.SealArchiveRequest.verify|verify} messages.
+         * @param message SealArchiveRequest message or plain object to encode
+         * @param [writer] Writer to encode to
+         * @returns Writer
+         */
+        public static encode(message: lukuid.ISealArchiveRequest, writer?: $protobuf.Writer): $protobuf.Writer;
+
+        /**
+         * Encodes the specified SealArchiveRequest message, length delimited. Does not implicitly {@link lukuid.SealArchiveRequest.verify|verify} messages.
+         * @param message SealArchiveRequest message or plain object to encode
+         * @param [writer] Writer to encode to
+         * @returns Writer
+         */
+        public static encodeDelimited(message: lukuid.ISealArchiveRequest, writer?: $protobuf.Writer): $protobuf.Writer;
+
+        /**
+         * Decodes a SealArchiveRequest message from the specified reader or buffer.
+         * @param reader Reader or buffer to decode from
+         * @param [length] Message length if known beforehand
+         * @returns SealArchiveRequest
+         * @throws {Error} If the payload is not a reader or valid buffer
+         * @throws {$protobuf.util.ProtocolError} If required fields are missing
+         */
+        public static decode(reader: ($protobuf.Reader|Uint8Array), length?: number): lukuid.SealArchiveRequest;
+
+        /**
+         * Decodes a SealArchiveRequest message from the specified reader or buffer, length delimited.
+         * @param reader Reader or buffer to decode from
+         * @returns SealArchiveRequest
+         * @throws {Error} If the payload is not a reader or valid buffer
+         * @throws {$protobuf.util.ProtocolError} If required fields are missing
+         */
+        public static decodeDelimited(reader: ($protobuf.Reader|Uint8Array)): lukuid.SealArchiveRequest;
+
+        /**
+         * Verifies a SealArchiveRequest message.
+         * @param message Plain object to verify
+         * @returns `null` if valid, otherwise the reason why it is not
+         */
+        public static verify(message: { [k: string]: any }): (string|null);
+
+        /**
+         * Creates a SealArchiveRequest message from a plain object. Also converts values to their respective internal types.
+         * @param object Plain object
+         * @returns SealArchiveRequest
+         */
+        public static fromObject(object: { [k: string]: any }): lukuid.SealArchiveRequest;
+
+        /**
+         * Creates a plain object from a SealArchiveRequest message. Also converts values to other types if specified.
+         * @param message SealArchiveRequest
+         * @param [options] Conversion options
+         * @returns Plain object
+         */
+        public static toObject(message: lukuid.SealArchiveRequest, options?: $protobuf.IConversionOptions): { [k: string]: any };
+
+        /**
+         * Converts this SealArchiveRequest to JSON.
+         * @returns JSON object
+         */
+        public toJSON(): { [k: string]: any };
+
+        /**
+         * Gets the default type url for SealArchiveRequest
+         * @param [typeUrlPrefix] your custom typeUrlPrefix(default "type.googleapis.com")
+         * @returns The default type url
+         */
+        public static getTypeUrl(typeUrlPrefix?: string): string;
+    }
+
+    /** Properties of a SealArchiveResponse. */
+    interface ISealArchiveResponse {
+
+        /** SealArchiveResponse deviceId */
+        deviceId?: (string|null);
+
+        /** SealArchiveResponse alg */
+        alg?: (string|null);
+
+        /** SealArchiveResponse publicKey */
+        publicKey?: (Uint8Array|null);
+
+        /** SealArchiveResponse signature */
+        signature?: (Uint8Array|null);
+
+        /** SealArchiveResponse createdAtUtc */
+        createdAtUtc?: (number|Long|null);
+    }
+
+    /** Represents a SealArchiveResponse. */
+    class SealArchiveResponse implements ISealArchiveResponse {
+
+        /**
+         * Constructs a new SealArchiveResponse.
+         * @param [properties] Properties to set
+         */
+        constructor(properties?: lukuid.ISealArchiveResponse);
+
+        /** SealArchiveResponse deviceId. */
+        public deviceId: string;
+
+        /** SealArchiveResponse alg. */
+        public alg: string;
+
+        /** SealArchiveResponse publicKey. */
+        public publicKey: Uint8Array;
+
+        /** SealArchiveResponse signature. */
+        public signature: Uint8Array;
+
+        /** SealArchiveResponse createdAtUtc. */
+        public createdAtUtc: (number|Long);
+
+        /**
+         * Creates a new SealArchiveResponse instance using the specified properties.
+         * @param [properties] Properties to set
+         * @returns SealArchiveResponse instance
+         */
+        public static create(properties?: lukuid.ISealArchiveResponse): lukuid.SealArchiveResponse;
+
+        /**
+         * Encodes the specified SealArchiveResponse message. Does not implicitly {@link lukuid.SealArchiveResponse.verify|verify} messages.
+         * @param message SealArchiveResponse message or plain object to encode
+         * @param [writer] Writer to encode to
+         * @returns Writer
+         */
+        public static encode(message: lukuid.ISealArchiveResponse, writer?: $protobuf.Writer): $protobuf.Writer;
+
+        /**
+         * Encodes the specified SealArchiveResponse message, length delimited. Does not implicitly {@link lukuid.SealArchiveResponse.verify|verify} messages.
+         * @param message SealArchiveResponse message or plain object to encode
+         * @param [writer] Writer to encode to
+         * @returns Writer
+         */
+        public static encodeDelimited(message: lukuid.ISealArchiveResponse, writer?: $protobuf.Writer): $protobuf.Writer;
+
+        /**
+         * Decodes a SealArchiveResponse message from the specified reader or buffer.
+         * @param reader Reader or buffer to decode from
+         * @param [length] Message length if known beforehand
+         * @returns SealArchiveResponse
+         * @throws {Error} If the payload is not a reader or valid buffer
+         * @throws {$protobuf.util.ProtocolError} If required fields are missing
+         */
+        public static decode(reader: ($protobuf.Reader|Uint8Array), length?: number): lukuid.SealArchiveResponse;
+
+        /**
+         * Decodes a SealArchiveResponse message from the specified reader or buffer, length delimited.
+         * @param reader Reader or buffer to decode from
+         * @returns SealArchiveResponse
+         * @throws {Error} If the payload is not a reader or valid buffer
+         * @throws {$protobuf.util.ProtocolError} If required fields are missing
+         */
+        public static decodeDelimited(reader: ($protobuf.Reader|Uint8Array)): lukuid.SealArchiveResponse;
+
+        /**
+         * Verifies a SealArchiveResponse message.
+         * @param message Plain object to verify
+         * @returns `null` if valid, otherwise the reason why it is not
+         */
+        public static verify(message: { [k: string]: any }): (string|null);
+
+        /**
+         * Creates a SealArchiveResponse message from a plain object. Also converts values to their respective internal types.
+         * @param object Plain object
+         * @returns SealArchiveResponse
+         */
+        public static fromObject(object: { [k: string]: any }): lukuid.SealArchiveResponse;
+
+        /**
+         * Creates a plain object from a SealArchiveResponse message. Also converts values to other types if specified.
+         * @param message SealArchiveResponse
+         * @param [options] Conversion options
+         * @returns Plain object
+         */
+        public static toObject(message: lukuid.SealArchiveResponse, options?: $protobuf.IConversionOptions): { [k: string]: any };
+
+        /**
+         * Converts this SealArchiveResponse to JSON.
+         * @returns JSON object
+         */
+        public toJSON(): { [k: string]: any };
+
+        /**
+         * Gets the default type url for SealArchiveResponse
+         * @param [typeUrlPrefix] your custom typeUrlPrefix(default "type.googleapis.com")
+         * @returns The default type url
+         */
+        public static getTypeUrl(typeUrlPrefix?: string): string;
+    }
+
     /** Properties of a GenerateHeartbeatRequest. */
     interface IGenerateHeartbeatRequest {
     }
@@ -3124,6 +3348,9 @@ export namespace lukuid {
 
         /** CommandRequest capture */
         capture?: (lukuid.ICaptureRequest|null);
+
+        /** CommandRequest sealArchive */
+        sealArchive?: (lukuid.ISealArchiveRequest|null);
     }
 
     /** Represents a CommandRequest. */
@@ -3192,8 +3419,11 @@ export namespace lukuid {
         /** CommandRequest capture. */
         public capture?: (lukuid.ICaptureRequest|null);
 
+        /** CommandRequest sealArchive. */
+        public sealArchive?: (lukuid.ISealArchiveRequest|null);
+
         /** CommandRequest payload. */
-        public payload?: ("fetch"|"get"|"attest"|"config"|"otaBegin"|"otaData"|"otaDataV2"|"setAttestation"|"setHeartbeat"|"configure"|"scanEnable"|"generateHeartbeat"|"telemetry"|"getCertificate"|"getChain"|"challenge"|"capture");
+        public payload?: ("fetch"|"get"|"attest"|"config"|"otaBegin"|"otaData"|"otaDataV2"|"setAttestation"|"setHeartbeat"|"configure"|"scanEnable"|"generateHeartbeat"|"telemetry"|"getCertificate"|"getChain"|"challenge"|"capture"|"sealArchive");
 
         /**
          * Creates a new CommandRequest instance using the specified properties.
@@ -7019,6 +7249,9 @@ export namespace lukuid {
         /** CommandResponse historicalExport */
         historicalExport?: (lukuid.IHistoricalExportResponse|null);
 
+        /** CommandResponse sealArchive */
+        sealArchive?: (lukuid.ISealArchiveResponse|null);
+
         /** CommandResponse signature */
         signature?: (Uint8Array|null);
 
@@ -7098,6 +7331,9 @@ export namespace lukuid {
         /** CommandResponse historicalExport. */
         public historicalExport?: (lukuid.IHistoricalExportResponse|null);
 
+        /** CommandResponse sealArchive. */
+        public sealArchive?: (lukuid.ISealArchiveResponse|null);
+
         /** CommandResponse signature. */
         public signature?: (Uint8Array|null);
 
@@ -7111,7 +7347,7 @@ export namespace lukuid {
         public frameSeq?: (number|null);
 
         /** CommandResponse payload. */
-        public payload?: ("deviceInfo"|"networkConfig"|"scanRecord"|"envRecord"|"fetchResponse"|"fullRecordResponse"|"recordBatches"|"heartbeatInit"|"statusResponse"|"telemetry"|"certificateResponse"|"chainResponse"|"historicalExport");
+        public payload?: ("deviceInfo"|"networkConfig"|"scanRecord"|"envRecord"|"fetchResponse"|"fullRecordResponse"|"recordBatches"|"heartbeatInit"|"statusResponse"|"telemetry"|"certificateResponse"|"chainResponse"|"historicalExport"|"sealArchive");
 
         /**
          * Creates a new CommandResponse instance using the specified properties.

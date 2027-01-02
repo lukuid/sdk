@@ -5228,6 +5228,579 @@ export const lukuid = $root.lukuid = (() => {
         return CaptureRequest;
     })();
 
+    lukuid.SealArchiveRequest = (function() {
+
+        /**
+         * Properties of a SealArchiveRequest.
+         * @memberof lukuid
+         * @interface ISealArchiveRequest
+         * @property {string|null} [manifestHash] SealArchiveRequest manifestHash
+         * @property {number|Long|null} [createdAtUtc] SealArchiveRequest createdAtUtc
+         */
+
+        /**
+         * Constructs a new SealArchiveRequest.
+         * @memberof lukuid
+         * @classdesc Represents a SealArchiveRequest.
+         * @implements ISealArchiveRequest
+         * @constructor
+         * @param {lukuid.ISealArchiveRequest=} [properties] Properties to set
+         */
+        function SealArchiveRequest(properties) {
+            if (properties)
+                for (let keys = Object.keys(properties), i = 0; i < keys.length; ++i)
+                    if (properties[keys[i]] != null)
+                        this[keys[i]] = properties[keys[i]];
+        }
+
+        /**
+         * SealArchiveRequest manifestHash.
+         * @member {string} manifestHash
+         * @memberof lukuid.SealArchiveRequest
+         * @instance
+         */
+        SealArchiveRequest.prototype.manifestHash = "";
+
+        /**
+         * SealArchiveRequest createdAtUtc.
+         * @member {number|Long} createdAtUtc
+         * @memberof lukuid.SealArchiveRequest
+         * @instance
+         */
+        SealArchiveRequest.prototype.createdAtUtc = $util.Long ? $util.Long.fromBits(0,0,false) : 0;
+
+        /**
+         * Creates a new SealArchiveRequest instance using the specified properties.
+         * @function create
+         * @memberof lukuid.SealArchiveRequest
+         * @static
+         * @param {lukuid.ISealArchiveRequest=} [properties] Properties to set
+         * @returns {lukuid.SealArchiveRequest} SealArchiveRequest instance
+         */
+        SealArchiveRequest.create = function create(properties) {
+            return new SealArchiveRequest(properties);
+        };
+
+        /**
+         * Encodes the specified SealArchiveRequest message. Does not implicitly {@link lukuid.SealArchiveRequest.verify|verify} messages.
+         * @function encode
+         * @memberof lukuid.SealArchiveRequest
+         * @static
+         * @param {lukuid.ISealArchiveRequest} message SealArchiveRequest message or plain object to encode
+         * @param {$protobuf.Writer} [writer] Writer to encode to
+         * @returns {$protobuf.Writer} Writer
+         */
+        SealArchiveRequest.encode = function encode(message, writer) {
+            if (!writer)
+                writer = $Writer.create();
+            if (message.manifestHash != null && Object.hasOwnProperty.call(message, "manifestHash"))
+                writer.uint32(/* id 1, wireType 2 =*/10).string(message.manifestHash);
+            if (message.createdAtUtc != null && Object.hasOwnProperty.call(message, "createdAtUtc"))
+                writer.uint32(/* id 2, wireType 0 =*/16).int64(message.createdAtUtc);
+            return writer;
+        };
+
+        /**
+         * Encodes the specified SealArchiveRequest message, length delimited. Does not implicitly {@link lukuid.SealArchiveRequest.verify|verify} messages.
+         * @function encodeDelimited
+         * @memberof lukuid.SealArchiveRequest
+         * @static
+         * @param {lukuid.ISealArchiveRequest} message SealArchiveRequest message or plain object to encode
+         * @param {$protobuf.Writer} [writer] Writer to encode to
+         * @returns {$protobuf.Writer} Writer
+         */
+        SealArchiveRequest.encodeDelimited = function encodeDelimited(message, writer) {
+            return this.encode(message, writer).ldelim();
+        };
+
+        /**
+         * Decodes a SealArchiveRequest message from the specified reader or buffer.
+         * @function decode
+         * @memberof lukuid.SealArchiveRequest
+         * @static
+         * @param {$protobuf.Reader|Uint8Array} reader Reader or buffer to decode from
+         * @param {number} [length] Message length if known beforehand
+         * @returns {lukuid.SealArchiveRequest} SealArchiveRequest
+         * @throws {Error} If the payload is not a reader or valid buffer
+         * @throws {$protobuf.util.ProtocolError} If required fields are missing
+         */
+        SealArchiveRequest.decode = function decode(reader, length, error) {
+            if (!(reader instanceof $Reader))
+                reader = $Reader.create(reader);
+            let end = length === undefined ? reader.len : reader.pos + length, message = new $root.lukuid.SealArchiveRequest();
+            while (reader.pos < end) {
+                let tag = reader.uint32();
+                if (tag === error)
+                    break;
+                switch (tag >>> 3) {
+                case 1: {
+                        message.manifestHash = reader.string();
+                        break;
+                    }
+                case 2: {
+                        message.createdAtUtc = reader.int64();
+                        break;
+                    }
+                default:
+                    reader.skipType(tag & 7);
+                    break;
+                }
+            }
+            return message;
+        };
+
+        /**
+         * Decodes a SealArchiveRequest message from the specified reader or buffer, length delimited.
+         * @function decodeDelimited
+         * @memberof lukuid.SealArchiveRequest
+         * @static
+         * @param {$protobuf.Reader|Uint8Array} reader Reader or buffer to decode from
+         * @returns {lukuid.SealArchiveRequest} SealArchiveRequest
+         * @throws {Error} If the payload is not a reader or valid buffer
+         * @throws {$protobuf.util.ProtocolError} If required fields are missing
+         */
+        SealArchiveRequest.decodeDelimited = function decodeDelimited(reader) {
+            if (!(reader instanceof $Reader))
+                reader = new $Reader(reader);
+            return this.decode(reader, reader.uint32());
+        };
+
+        /**
+         * Verifies a SealArchiveRequest message.
+         * @function verify
+         * @memberof lukuid.SealArchiveRequest
+         * @static
+         * @param {Object.<string,*>} message Plain object to verify
+         * @returns {string|null} `null` if valid, otherwise the reason why it is not
+         */
+        SealArchiveRequest.verify = function verify(message) {
+            if (typeof message !== "object" || message === null)
+                return "object expected";
+            if (message.manifestHash != null && message.hasOwnProperty("manifestHash"))
+                if (!$util.isString(message.manifestHash))
+                    return "manifestHash: string expected";
+            if (message.createdAtUtc != null && message.hasOwnProperty("createdAtUtc"))
+                if (!$util.isInteger(message.createdAtUtc) && !(message.createdAtUtc && $util.isInteger(message.createdAtUtc.low) && $util.isInteger(message.createdAtUtc.high)))
+                    return "createdAtUtc: integer|Long expected";
+            return null;
+        };
+
+        /**
+         * Creates a SealArchiveRequest message from a plain object. Also converts values to their respective internal types.
+         * @function fromObject
+         * @memberof lukuid.SealArchiveRequest
+         * @static
+         * @param {Object.<string,*>} object Plain object
+         * @returns {lukuid.SealArchiveRequest} SealArchiveRequest
+         */
+        SealArchiveRequest.fromObject = function fromObject(object) {
+            if (object instanceof $root.lukuid.SealArchiveRequest)
+                return object;
+            let message = new $root.lukuid.SealArchiveRequest();
+            if (object.manifestHash != null)
+                message.manifestHash = String(object.manifestHash);
+            if (object.createdAtUtc != null)
+                if ($util.Long)
+                    (message.createdAtUtc = $util.Long.fromValue(object.createdAtUtc)).unsigned = false;
+                else if (typeof object.createdAtUtc === "string")
+                    message.createdAtUtc = parseInt(object.createdAtUtc, 10);
+                else if (typeof object.createdAtUtc === "number")
+                    message.createdAtUtc = object.createdAtUtc;
+                else if (typeof object.createdAtUtc === "object")
+                    message.createdAtUtc = new $util.LongBits(object.createdAtUtc.low >>> 0, object.createdAtUtc.high >>> 0).toNumber();
+            return message;
+        };
+
+        /**
+         * Creates a plain object from a SealArchiveRequest message. Also converts values to other types if specified.
+         * @function toObject
+         * @memberof lukuid.SealArchiveRequest
+         * @static
+         * @param {lukuid.SealArchiveRequest} message SealArchiveRequest
+         * @param {$protobuf.IConversionOptions} [options] Conversion options
+         * @returns {Object.<string,*>} Plain object
+         */
+        SealArchiveRequest.toObject = function toObject(message, options) {
+            if (!options)
+                options = {};
+            let object = {};
+            if (options.defaults) {
+                object.manifestHash = "";
+                if ($util.Long) {
+                    let long = new $util.Long(0, 0, false);
+                    object.createdAtUtc = options.longs === String ? long.toString() : options.longs === Number ? long.toNumber() : long;
+                } else
+                    object.createdAtUtc = options.longs === String ? "0" : 0;
+            }
+            if (message.manifestHash != null && message.hasOwnProperty("manifestHash"))
+                object.manifestHash = message.manifestHash;
+            if (message.createdAtUtc != null && message.hasOwnProperty("createdAtUtc"))
+                if (typeof message.createdAtUtc === "number")
+                    object.createdAtUtc = options.longs === String ? String(message.createdAtUtc) : message.createdAtUtc;
+                else
+                    object.createdAtUtc = options.longs === String ? $util.Long.prototype.toString.call(message.createdAtUtc) : options.longs === Number ? new $util.LongBits(message.createdAtUtc.low >>> 0, message.createdAtUtc.high >>> 0).toNumber() : message.createdAtUtc;
+            return object;
+        };
+
+        /**
+         * Converts this SealArchiveRequest to JSON.
+         * @function toJSON
+         * @memberof lukuid.SealArchiveRequest
+         * @instance
+         * @returns {Object.<string,*>} JSON object
+         */
+        SealArchiveRequest.prototype.toJSON = function toJSON() {
+            return this.constructor.toObject(this, $protobuf.util.toJSONOptions);
+        };
+
+        /**
+         * Gets the default type url for SealArchiveRequest
+         * @function getTypeUrl
+         * @memberof lukuid.SealArchiveRequest
+         * @static
+         * @param {string} [typeUrlPrefix] your custom typeUrlPrefix(default "type.googleapis.com")
+         * @returns {string} The default type url
+         */
+        SealArchiveRequest.getTypeUrl = function getTypeUrl(typeUrlPrefix) {
+            if (typeUrlPrefix === undefined) {
+                typeUrlPrefix = "type.googleapis.com";
+            }
+            return typeUrlPrefix + "/lukuid.SealArchiveRequest";
+        };
+
+        return SealArchiveRequest;
+    })();
+
+    lukuid.SealArchiveResponse = (function() {
+
+        /**
+         * Properties of a SealArchiveResponse.
+         * @memberof lukuid
+         * @interface ISealArchiveResponse
+         * @property {string|null} [deviceId] SealArchiveResponse deviceId
+         * @property {string|null} [alg] SealArchiveResponse alg
+         * @property {Uint8Array|null} [publicKey] SealArchiveResponse publicKey
+         * @property {Uint8Array|null} [signature] SealArchiveResponse signature
+         * @property {number|Long|null} [createdAtUtc] SealArchiveResponse createdAtUtc
+         */
+
+        /**
+         * Constructs a new SealArchiveResponse.
+         * @memberof lukuid
+         * @classdesc Represents a SealArchiveResponse.
+         * @implements ISealArchiveResponse
+         * @constructor
+         * @param {lukuid.ISealArchiveResponse=} [properties] Properties to set
+         */
+        function SealArchiveResponse(properties) {
+            if (properties)
+                for (let keys = Object.keys(properties), i = 0; i < keys.length; ++i)
+                    if (properties[keys[i]] != null)
+                        this[keys[i]] = properties[keys[i]];
+        }
+
+        /**
+         * SealArchiveResponse deviceId.
+         * @member {string} deviceId
+         * @memberof lukuid.SealArchiveResponse
+         * @instance
+         */
+        SealArchiveResponse.prototype.deviceId = "";
+
+        /**
+         * SealArchiveResponse alg.
+         * @member {string} alg
+         * @memberof lukuid.SealArchiveResponse
+         * @instance
+         */
+        SealArchiveResponse.prototype.alg = "";
+
+        /**
+         * SealArchiveResponse publicKey.
+         * @member {Uint8Array} publicKey
+         * @memberof lukuid.SealArchiveResponse
+         * @instance
+         */
+        SealArchiveResponse.prototype.publicKey = $util.newBuffer([]);
+
+        /**
+         * SealArchiveResponse signature.
+         * @member {Uint8Array} signature
+         * @memberof lukuid.SealArchiveResponse
+         * @instance
+         */
+        SealArchiveResponse.prototype.signature = $util.newBuffer([]);
+
+        /**
+         * SealArchiveResponse createdAtUtc.
+         * @member {number|Long} createdAtUtc
+         * @memberof lukuid.SealArchiveResponse
+         * @instance
+         */
+        SealArchiveResponse.prototype.createdAtUtc = $util.Long ? $util.Long.fromBits(0,0,false) : 0;
+
+        /**
+         * Creates a new SealArchiveResponse instance using the specified properties.
+         * @function create
+         * @memberof lukuid.SealArchiveResponse
+         * @static
+         * @param {lukuid.ISealArchiveResponse=} [properties] Properties to set
+         * @returns {lukuid.SealArchiveResponse} SealArchiveResponse instance
+         */
+        SealArchiveResponse.create = function create(properties) {
+            return new SealArchiveResponse(properties);
+        };
+
+        /**
+         * Encodes the specified SealArchiveResponse message. Does not implicitly {@link lukuid.SealArchiveResponse.verify|verify} messages.
+         * @function encode
+         * @memberof lukuid.SealArchiveResponse
+         * @static
+         * @param {lukuid.ISealArchiveResponse} message SealArchiveResponse message or plain object to encode
+         * @param {$protobuf.Writer} [writer] Writer to encode to
+         * @returns {$protobuf.Writer} Writer
+         */
+        SealArchiveResponse.encode = function encode(message, writer) {
+            if (!writer)
+                writer = $Writer.create();
+            if (message.deviceId != null && Object.hasOwnProperty.call(message, "deviceId"))
+                writer.uint32(/* id 1, wireType 2 =*/10).string(message.deviceId);
+            if (message.alg != null && Object.hasOwnProperty.call(message, "alg"))
+                writer.uint32(/* id 2, wireType 2 =*/18).string(message.alg);
+            if (message.publicKey != null && Object.hasOwnProperty.call(message, "publicKey"))
+                writer.uint32(/* id 3, wireType 2 =*/26).bytes(message.publicKey);
+            if (message.signature != null && Object.hasOwnProperty.call(message, "signature"))
+                writer.uint32(/* id 4, wireType 2 =*/34).bytes(message.signature);
+            if (message.createdAtUtc != null && Object.hasOwnProperty.call(message, "createdAtUtc"))
+                writer.uint32(/* id 5, wireType 0 =*/40).int64(message.createdAtUtc);
+            return writer;
+        };
+
+        /**
+         * Encodes the specified SealArchiveResponse message, length delimited. Does not implicitly {@link lukuid.SealArchiveResponse.verify|verify} messages.
+         * @function encodeDelimited
+         * @memberof lukuid.SealArchiveResponse
+         * @static
+         * @param {lukuid.ISealArchiveResponse} message SealArchiveResponse message or plain object to encode
+         * @param {$protobuf.Writer} [writer] Writer to encode to
+         * @returns {$protobuf.Writer} Writer
+         */
+        SealArchiveResponse.encodeDelimited = function encodeDelimited(message, writer) {
+            return this.encode(message, writer).ldelim();
+        };
+
+        /**
+         * Decodes a SealArchiveResponse message from the specified reader or buffer.
+         * @function decode
+         * @memberof lukuid.SealArchiveResponse
+         * @static
+         * @param {$protobuf.Reader|Uint8Array} reader Reader or buffer to decode from
+         * @param {number} [length] Message length if known beforehand
+         * @returns {lukuid.SealArchiveResponse} SealArchiveResponse
+         * @throws {Error} If the payload is not a reader or valid buffer
+         * @throws {$protobuf.util.ProtocolError} If required fields are missing
+         */
+        SealArchiveResponse.decode = function decode(reader, length, error) {
+            if (!(reader instanceof $Reader))
+                reader = $Reader.create(reader);
+            let end = length === undefined ? reader.len : reader.pos + length, message = new $root.lukuid.SealArchiveResponse();
+            while (reader.pos < end) {
+                let tag = reader.uint32();
+                if (tag === error)
+                    break;
+                switch (tag >>> 3) {
+                case 1: {
+                        message.deviceId = reader.string();
+                        break;
+                    }
+                case 2: {
+                        message.alg = reader.string();
+                        break;
+                    }
+                case 3: {
+                        message.publicKey = reader.bytes();
+                        break;
+                    }
+                case 4: {
+                        message.signature = reader.bytes();
+                        break;
+                    }
+                case 5: {
+                        message.createdAtUtc = reader.int64();
+                        break;
+                    }
+                default:
+                    reader.skipType(tag & 7);
+                    break;
+                }
+            }
+            return message;
+        };
+
+        /**
+         * Decodes a SealArchiveResponse message from the specified reader or buffer, length delimited.
+         * @function decodeDelimited
+         * @memberof lukuid.SealArchiveResponse
+         * @static
+         * @param {$protobuf.Reader|Uint8Array} reader Reader or buffer to decode from
+         * @returns {lukuid.SealArchiveResponse} SealArchiveResponse
+         * @throws {Error} If the payload is not a reader or valid buffer
+         * @throws {$protobuf.util.ProtocolError} If required fields are missing
+         */
+        SealArchiveResponse.decodeDelimited = function decodeDelimited(reader) {
+            if (!(reader instanceof $Reader))
+                reader = new $Reader(reader);
+            return this.decode(reader, reader.uint32());
+        };
+
+        /**
+         * Verifies a SealArchiveResponse message.
+         * @function verify
+         * @memberof lukuid.SealArchiveResponse
+         * @static
+         * @param {Object.<string,*>} message Plain object to verify
+         * @returns {string|null} `null` if valid, otherwise the reason why it is not
+         */
+        SealArchiveResponse.verify = function verify(message) {
+            if (typeof message !== "object" || message === null)
+                return "object expected";
+            if (message.deviceId != null && message.hasOwnProperty("deviceId"))
+                if (!$util.isString(message.deviceId))
+                    return "deviceId: string expected";
+            if (message.alg != null && message.hasOwnProperty("alg"))
+                if (!$util.isString(message.alg))
+                    return "alg: string expected";
+            if (message.publicKey != null && message.hasOwnProperty("publicKey"))
+                if (!(message.publicKey && typeof message.publicKey.length === "number" || $util.isString(message.publicKey)))
+                    return "publicKey: buffer expected";
+            if (message.signature != null && message.hasOwnProperty("signature"))
+                if (!(message.signature && typeof message.signature.length === "number" || $util.isString(message.signature)))
+                    return "signature: buffer expected";
+            if (message.createdAtUtc != null && message.hasOwnProperty("createdAtUtc"))
+                if (!$util.isInteger(message.createdAtUtc) && !(message.createdAtUtc && $util.isInteger(message.createdAtUtc.low) && $util.isInteger(message.createdAtUtc.high)))
+                    return "createdAtUtc: integer|Long expected";
+            return null;
+        };
+
+        /**
+         * Creates a SealArchiveResponse message from a plain object. Also converts values to their respective internal types.
+         * @function fromObject
+         * @memberof lukuid.SealArchiveResponse
+         * @static
+         * @param {Object.<string,*>} object Plain object
+         * @returns {lukuid.SealArchiveResponse} SealArchiveResponse
+         */
+        SealArchiveResponse.fromObject = function fromObject(object) {
+            if (object instanceof $root.lukuid.SealArchiveResponse)
+                return object;
+            let message = new $root.lukuid.SealArchiveResponse();
+            if (object.deviceId != null)
+                message.deviceId = String(object.deviceId);
+            if (object.alg != null)
+                message.alg = String(object.alg);
+            if (object.publicKey != null)
+                if (typeof object.publicKey === "string")
+                    $util.base64.decode(object.publicKey, message.publicKey = $util.newBuffer($util.base64.length(object.publicKey)), 0);
+                else if (object.publicKey.length >= 0)
+                    message.publicKey = object.publicKey;
+            if (object.signature != null)
+                if (typeof object.signature === "string")
+                    $util.base64.decode(object.signature, message.signature = $util.newBuffer($util.base64.length(object.signature)), 0);
+                else if (object.signature.length >= 0)
+                    message.signature = object.signature;
+            if (object.createdAtUtc != null)
+                if ($util.Long)
+                    (message.createdAtUtc = $util.Long.fromValue(object.createdAtUtc)).unsigned = false;
+                else if (typeof object.createdAtUtc === "string")
+                    message.createdAtUtc = parseInt(object.createdAtUtc, 10);
+                else if (typeof object.createdAtUtc === "number")
+                    message.createdAtUtc = object.createdAtUtc;
+                else if (typeof object.createdAtUtc === "object")
+                    message.createdAtUtc = new $util.LongBits(object.createdAtUtc.low >>> 0, object.createdAtUtc.high >>> 0).toNumber();
+            return message;
+        };
+
+        /**
+         * Creates a plain object from a SealArchiveResponse message. Also converts values to other types if specified.
+         * @function toObject
+         * @memberof lukuid.SealArchiveResponse
+         * @static
+         * @param {lukuid.SealArchiveResponse} message SealArchiveResponse
+         * @param {$protobuf.IConversionOptions} [options] Conversion options
+         * @returns {Object.<string,*>} Plain object
+         */
+        SealArchiveResponse.toObject = function toObject(message, options) {
+            if (!options)
+                options = {};
+            let object = {};
+            if (options.defaults) {
+                object.deviceId = "";
+                object.alg = "";
+                if (options.bytes === String)
+                    object.publicKey = "";
+                else {
+                    object.publicKey = [];
+                    if (options.bytes !== Array)
+                        object.publicKey = $util.newBuffer(object.publicKey);
+                }
+                if (options.bytes === String)
+                    object.signature = "";
+                else {
+                    object.signature = [];
+                    if (options.bytes !== Array)
+                        object.signature = $util.newBuffer(object.signature);
+                }
+                if ($util.Long) {
+                    let long = new $util.Long(0, 0, false);
+                    object.createdAtUtc = options.longs === String ? long.toString() : options.longs === Number ? long.toNumber() : long;
+                } else
+                    object.createdAtUtc = options.longs === String ? "0" : 0;
+            }
+            if (message.deviceId != null && message.hasOwnProperty("deviceId"))
+                object.deviceId = message.deviceId;
+            if (message.alg != null && message.hasOwnProperty("alg"))
+                object.alg = message.alg;
+            if (message.publicKey != null && message.hasOwnProperty("publicKey"))
+                object.publicKey = options.bytes === String ? $util.base64.encode(message.publicKey, 0, message.publicKey.length) : options.bytes === Array ? Array.prototype.slice.call(message.publicKey) : message.publicKey;
+            if (message.signature != null && message.hasOwnProperty("signature"))
+                object.signature = options.bytes === String ? $util.base64.encode(message.signature, 0, message.signature.length) : options.bytes === Array ? Array.prototype.slice.call(message.signature) : message.signature;
+            if (message.createdAtUtc != null && message.hasOwnProperty("createdAtUtc"))
+                if (typeof message.createdAtUtc === "number")
+                    object.createdAtUtc = options.longs === String ? String(message.createdAtUtc) : message.createdAtUtc;
+                else
+                    object.createdAtUtc = options.longs === String ? $util.Long.prototype.toString.call(message.createdAtUtc) : options.longs === Number ? new $util.LongBits(message.createdAtUtc.low >>> 0, message.createdAtUtc.high >>> 0).toNumber() : message.createdAtUtc;
+            return object;
+        };
+
+        /**
+         * Converts this SealArchiveResponse to JSON.
+         * @function toJSON
+         * @memberof lukuid.SealArchiveResponse
+         * @instance
+         * @returns {Object.<string,*>} JSON object
+         */
+        SealArchiveResponse.prototype.toJSON = function toJSON() {
+            return this.constructor.toObject(this, $protobuf.util.toJSONOptions);
+        };
+
+        /**
+         * Gets the default type url for SealArchiveResponse
+         * @function getTypeUrl
+         * @memberof lukuid.SealArchiveResponse
+         * @static
+         * @param {string} [typeUrlPrefix] your custom typeUrlPrefix(default "type.googleapis.com")
+         * @returns {string} The default type url
+         */
+        SealArchiveResponse.getTypeUrl = function getTypeUrl(typeUrlPrefix) {
+            if (typeUrlPrefix === undefined) {
+                typeUrlPrefix = "type.googleapis.com";
+            }
+            return typeUrlPrefix + "/lukuid.SealArchiveResponse";
+        };
+
+        return SealArchiveResponse;
+    })();
+
     lukuid.GenerateHeartbeatRequest = (function() {
 
         /**
@@ -8144,6 +8717,7 @@ export const lukuid = $root.lukuid = (() => {
          * @property {lukuid.IGetChainRequest|null} [getChain] CommandRequest getChain
          * @property {lukuid.IChallengeRequest|null} [challenge] CommandRequest challenge
          * @property {lukuid.ICaptureRequest|null} [capture] CommandRequest capture
+         * @property {lukuid.ISealArchiveRequest|null} [sealArchive] CommandRequest sealArchive
          */
 
         /**
@@ -8313,17 +8887,25 @@ export const lukuid = $root.lukuid = (() => {
          */
         CommandRequest.prototype.capture = null;
 
+        /**
+         * CommandRequest sealArchive.
+         * @member {lukuid.ISealArchiveRequest|null|undefined} sealArchive
+         * @memberof lukuid.CommandRequest
+         * @instance
+         */
+        CommandRequest.prototype.sealArchive = null;
+
         // OneOf field names bound to virtual getters and setters
         let $oneOfFields;
 
         /**
          * CommandRequest payload.
-         * @member {"fetch"|"get"|"attest"|"config"|"otaBegin"|"otaData"|"otaDataV2"|"setAttestation"|"setHeartbeat"|"configure"|"scanEnable"|"generateHeartbeat"|"telemetry"|"getCertificate"|"getChain"|"challenge"|"capture"|undefined} payload
+         * @member {"fetch"|"get"|"attest"|"config"|"otaBegin"|"otaData"|"otaDataV2"|"setAttestation"|"setHeartbeat"|"configure"|"scanEnable"|"generateHeartbeat"|"telemetry"|"getCertificate"|"getChain"|"challenge"|"capture"|"sealArchive"|undefined} payload
          * @memberof lukuid.CommandRequest
          * @instance
          */
         Object.defineProperty(CommandRequest.prototype, "payload", {
-            get: $util.oneOfGetter($oneOfFields = ["fetch", "get", "attest", "config", "otaBegin", "otaData", "otaDataV2", "setAttestation", "setHeartbeat", "configure", "scanEnable", "generateHeartbeat", "telemetry", "getCertificate", "getChain", "challenge", "capture"]),
+            get: $util.oneOfGetter($oneOfFields = ["fetch", "get", "attest", "config", "otaBegin", "otaData", "otaDataV2", "setAttestation", "setHeartbeat", "configure", "scanEnable", "generateHeartbeat", "telemetry", "getCertificate", "getChain", "challenge", "capture", "sealArchive"]),
             set: $util.oneOfSetter($oneOfFields)
         });
 
@@ -8389,6 +8971,8 @@ export const lukuid = $root.lukuid = (() => {
                 $root.lukuid.ChallengeRequest.encode(message.challenge, writer.uint32(/* id 19, wireType 2 =*/154).fork()).ldelim();
             if (message.capture != null && Object.hasOwnProperty.call(message, "capture"))
                 $root.lukuid.CaptureRequest.encode(message.capture, writer.uint32(/* id 20, wireType 2 =*/162).fork()).ldelim();
+            if (message.sealArchive != null && Object.hasOwnProperty.call(message, "sealArchive"))
+                $root.lukuid.SealArchiveRequest.encode(message.sealArchive, writer.uint32(/* id 21, wireType 2 =*/170).fork()).ldelim();
             return writer;
         };
 
@@ -8499,6 +9083,10 @@ export const lukuid = $root.lukuid = (() => {
                     }
                 case 20: {
                         message.capture = $root.lukuid.CaptureRequest.decode(reader, reader.uint32());
+                        break;
+                    }
+                case 21: {
+                        message.sealArchive = $root.lukuid.SealArchiveRequest.decode(reader, reader.uint32());
                         break;
                     }
                 default:
@@ -8711,6 +9299,16 @@ export const lukuid = $root.lukuid = (() => {
                         return "capture." + error;
                 }
             }
+            if (message.sealArchive != null && message.hasOwnProperty("sealArchive")) {
+                if (properties.payload === 1)
+                    return "payload: multiple values";
+                properties.payload = 1;
+                {
+                    let error = $root.lukuid.SealArchiveRequest.verify(message.sealArchive);
+                    if (error)
+                        return "sealArchive." + error;
+                }
+            }
             return null;
         };
 
@@ -8814,6 +9412,11 @@ export const lukuid = $root.lukuid = (() => {
                 if (typeof object.capture !== "object")
                     throw TypeError(".lukuid.CommandRequest.capture: object expected");
                 message.capture = $root.lukuid.CaptureRequest.fromObject(object.capture);
+            }
+            if (object.sealArchive != null) {
+                if (typeof object.sealArchive !== "object")
+                    throw TypeError(".lukuid.CommandRequest.sealArchive: object expected");
+                message.sealArchive = $root.lukuid.SealArchiveRequest.fromObject(object.sealArchive);
             }
             return message;
         };
@@ -8923,6 +9526,11 @@ export const lukuid = $root.lukuid = (() => {
                 object.capture = $root.lukuid.CaptureRequest.toObject(message.capture, options);
                 if (options.oneofs)
                     object.payload = "capture";
+            }
+            if (message.sealArchive != null && message.hasOwnProperty("sealArchive")) {
+                object.sealArchive = $root.lukuid.SealArchiveRequest.toObject(message.sealArchive, options);
+                if (options.oneofs)
+                    object.payload = "sealArchive";
             }
             return object;
         };
@@ -20535,6 +21143,7 @@ export const lukuid = $root.lukuid = (() => {
          * @property {lukuid.IGetCertificateResponse|null} [certificateResponse] CommandResponse certificateResponse
          * @property {lukuid.IGetChainResponse|null} [chainResponse] CommandResponse chainResponse
          * @property {lukuid.IHistoricalExportResponse|null} [historicalExport] CommandResponse historicalExport
+         * @property {lukuid.ISealArchiveResponse|null} [sealArchive] CommandResponse sealArchive
          * @property {Uint8Array|null} [signature] CommandResponse signature
          * @property {Uint8Array|null} [key] CommandResponse key
          * @property {boolean|null} [hasMore] CommandResponse hasMore
@@ -20709,6 +21318,14 @@ export const lukuid = $root.lukuid = (() => {
         CommandResponse.prototype.historicalExport = null;
 
         /**
+         * CommandResponse sealArchive.
+         * @member {lukuid.ISealArchiveResponse|null|undefined} sealArchive
+         * @memberof lukuid.CommandResponse
+         * @instance
+         */
+        CommandResponse.prototype.sealArchive = null;
+
+        /**
          * CommandResponse signature.
          * @member {Uint8Array|null|undefined} signature
          * @memberof lukuid.CommandResponse
@@ -20745,12 +21362,12 @@ export const lukuid = $root.lukuid = (() => {
 
         /**
          * CommandResponse payload.
-         * @member {"deviceInfo"|"networkConfig"|"scanRecord"|"envRecord"|"fetchResponse"|"fullRecordResponse"|"recordBatches"|"heartbeatInit"|"statusResponse"|"telemetry"|"certificateResponse"|"chainResponse"|"historicalExport"|undefined} payload
+         * @member {"deviceInfo"|"networkConfig"|"scanRecord"|"envRecord"|"fetchResponse"|"fullRecordResponse"|"recordBatches"|"heartbeatInit"|"statusResponse"|"telemetry"|"certificateResponse"|"chainResponse"|"historicalExport"|"sealArchive"|undefined} payload
          * @memberof lukuid.CommandResponse
          * @instance
          */
         Object.defineProperty(CommandResponse.prototype, "payload", {
-            get: $util.oneOfGetter($oneOfFields = ["deviceInfo", "networkConfig", "scanRecord", "envRecord", "fetchResponse", "fullRecordResponse", "recordBatches", "heartbeatInit", "statusResponse", "telemetry", "certificateResponse", "chainResponse", "historicalExport"]),
+            get: $util.oneOfGetter($oneOfFields = ["deviceInfo", "networkConfig", "scanRecord", "envRecord", "fetchResponse", "fullRecordResponse", "recordBatches", "heartbeatInit", "statusResponse", "telemetry", "certificateResponse", "chainResponse", "historicalExport", "sealArchive"]),
             set: $util.oneOfSetter($oneOfFields)
         });
 
@@ -20848,6 +21465,8 @@ export const lukuid = $root.lukuid = (() => {
                 writer.uint32(/* id 22, wireType 2 =*/178).string(message.requestId);
             if (message.frameSeq != null && Object.hasOwnProperty.call(message, "frameSeq"))
                 writer.uint32(/* id 23, wireType 0 =*/184).uint32(message.frameSeq);
+            if (message.sealArchive != null && Object.hasOwnProperty.call(message, "sealArchive"))
+                $root.lukuid.SealArchiveResponse.encode(message.sealArchive, writer.uint32(/* id 24, wireType 2 =*/194).fork()).ldelim();
             return writer;
         };
 
@@ -20958,6 +21577,10 @@ export const lukuid = $root.lukuid = (() => {
                     }
                 case 20: {
                         message.historicalExport = $root.lukuid.HistoricalExportResponse.decode(reader, reader.uint32());
+                        break;
+                    }
+                case 24: {
+                        message.sealArchive = $root.lukuid.SealArchiveResponse.decode(reader, reader.uint32());
                         break;
                     }
                 case 12: {
@@ -21165,6 +21788,16 @@ export const lukuid = $root.lukuid = (() => {
                         return "historicalExport." + error;
                 }
             }
+            if (message.sealArchive != null && message.hasOwnProperty("sealArchive")) {
+                if (properties.payload === 1)
+                    return "payload: multiple values";
+                properties.payload = 1;
+                {
+                    let error = $root.lukuid.SealArchiveResponse.verify(message.sealArchive);
+                    if (error)
+                        return "sealArchive." + error;
+                }
+            }
             if (message.signature != null && message.hasOwnProperty("signature")) {
                 properties._signature = 1;
                 if (!(message.signature && typeof message.signature.length === "number" || $util.isString(message.signature)))
@@ -21298,6 +21931,11 @@ export const lukuid = $root.lukuid = (() => {
                 if (typeof object.historicalExport !== "object")
                     throw TypeError(".lukuid.CommandResponse.historicalExport: object expected");
                 message.historicalExport = $root.lukuid.HistoricalExportResponse.fromObject(object.historicalExport);
+            }
+            if (object.sealArchive != null) {
+                if (typeof object.sealArchive !== "object")
+                    throw TypeError(".lukuid.CommandResponse.sealArchive: object expected");
+                message.sealArchive = $root.lukuid.SealArchiveResponse.fromObject(object.sealArchive);
             }
             if (object.signature != null)
                 if (typeof object.signature === "string")
@@ -21433,6 +22071,11 @@ export const lukuid = $root.lukuid = (() => {
                 object.frameSeq = message.frameSeq;
                 if (options.oneofs)
                     object._frameSeq = "frameSeq";
+            }
+            if (message.sealArchive != null && message.hasOwnProperty("sealArchive")) {
+                object.sealArchive = $root.lukuid.SealArchiveResponse.toObject(message.sealArchive, options);
+                if (options.oneofs)
+                    object.payload = "sealArchive";
             }
             return object;
         };

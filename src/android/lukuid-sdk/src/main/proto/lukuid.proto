@@ -173,6 +173,26 @@ message CaptureRequest {
   string token = 1;
 }
 
+// Signs an archive's manifest.json SHA-256 hash using the device's hardware
+// identity key over the domain-separated LUKUID-ARCHIVE-SEAL-V1 canonical payload.
+// Requires trusted time on the device; never advances ctr or native chain state.
+message SealArchiveRequest {
+  // Exact 64 lowercase hexadecimal SHA-256 digest of manifest.json.
+  string manifest_hash = 1;
+  // Optional shared seal timestamp (Unix UTC seconds). 0 uses the device's trusted
+  // clock; non-zero must be within +/- 15 seconds of the device's trusted clock so
+  // multiple connected devices can co-sign identical canonical bytes without backdating.
+  int64 created_at_utc = 2;
+}
+
+message SealArchiveResponse {
+  string device_id = 1;
+  string alg = 2;
+  bytes public_key = 3;
+  bytes signature = 4;
+  int64 created_at_utc = 5;
+}
+
 message GenerateHeartbeatRequest {}
 
 message TelemetryRequest {}
@@ -260,6 +280,7 @@ message CommandRequest {
     GetChainRequest get_chain = 16;
     ChallengeRequest challenge = 19;
     CaptureRequest capture = 20;
+    SealArchiveRequest seal_archive = 21;
   }
 }
 
@@ -657,6 +678,7 @@ message CommandResponse {
     GetCertificateResponse certificate_response = 19;
     GetChainResponse chain_response = 21;
     HistoricalExportResponse historical_export = 20;
+    SealArchiveResponse seal_archive = 24;
   }
 
   optional bytes signature = 12;
