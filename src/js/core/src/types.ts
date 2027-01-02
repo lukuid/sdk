@@ -117,6 +117,12 @@ export interface Device {
    * signature); rejects with `RECORD_TOO_OLD` when it is older than `maxAgeSeconds`.
    */
   getRecord(id: string, options?: { maxAgeSeconds?: number }): Promise<import('./capture.js').CaptureResult>;
+  /**
+   * Requests this connected hardware device to sign an archive's SHA-256 `manifestHash`
+   * (64 lowercase hex chars) over `LUKUID-ARCHIVE-SEAL-V1`. Fails closed when the device
+   * lacks trusted time, exceeds +/-15 s skew, or returns an invalid signature.
+   */
+  sealArchive(manifestHash: string, createdAtUtc?: number): Promise<import('./archiveSeals.js').DeviceArchiveSeal>;
 }
 
 import type { RevocationManager } from './revocation.js';

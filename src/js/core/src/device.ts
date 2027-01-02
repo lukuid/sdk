@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-import { LEGACY_UNDECLARED_DEVICE_ALG } from './algorithms.js';
+import { LEGACY_UNDECLARED_DEVICE_ALG, signatureAlgorithm } from './algorithms.js';
+import { archiveSealManifestHash, archiveSealPayload, type DeviceArchiveSeal } from './archiveSeals.js';
+import { decodeBase64Strict, verifySignature } from './mldsa.js';
 import { encodeFrame, LukuDecoder, encodeBase64 } from './codec.js';
 import { TinyEventEmitter } from './events.js';
 import type { DeviceAttestationInputs } from './attestation.js';
@@ -359,6 +361,54 @@ class LukuidDevice implements Device {
       this.emitter.emit('capture', { state: 'failed', error });
       throw error;
     }
+  }
+
+  async sealArchive(manifestHash: string, createdAtUtc?: number): Promise<DeviceArchiveSeal> {
+    if (!/^[0-9a-f]{64}$/.test(manifestHash)) {
+      throw new DeviceCommandError('INVALID_ARG', 'manifest_hash must be 64 lowercase hexadecimal characters');
+    }
+    const payload: Record<string, unknown> = { manifest_hash: manifestHash };
+    if (createdAtUtc !== undefined) {
+      if (!Number.isSafeInteger(createdAtUtc) || createdAtUtc < 0) {
+        throw new DeviceCommandError('INVALID_ARG', 'created_at_utc must be a non-negative integer');
+      }
+      if (createdAtUtc > 0) payload.created_at_utc = createdAtUtc;
+    }
+    const reply = await this.callWithTimeout('seal_archive', payload, Math.min(this.commandTimeoutMs, 5000)) as Record<string, unknown>;
+    const deviceId = typeof reply?.device_id === 'string' ? reply.device_id : '';
+    const algName = typeof reply?.alg === 'string' ? reply.alg : '';
+    const publicKey = typeof reply?.public_key === 'string' ? reply.public_key : '';
+    const signature = typeof reply?.signature === 'string' ? reply.signature : '';
+    const sealTs = typeof reply?.created_at_utc === 'number' ? reply.created_at_utc : -1;
+    if (!deviceId || !algName || !publicKey || !signature || !Number.isSafeInteger(sealTs) || sealTs < 0) {
+      throw new DeviceCommandError('PROTOCOL_ERROR', 'seal_archive reply is missing required fields');
+    }
+    if (createdAtUtc !== undefined && createdAtUtc > 0 && sealTs !== createdAtUtc) {
+      throw new DeviceCommandError('VERIFICATION_FAILED', `seal_archive returned timestamp ${sealTs}, expected ${createdAtUtc}`);
+    }
+    const alg = signatureAlgorithm(algName);
+    if (!alg) {
+      throw new DeviceCommandError('VERIFICATION_FAILED', `Unsupported device seal algorithm ${algName}`);
+    }
+    const rawPk = decodeBase64Strict(publicKey);
+    if (!rawPk || rawPk.length !== alg.publicKeyBytes) {
+      throw new DeviceCommandError('VERIFICATION_FAILED', 'Invalid device seal public_key');
+    }
+    const derivedId = Array.from(rawPk.subarray(0, 4), (b) => b.toString(16).padStart(2, '0')).join('').toUpperCase();
+    if (derivedId !== deviceId) {
+      throw new DeviceCommandError('VERIFICATION_FAILED', `seal_archive device_id ${deviceId} does not match public key (${derivedId})`);
+    }
+    const canonical = archiveSealPayload(manifestHash, sealTs);
+    if (!verifySignature(alg, publicKey, signature, canonical)) {
+      throw new DeviceCommandError('VERIFICATION_FAILED', 'seal_archive returned an invalid cryptographic signature');
+    }
+    return {
+      alg: algName,
+      created_at_utc: sealTs,
+      device_id: deviceId,
+      public_key: publicKey,
+      signature
+    };
   }
 
   private async fetchStatus(): Promise<DeviceInfo> {
@@ -907,4 +957,89 @@ function serializeError(error: unknown): Record<string, unknown> {
 interface NormalizedInfo {
   info: DeviceInfo;
   attestation?: DeviceAttestationInputs;
+}
+
+/**
+ * Asks every eligible connected LukuID device to hardware-attest `manifestRaw`:
+ * originating devices first, then same-root co-witnesses (attaching witness DAC chains).
+ */
+export async function sealArchiveWithConnectedDevices(
+  manifestRaw: string,
+  archiveRootFingerprint: string | undefined,
+  archiveDevicePublicKeys: readonly string[],
+  connectedDevices: readonly Device[]
+): Promise<DeviceArchiveSeal[]> {
+  if (connectedDevices.length === 0) return [];
+  const manifestHash = await archiveSealManifestHash(manifestRaw);
+  const originPks = new Set(archiveDevicePublicKeys.filter((pk) => pk.length > 0));
+  const expectedRoot = archiveRootFingerprint?.trim().toLowerCase() || undefined;
+
+  const ordered: Array<{ device: Device; isOrigin: boolean }> = [];
+  const seenIds = new Set<string>();
+
+  for (const dev of connectedDevices) {
+    const isOrigin = !!dev.info.key && originPks.has(dev.info.key);
+    if (isOrigin && !seenIds.has(dev.info.id)) {
+      seenIds.add(dev.info.id);
+      ordered.push({ device: dev, isOrigin: true });
+    }
+  }
+  for (const dev of connectedDevices) {
+    if (seenIds.has(dev.info.id)) continue;
+    const infoRec = dev.info as unknown as Record<string, unknown>;
+    const hasDac = typeof infoRec.attestation_dac_der === 'string' && infoRec.attestation_dac_der.length > 0;
+    if (!hasDac) continue;
+    const devRoot = typeof infoRec.attestation_root_fingerprint === 'string'
+      ? infoRec.attestation_root_fingerprint.trim().toLowerCase()
+      : undefined;
+    const sameRoot = !expectedRoot || (!!devRoot && devRoot === expectedRoot);
+    if (sameRoot) {
+      seenIds.add(dev.info.id);
+      ordered.push({ device: dev, isOrigin: false });
+    }
+  }
+  if (ordered.length === 0) return [];
+
+  const attachWitnessDac = (seal: DeviceArchiveSeal, dev: Device, isOrigin: boolean): DeviceArchiveSeal => {
+    if (isOrigin) return seal;
+    const infoRec = dev.info as unknown as Record<string, unknown>;
+    return {
+      ...seal,
+      attestation_dac_der: typeof infoRec.attestation_dac_der === 'string' ? infoRec.attestation_dac_der : undefined,
+      attestation_manufacturer_der: typeof infoRec.attestation_manufacturer_der === 'string' ? infoRec.attestation_manufacturer_der : undefined,
+      attestation_intermediate_der: typeof infoRec.attestation_intermediate_der === 'string' ? infoRec.attestation_intermediate_der : undefined,
+      attestation_root_fingerprint: typeof infoRec.attestation_root_fingerprint === 'string' ? infoRec.attestation_root_fingerprint : undefined
+    };
+  };
+
+  const results: DeviceArchiveSeal[] = [];
+  let sharedTs: number | undefined;
+  let remainingStart = ordered.length;
+
+  for (let i = 0; i < ordered.length; i += 1) {
+    const { device, isOrigin } = ordered[i];
+    try {
+      const seal = await device.sealArchive(manifestHash);
+      sharedTs = seal.created_at_utc;
+      results.push(attachWitnessDac(seal, device, isOrigin));
+      remainingStart = i + 1;
+      break;
+    } catch {
+      // Older firmware or unsynced trusted time: skip cleanly.
+    }
+  }
+
+  if (sharedTs !== undefined && remainingStart < ordered.length) {
+    const settled = await Promise.allSettled(
+      ordered.slice(remainingStart).map(async ({ device, isOrigin }) => {
+        const seal = await device.sealArchive(manifestHash, sharedTs);
+        return attachWitnessDac(seal, device, isOrigin);
+      })
+    );
+    for (const outcome of settled) {
+      if (outcome.status === 'fulfilled') results.push(outcome.value);
+    }
+  }
+
+  return results;
 }

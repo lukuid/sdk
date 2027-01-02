@@ -16,7 +16,18 @@ import {
   verifySignature
 } from './mldsa.js';
 import { DEFAULT_SIGNATURE_ALG, LEGACY_UNDECLARED_DEVICE_ALG, SIGNATURE_ALGORITHMS, signatureAlgorithm, type SignatureAlgorithm } from './algorithms.js';
-import type { SelfTestResult } from './types.js';
+import {
+  DEFAULT_SELF_SEAL_ALGORITHMS,
+  SEAL_SELF_TEST_KNOWN_ANSWERS,
+  createArchiveSealsFile,
+  sealAlgorithm,
+  verifyArchiveSeals,
+  type ArchiveSealReport,
+  type DeviceArchiveSeal,
+  type VerifiedBlockIdentity
+} from './archiveSeals.js';
+import { sealArchiveWithConnectedDevices } from './device.js';
+import type { Device, SelfTestResult } from './types.js';
 import type { RevocationManager } from './revocation.js';
 
 export const LUKU_MIMETYPE = 'application/vnd.lukuid.package+zip';
@@ -112,6 +123,12 @@ export const SELF_TEST_KNOWN_ANSWERS: Readonly<Record<string, { publicKey: strin
 
 export interface LukuExportOptions {
   policy?: LukuPolicy;
+  /** Optional pre-signed hardware device seals (`type: "device"` in `seals.json`). */
+  deviceSeals?: DeviceArchiveSeal[];
+  /** Optional connected LukuID devices asked to hardware-attest `manifest.json` during export. */
+  connectedDevices?: Device[];
+  /** Optional explicit self-seal algorithm list (defaults to all 5 NIST algorithms). */
+  selfSealAlgs?: string[];
 }
 
 /**
@@ -309,107 +326,30 @@ function archiveSealPayload(manifestHash: string, createdAtUtc: number): Uint8Ar
   return utf8(`LUKUID-ARCHIVE-SEAL-V1\nmanifest_hash_alg=SHA-256\nmanifest_hash=${manifestHash}\ncreated_at_utc=${createdAtUtc}`);
 }
 
-/** seals.json with one self seal per algorithm in `algs` (default: the registry default). */
-async function createSelfSealFile(manifestRaw: string, algs: string[] = [DEFAULT_SIGNATURE_ALG]): Promise<string> {
-  const manifestHash = await sha256Hex(utf8(manifestRaw));
-  const createdAtUtc = Math.floor(Date.now() / 1000);
-  const payload = archiveSealPayload(manifestHash, createdAtUtc);
-  if (algs.length === 0) throw new Error('At least one self seal algorithm is required');
-  return JSON.stringify({
-    version: 1,
-    manifest_hash: { alg: 'SHA-256', value: manifestHash },
-    seals: algs.map((name) => {
-      const alg = signatureAlgorithm(name);
-      if (!alg) throw new Error(`Self seal algorithm ${name} is not in the signature algorithm registry`);
-      // A fresh throwaway key per seal: the self seal makes no identity claim.
-      const pair = alg.generate();
-      return {
-        type: 'self',
-        alg: alg.name,
-        created_at_utc: createdAtUtc,
-        public_key: encodeBase64(pair.publicKey),
-        signature: encodeBase64(alg.sign(pair.secretKey, payload))
-      };
-    })
-  }, null, 2);
+/** seals.json with one self seal per algorithm in `algs` (default: all 5 NIST algorithms). */
+async function createSelfSealFile(
+  manifestRaw: string,
+  algs: readonly string[] = DEFAULT_SELF_SEAL_ALGORITHMS,
+  deviceSeals: readonly DeviceArchiveSeal[] = []
+): Promise<string> {
+  return createArchiveSealsFile(manifestRaw, { algs, deviceSeals });
 }
 
-async function verifySelfSeals(sealsRaw: string | undefined, manifestRaw: string, issues: VerificationIssue[]): Promise<void> {
-  if (!sealsRaw) {
-    issues.push(issue('ARCHIVE_SEALS_MISSING', 'The required seals.json file is missing.', 'critical'));
-    return;
+async function verifySelfSeals(
+  sealsRaw: string | undefined,
+  manifestRaw: string,
+  issues: VerificationIssue[],
+  blocks: readonly VerifiedBlockIdentity[] = [],
+  options?: {
+    allowUntrustedRoots?: boolean;
+    trustProfile?: string;
+    revocationManager?: RevocationManager;
+    testOnlyTrustedRootsPem?: string[];
   }
-  try {
-    const root = ensureJsonObject(JSON.parse(sealsRaw), 'seals.json');
-    const manifestHashObject = asJsonObject(root.manifest_hash);
-    const seals = asJsonArray(root.seals);
-    if (root.version !== 1 || asString(manifestHashObject?.alg) !== 'SHA-256' || !seals || seals.length === 0) {
-      throw new Error('seals.json has an invalid version, manifest hash, or seals array');
-    }
-    const actualHash = await sha256Hex(utf8(manifestRaw));
-    if (asString(manifestHashObject?.value) !== actualHash) {
-      issues.push(issue('ARCHIVE_SEALS_MANIFEST_HASH_MISMATCH', 'seals.json does not commit to the exact manifest.json bytes.', 'critical'));
-      return;
-    }
-    let validSelfSeal = false;
-    let sharedTimestamp: number | undefined;
-    for (const value of seals) {
-      const seal = ensureJsonObject(value, 'seal');
-      const type = asString(seal.type);
-      const createdAtUtc = asNumber(seal.created_at_utc);
-      if (!type || createdAtUtc === undefined || !Number.isSafeInteger(createdAtUtc) || createdAtUtc < 0) {
-        throw new Error('A seal has invalid required fields');
-      }
-      if (sharedTimestamp !== undefined && createdAtUtc !== sharedTimestamp) {
-        throw new Error('Seals must sign the same canonical payload timestamp');
-      }
-      sharedTimestamp = createdAtUtc;
-      if (type === 'authority') {
-        if (!signatureAlgorithm(seal.alg) || !asString(seal.key_id) || !asString(seal.root_fingerprint) || !asJsonArray(seal.certificate_chain) || !asString(seal.signature)) {
-          throw new Error('An authority seal has invalid required fields');
-        }
-        issues.push(issue('ARCHIVE_AUTHORITY_SEAL_UNSUPPORTED', 'Authority seals are reserved and are not trusted by this implementation.', 'warning'));
-        continue;
-      }
-      if (type === 'platform') {
-        if (!asString(seal.platform) || !asString(seal.alg) || !asString(seal.public_key) || !asString(seal.signature)) {
-          throw new Error('A platform seal has invalid required fields');
-        }
-        if (seal.platform === 'android' && seal.alg === 'ES256') {
-          const chain = asJsonArray(seal.certificate_chain);
-          const metadata = asJsonObject(seal.metadata);
-          const key = decodeBase64(asString(seal.public_key) ?? '');
-          const signature = decodeBase64(asString(seal.signature) ?? '');
-          if (!/^[0-9a-f]{64}$/.test(asString(seal.key_id) ?? '') || !key || !signature || signature.length !== 64 ||
-              !chain || chain.length < 2 || chain.length > 12 ||
-              !chain.every((certificate) => typeof certificate === 'string' && !!decodeBase64(certificate)) ||
-              !['strongbox', 'tee'].includes(asString(metadata?.security_level) ?? '')) {
-            throw new Error('An Android platform seal has malformed verification material');
-          }
-        }
-        issues.push(issue('ARCHIVE_PLATFORM_SEAL_UNSUPPORTED', 'This implementation cannot independently validate this platform seal.', 'warning'));
-        continue;
-      }
-      if (type !== 'self') {
-        throw new Error('A seal has an unsupported type');
-      }
-      const alg = signatureAlgorithm(seal.alg);
-      if (!alg) {
-        issues.push(issue('ARCHIVE_SELF_SEAL_INVALID', `A self seal uses algorithm ${JSON.stringify(seal.alg)}, which is not in the signature algorithm registry.`, 'critical'));
-        continue;
-      }
-      if (!verifySignature(alg, asString(seal.public_key) ?? '', asString(seal.signature) ?? '', archiveSealPayload(actualHash, createdAtUtc))) {
-        issues.push(issue('ARCHIVE_SELF_SEAL_INVALID', `A required ${alg.name} self seal failed cryptographic verification.`, 'critical'));
-      } else {
-        validSelfSeal = true;
-      }
-    }
-    if (!validSelfSeal) {
-      issues.push(issue('ARCHIVE_SELF_SEAL_MISSING', 'The archive has no valid self seal.', 'critical'));
-    }
-  } catch (error) {
-    issues.push(issue('ARCHIVE_SEALS_MALFORMED', `seals.json is malformed: ${String(error)}`, 'critical'));
-  }
+): Promise<ArchiveSealReport> {
+  const { report, issues: sealIssues } = await verifyArchiveSeals(sealsRaw, manifestRaw, blocks, options);
+  issues.push(...sealIssues);
+  return report;
 }
 
 /**
@@ -2329,7 +2269,13 @@ export class LukuFile {
 
     const manifestRaw = JSON.stringify(manifest, null, 2);
     const manifestSig = signManifest(signer, manifestRaw);
-    const sealsRaw = await createSelfSealFile(manifestRaw);
+    const deviceSeals: DeviceArchiveSeal[] = [...(options.deviceSeals ?? [])];
+    if (options.connectedDevices && options.connectedDevices.length > 0) {
+      const archivePks = normalizedBlocks.map((b) => b.device.public_key).filter((pk) => pk.length > 0);
+      const archiveRootFp = normalizedBlocks.find((b) => b.attestation_root_fingerprint)?.attestation_root_fingerprint ?? undefined;
+      deviceSeals.push(...await sealArchiveWithConnectedDevices(manifestRaw, archiveRootFp, archivePks, options.connectedDevices));
+    }
+    const sealsRaw = await createSelfSealFile(manifestRaw, options.selfSealAlgs ?? DEFAULT_SELF_SEAL_ALGORITHMS, deviceSeals);
     return new LukuFile({
       manifest,
       manifestSig,
@@ -2550,14 +2496,19 @@ export class LukuFile {
   }
 
   async verify(options: LukuVerifyOptions = {}): Promise<VerificationIssue[]> {
+    return (await this.verifyWithSealReport(options)).issues;
+  }
+
+  async verifyWithSealReport(options: LukuVerifyOptions = {}): Promise<{ issues: VerificationIssue[]; sealReport: ArchiveSealReport }> {
     const allowUntrustedRoots = options.allowUntrustedRoots ?? false;
     const skipCertificateTemporalChecks = options.skipCertificateTemporalChecks ?? false;
     const trustProfile = options.trustProfile ?? 'prod';
     const revocationManager = options.revocationManager;
     const expectedPolicy = options.policy;
     const issues: VerificationIssue[] = [];
-
-    await verifySelfSeals(this.sealsRaw, this.manifestRaw, issues);
+    const blockDacOk: boolean[] = this.blocks.map(() => false);
+    const blockDacFailed: boolean[] = this.blocks.map(() => false);
+    const blockAlgs: Array<string | undefined> = this.blocks.map(() => undefined);
 
     if (this.manifestSig.trim().length === 0) {
       issues.push(issue('MANIFEST_SIGNATURE_MISSING', 'The manifest.sig file is empty or missing.', 'critical'));
@@ -2631,7 +2582,8 @@ export class LukuFile {
     const requireContinuity = options.require_continuity ?? false;
     const continuityTypes = ['environment'];
 
-    for (const block of this.blocks) {
+    for (let blockIndex = 0; blockIndex < this.blocks.length; blockIndex += 1) {
+      const block = this.blocks[blockIndex];
       // Signature Digest Link of the last native record per device in this block.
       const lastLinks = new Map<string, string>();
       const blockDacChain = pemChain(block.attestation_dac_der, block.attestation_manufacturer_der, block.attestation_intermediate_der);
@@ -2723,7 +2675,10 @@ export class LukuFile {
           const identity = asJsonObject(record.identity);
           const recordDacChain = pemChain(asString(identity?.dac_der), asString(identity?.attestation_manufacturer_der), asString(identity?.attestation_intermediate_der));
           const recordSlacChain = pemChain(asString(identity?.slac_der), asString(identity?.heartbeat_der), asString(identity?.heartbeat_intermediate_der));
-          issues.push(...await identityBindingIssues({
+          if (!blockAlgs[blockIndex] && typeof record.alg === 'string') {
+            blockAlgs[blockIndex] = record.alg;
+          }
+          const bindingIssues = await identityBindingIssues({
             record,
             deviceId,
             publicKey,
@@ -2736,7 +2691,14 @@ export class LukuFile {
             trustProfile,
             revocationManager,
             testOnlyTrustedRootsPem: options.testOnlyTrustedRootsPem
-          }));
+          });
+          const hadDacIssue = bindingIssues.some((entry) => entry.code === 'ATTESTATION_FAILED' || entry.code === 'ATTESTATION_CHAIN_MISSING' || entry.code === 'RECORD_ALG_UNSUPPORTED');
+          if (hadDacIssue) {
+            blockDacFailed[blockIndex] = true;
+          } else if (!isAuxRecord || asString(identity?.dac_serial)) {
+            blockDacOk[blockIndex] = true;
+          }
+          issues.push(...bindingIssues);
         }
 
         const recomputedCanonical = recomputeRecordCanonicalString(record, recordType, deviceId, publicKey);
@@ -2905,7 +2867,20 @@ export class LukuFile {
       }
     }
 
-    return issues;
+    const verifiedBlocks: VerifiedBlockIdentity[] = this.blocks.map((block, idx) => ({
+      device_id: block.device.device_id,
+      public_key: block.device.public_key,
+      alg: blockAlgs[idx],
+      dac_verified: !allowUntrustedRoots && blockDacOk[idx] && !blockDacFailed[idx]
+    }));
+    const sealIssues: VerificationIssue[] = [];
+    const sealReport = await verifySelfSeals(this.sealsRaw, this.manifestRaw, sealIssues, verifiedBlocks, {
+      allowUntrustedRoots,
+      trustProfile,
+      revocationManager,
+      testOnlyTrustedRootsPem: options.testOnlyTrustedRootsPem
+    });
+    return { issues: [...sealIssues, ...issues], sealReport };
     }
 
   /**
@@ -2963,7 +2938,69 @@ export class LukuFile {
       }
     }
 
-    // 2. SHA-256 (FIPS 180-4 "abc")
+    // 2. Seal-only NIST algorithms: FIPS 205 SLH-DSA KATs + FIPS 186-5 ES384 sign/verify/reject.
+    for (const [name, known] of Object.entries(SEAL_SELF_TEST_KNOWN_ANSWERS)) {
+      const tag = name.replace(/-/g, '');
+      const ids = {
+        keygen: `LUKUID-KAT-${tag}-KEYGEN-01`,
+        sign: `LUKUID-KAT-${tag}-SIGN-01`,
+        verify: `LUKUID-KAT-${tag}-VERIFY-01`,
+        rejectMessage: `LUKUID-KAT-${tag}-REJECT-MSG-01`,
+        rejectSignature: `LUKUID-KAT-${tag}-REJECT-SIG-01`
+      };
+      try {
+        const alg = sealAlgorithm(name);
+        if (!alg?.deterministicKat || !alg.seedBytes) throw new Error(`Missing SLH-DSA KAT for ${name}`);
+        const seed = Uint8Array.from({ length: alg.seedBytes }, (_, index) => index & 0xff);
+        const message = utf8(`LUKUID-KAT-${name}`);
+        const kat = alg.deterministicKat(seed, message);
+        results.push({
+          alg: name,
+          operation: 'KEYGEN',
+          passed: (await hex(kat.publicKey)) === known.publicKey && (await hex(kat.secretKey)) === known.secretKey,
+          id: ids.keygen
+        });
+        results.push({
+          alg: name,
+          operation: 'SIGN',
+          passed: kat.signature.length === alg.signatureBytes && (await hex(kat.signature)) === known.signature,
+          id: ids.sign
+        });
+        results.push({ alg: name, operation: 'VERIFY', passed: await alg.verify(kat.publicKey, kat.signature, message), id: ids.verify });
+        results.push({ alg: name, operation: 'REJECT', passed: !(await alg.verify(kat.publicKey, kat.signature, utf8(`LUKUID-KAT-${name}!`))), id: ids.rejectMessage });
+        const tampered = kat.signature.slice();
+        tampered[100] ^= 0x01;
+        results.push({ alg: name, operation: 'REJECT', passed: !(await alg.verify(kat.publicKey, tampered, message)), id: ids.rejectSignature });
+      } catch {
+        results.push({ alg: name, operation: 'KEYGEN', passed: false, id: ids.keygen });
+        results.push({ alg: name, operation: 'SIGN', passed: false, id: ids.sign });
+        results.push({ alg: name, operation: 'VERIFY', passed: false, id: ids.verify });
+        results.push({ alg: name, operation: 'REJECT', passed: false, id: ids.rejectMessage });
+        results.push({ alg: name, operation: 'REJECT', passed: false, id: ids.rejectSignature });
+      }
+    }
+    try {
+      const es = sealAlgorithm('ES384');
+      if (!es) throw new Error('ES384 missing');
+      const msg = utf8('LUKUID-KAT-ES384');
+      const { publicKey, signature } = await es.generateAndSign(msg);
+      const tampered = signature.slice();
+      tampered[10] ^= 0x01;
+      results.push({ alg: 'ES384', operation: 'SIGN', passed: publicKey.length === 97 && signature.length === 96, id: 'LUKUID-KAT-ES384-SIGN-01' });
+      results.push({ alg: 'ES384', operation: 'VERIFY', passed: await es.verify(publicKey, signature, msg), id: 'LUKUID-KAT-ES384-VERIFY-01' });
+      results.push({
+        alg: 'ES384',
+        operation: 'REJECT',
+        passed: !(await es.verify(publicKey, signature, utf8('LUKUID-KAT-ES384!'))) && !(await es.verify(publicKey, tampered, msg)),
+        id: 'LUKUID-KAT-ES384-REJECT-01'
+      });
+    } catch {
+      results.push({ alg: 'ES384', operation: 'SIGN', passed: false, id: 'LUKUID-KAT-ES384-SIGN-01' });
+      results.push({ alg: 'ES384', operation: 'VERIFY', passed: false, id: 'LUKUID-KAT-ES384-VERIFY-01' });
+      results.push({ alg: 'ES384', operation: 'REJECT', passed: false, id: 'LUKUID-KAT-ES384-REJECT-01' });
+    }
+
+    // 3. SHA-256 (FIPS 180-4 "abc")
     try {
       const passed = (await sha256Hex(utf8('abc'))) === 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad';
       results.push({ alg: 'SHA-256', operation: 'HASH', passed, id: 'NIST-KAT-SHA256-01' });
@@ -2990,13 +3027,14 @@ export interface LukuParseResult {
   verified: boolean;
   items: LukuItemResult[];
   issues: VerificationIssue[];
+  sealReport: ArchiveSealReport;
 }
 
 export const verifyLukuFile = parseLukuFile;
 
 export async function parseLukuFile(data: Uint8Array, options: LukuVerifyOptions = {}): Promise<LukuParseResult> {
   const luku = await LukuFile.openBytes(data);
-  const issues = await luku.verify(options);
+  const { issues, sealReport } = await luku.verifyWithSealReport(options);
   const itemErrors = new Map<string, string[]>();
 
   for (const entry of issues) {
@@ -3034,6 +3072,7 @@ export async function parseLukuFile(data: Uint8Array, options: LukuVerifyOptions
 return {
   verified: !hasCriticalIssues(issues),
   items,
-  issues
+  issues,
+  sealReport
 };
 }

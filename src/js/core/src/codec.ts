@@ -332,6 +332,15 @@ export function encodeCommandRequest(frame: DeviceFrame): Uint8Array {
     const nested: number[] = [];
     if (typeof source.token === 'string' && source.token.length > 0) writeString(nested, 1, source.token);
     writeMessage(chunks, action === 'challenge' ? 19 : 20, nested);
+  } else if (action === 'seal_archive') {
+    const nested: number[] = [];
+    if (typeof source.manifest_hash === 'string' && source.manifest_hash.length > 0) {
+      writeString(nested, 1, source.manifest_hash);
+    }
+    if (typeof source.created_at_utc === 'number' && Number.isSafeInteger(source.created_at_utc) && source.created_at_utc > 0) {
+      writeInt64(nested, 2, source.created_at_utc);
+    }
+    writeMessage(chunks, 21, nested);
   } else if (action === 'generate_heartbeat') {
     writeMessage(chunks, 13, []);
   } else if (action === 'telemetry') {
@@ -468,6 +477,12 @@ function decodeCommandResponse(payload: Uint8Array): JsonRecord | null {
         out.historical_export = exportObj;
         break;
       }
+      case 24: {
+        const message = readLengthDelimited(payload, cursor, wireType);
+        if (message === null) return null;
+        Object.assign(out, decodeSealArchiveResponse(message));
+        break;
+      }
       case 18:
         assignBool(payload, cursor, wireType, out, 'has_more');
         break;
@@ -532,6 +547,38 @@ function looksLikeCommandResponse(payload: Uint8Array): boolean {
   }
 
   return sawStatus || sawSuccess;
+}
+
+function decodeSealArchiveResponse(payload: Uint8Array): JsonRecord {
+  const out: JsonRecord = {};
+  const cursor = { value: 0 };
+  while (cursor.value < payload.length) {
+    const key = readVarint(payload, cursor);
+    if (key === null) break;
+    const field = key >>> 3;
+    const wireType = key & 0x07;
+    switch (field) {
+      case 1:
+        assignString(payload, cursor, wireType, out, 'device_id');
+        break;
+      case 2:
+        assignString(payload, cursor, wireType, out, 'alg');
+        break;
+      case 3:
+        assignBytes(payload, cursor, wireType, out, 'public_key');
+        break;
+      case 4:
+        assignBytes(payload, cursor, wireType, out, 'signature');
+        break;
+      case 5:
+        assignInt64(payload, cursor, wireType, out, 'created_at_utc');
+        break;
+      default:
+        if (!skipField(payload, cursor, wireType)) return out;
+        break;
+    }
+  }
+  return out;
 }
 
 function decodeFetchResponse(payload: Uint8Array): unknown[] {
