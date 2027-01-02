@@ -83,6 +83,8 @@ class LukuPolicy:
 @dataclass(slots=True)
 class LukuExportOptions:
     policy: LukuPolicy | None = None
+    device_seals: list[dict[str, Any]] = field(default_factory=list)
+    self_seal_algs: list[str] | None = None
 
 
 @dataclass(slots=True)
@@ -99,6 +101,7 @@ class LukuParseResult:
     verified: bool
     items: list[LukuItemResult]
     issues: list[VerificationIssue]
+    seal_report: archive_seals.ArchiveSealReport | None = None
 
 
 @dataclass(slots=True)
@@ -390,10 +393,16 @@ class LukuArchive:
         return self.verify(options)
 
     def verify(self, options: LukuVerifyOptions | None = None) -> list[VerificationIssue]:
+        return self.verify_with_seal_report(options)[0]
+
+    def verify_with_seal_report(
+        self, options: LukuVerifyOptions | None = None
+    ) -> tuple[list[VerificationIssue], archive_seals.ArchiveSealReport]:
         options = options or LukuVerifyOptions()
         issues: list[VerificationIssue] = []
-        issues.extend(_issue(code, message, Criticality(criticality)) for code, message, criticality in
-                      archive_seals.verify(self.seals_raw, self._manifest_raw.encode("utf-8")))
+        block_dac_ok: list[bool] = [False] * len(self.blocks)
+        block_dac_failed: list[bool] = [False] * len(self.blocks)
+        block_algs: list[str | None] = [None] * len(self.blocks)
 
         exporter_public_key = self.manifest.extra.get("exporter_public_key")
         exporter_alg = self.manifest.extra.get("exporter_alg")
@@ -547,7 +556,9 @@ class LukuArchive:
                         ]
                         if entry
                     )
-                    issues.extend(_device_identity_issues(
+                    if block_algs[index] is None and isinstance(record.get("alg"), str):
+                        block_algs[index] = record["alg"]
+                    id_issues = _device_identity_issues(
                         device_id=device_id,
                         public_key=public_key,
                         alg=record.get("alg"),
@@ -559,7 +570,17 @@ class LukuArchive:
                         requires_attestation=not is_aux,
                         heartbeat_created=None,
                         options=options,
-                    ))
+                    )
+                    if not options.allow_untrusted_roots:
+                        had_dac_err = any(
+                            i.code in ("ATTESTATION_FAILED", "ATTESTATION_CHAIN_MISSING", "RECORD_ALG_UNSUPPORTED")
+                            for i in id_issues
+                        )
+                        if had_dac_err:
+                            block_dac_failed[index] = True
+                        elif not is_aux or identity.get("dac_serial"):
+                            block_dac_ok[index] = True
+                    issues.extend(id_issues)
 
                 if skips_device_signature:
                     pass
@@ -688,7 +709,23 @@ class LukuArchive:
                             issues.append(_issue("POLICY_NATIVE_TIME_GAP_UNSPLIT", f"Native time gap of {timestamp - last_native_timestamp} seconds exceeds expected policy threshold {threshold} within block {block_index}.", Criticality.WARNING))
                         last_native_timestamp = timestamp
 
-        return issues
+        verified_blocks = [
+            archive_seals.VerifiedBlockIdentity(
+                device_id=b.device.device_id,
+                public_key=b.device.public_key,
+                alg=block_algs[idx],
+                dac_verified=(not options.allow_untrusted_roots and block_dac_ok[idx] and not block_dac_failed[idx]),
+            )
+            for idx, b in enumerate(self.blocks)
+        ]
+        seal_report, raw_seal_issues = archive_seals.verify_with_context(
+            self.seals_raw,
+            self._manifest_raw.encode("utf-8"),
+            verified_blocks,
+            options,
+        )
+        seal_issues = [_issue(code, message, Criticality(criticality)) for code, message, criticality in raw_seal_issues]
+        return seal_issues + issues, seal_report
 
     def _refresh_manifest_signature(self, signer: LukuSigner) -> None:
         timestamp = int(time.time())
@@ -998,7 +1035,7 @@ class LukuFile:
     @staticmethod
     def parse_bytes(data: bytes) -> LukuParseResult:
         archive = LukuFile.open_bytes(data)
-        issues = archive.verify()
+        issues, seal_report = archive.verify_with_seal_report()
         verified = not any(issue.criticality == Criticality.CRITICAL for issue in issues)
         items = [
             LukuItemResult(
@@ -1010,7 +1047,7 @@ class LukuFile:
             for block in archive.blocks
             for record in block.batch
         ]
-        return LukuParseResult(verified=verified, items=items, issues=issues)
+        return LukuParseResult(verified=verified, items=items, issues=issues, seal_report=seal_report)
 
     @staticmethod
     def export(
@@ -1131,7 +1168,12 @@ class LukuFile:
         )
         manifest_raw = _serialize_json(manifest.json_object(), pretty=True)
         manifest_sig = sign_detached(signer.private_key_pem, manifest_raw.encode("utf-8"))
-        seals_raw = archive_seals.create(manifest_raw.encode("utf-8"), timestamp)
+        seals_raw = archive_seals.create(
+            manifest_raw.encode("utf-8"),
+            timestamp,
+            algs=options.self_seal_algs if options else None,
+            device_seals=options.device_seals if options else None,
+        )
         return LukuArchive(
             manifest=manifest,
             manifest_sig=manifest_sig,
@@ -1235,6 +1277,45 @@ class LukuFile:
                 for operation, key in (("KEYGEN", "KEYGEN"), ("SIGN", "SIGN"), ("VERIFY", "VERIFY"),
                                        ("REJECT", "REJECT-MSG"), ("REJECT", "REJECT-SIG")):
                     results.append(SelfTestResult(alg=alg.name, operation=operation, passed=False, id=ids[key]))
+
+        # 3. Seal-only NIST algorithms: FIPS 205 SLH-DSA KATs + FIPS 186-5 ES384.
+        for name, known in archive_seals.SEAL_SELF_TEST_KNOWN_ANSWERS.items():
+            tag = name.replace("-", "")
+            try:
+                spec = archive_seals.SEAL_ONLY_SPECS[name]
+                seed = bytes(range(spec["seed_bytes"]))
+                message = f"LUKUID-KAT-{name}".encode("utf-8")
+                pk, sk, sig = archive_seals.slh_dsa_generate_and_sign(name, message, seed=seed, deterministic=True)
+                results.append(SelfTestResult(alg=name, operation="KEYGEN", id=f"LUKUID-KAT-{tag}-KEYGEN-01", passed=(
+                    _sha256_hex(pk) == known["public_key"] and _sha256_hex(sk) == known["secret_key"])))
+                results.append(SelfTestResult(alg=name, operation="SIGN", id=f"LUKUID-KAT-{tag}-SIGN-01", passed=(
+                    len(sig) == spec["signature_bytes"] and _sha256_hex(sig) == known["signature"])))
+                results.append(SelfTestResult(alg=name, operation="VERIFY", id=f"LUKUID-KAT-{tag}-VERIFY-01",
+                                              passed=archive_seals.slh_dsa_verify(name, pk, sig, message)))
+                results.append(SelfTestResult(alg=name, operation="REJECT", id=f"LUKUID-KAT-{tag}-REJECT-MSG-01",
+                                              passed=not archive_seals.slh_dsa_verify(name, pk, sig, message + b"!")))
+                tampered = bytearray(sig)
+                tampered[100] ^= 0x01
+                results.append(SelfTestResult(alg=name, operation="REJECT", id=f"LUKUID-KAT-{tag}-REJECT-SIG-01",
+                                              passed=not archive_seals.slh_dsa_verify(name, pk, bytes(tampered), message)))
+            except Exception:
+                for op, suf in (("KEYGEN", "KEYGEN-01"), ("SIGN", "SIGN-01"), ("VERIFY", "VERIFY-01"),
+                                ("REJECT", "REJECT-MSG-01"), ("REJECT", "REJECT-SIG-01")):
+                    results.append(SelfTestResult(alg=name, operation=op, passed=False, id=f"LUKUID-KAT-{tag}-{suf}"))
+
+        try:
+            msg = b"LUKUID-KAT-ES384"
+            pk, sig = archive_seals.es384_generate_and_sign(msg)
+            tampered = bytearray(sig)
+            tampered[10] ^= 0x01
+            results.append(SelfTestResult(alg="ES384", operation="SIGN", id="LUKUID-KAT-ES384-SIGN-01", passed=(len(pk) == 97 and len(sig) == 96)))
+            results.append(SelfTestResult(alg="ES384", operation="VERIFY", id="LUKUID-KAT-ES384-VERIFY-01", passed=archive_seals.es384_verify(pk, sig, msg)))
+            results.append(SelfTestResult(alg="ES384", operation="REJECT", id="LUKUID-KAT-ES384-REJECT-01", passed=(
+                not archive_seals.es384_verify(pk, sig, msg + b"!") and not archive_seals.es384_verify(pk, bytes(tampered), msg)
+            )))
+        except Exception:
+            for op, suf in (("SIGN", "SIGN-01"), ("VERIFY", "VERIFY-01"), ("REJECT", "REJECT-01")):
+                results.append(SelfTestResult(alg="ES384", operation=op, passed=False, id=f"LUKUID-KAT-ES384-{suf}"))
 
         return results
 

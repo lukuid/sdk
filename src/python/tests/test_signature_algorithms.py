@@ -199,7 +199,7 @@ class MixedArchiveTests(unittest.TestCase):
         self.assertEqual(manifest["exporter_alg"], "ML-DSA-87")
         self.assertEqual(len(base64.b64decode(manifest["exporter_public_key"])), 2592)
         self.assertEqual(len(base64.b64decode(archive.manifest_sig)), 4627)
-        self.assertEqual([seal["alg"] for seal in json.loads(archive.seals_raw)["seals"]], [DEFAULT_SIGNATURE_ALG])
+        self.assertEqual([seal["alg"] for seal in json.loads(archive.seals_raw)["seals"]], list(archive_seals.DEFAULT_SELF_SEAL_ALGORITHMS))
         self.assertEqual([block.batch[0]["alg"] for block in archive.blocks], ["ML-DSA-65", "ML-DSA-87"])
         # Only the throwaway root anchors it.
         self.assertIn("ATTESTATION_FAILED", _critical(archive.verify(OPTIONS)))
@@ -290,12 +290,81 @@ class MixedArchiveTests(unittest.TestCase):
 
     def test_self_seal_key_of_another_alg_is_invalid(self):
         archive = self.archive()
+        self._reseal(archive, [DEFAULT_SIGNATURE_ALG])
         root = json.loads(archive.seals_raw)
         root["seals"][0]["alg"] = "ML-DSA-87"
         archive.seals_raw = json.dumps(root)
         codes = self.codes(archive)
         self.assertIn("ARCHIVE_SELF_SEAL_INVALID", codes)
         self.assertIn("ARCHIVE_SELF_SEAL_MISSING", codes)
+
+    def test_classical_only_self_seal_is_rejected(self):
+        archive = self.archive()
+        with self.assertRaises(ValueError):
+            archive_seals.create(archive._manifest_raw.encode("utf-8"), archive.manifest.created_at_utc, ["ES384"])
+        # Strip all PQ self seals so only ES384 remains -> verifier must fail closed.
+        root = json.loads(archive.seals_raw)
+        root["seals"] = [s for s in root["seals"] if s["alg"] == "ES384"]
+        self.assertEqual(len(root["seals"]), 1)
+        archive.seals_raw = json.dumps(root)
+        codes = self.codes(archive)
+        self.assertIn("ARCHIVE_SELF_SEAL_MISSING", codes)
+
+    def test_seal_only_vectors_and_device_origin_witness_seals(self):
+        import hashlib
+        for vec in VECTORS.get("seal_vectors", []):
+            alg = vec["alg"]
+            msg = vec["message"].encode("utf-8")
+            self.assertEqual(
+                archive_seals.verify_seal_signature(alg, vec["public_key"], vec["signature"], msg),
+                vec["expect"] == "valid",
+                vec["name"],
+            )
+
+        for kat in VECTORS.get("seal_known_answers", []):
+            alg = kat["alg"]
+            seed = bytes.fromhex(kat["seed_hex"])
+            msg = kat["message"].encode("utf-8")
+            pk, sk, sig = archive_seals.slh_dsa_generate_and_sign(alg, msg, seed=seed, deterministic=True)
+            self.assertEqual(hashlib.sha256(pk).hexdigest(), kat["public_key_sha256"])
+            self.assertEqual(hashlib.sha256(sk).hexdigest(), kat["secret_key_sha256"])
+            self.assertEqual(hashlib.sha256(sig).hexdigest(), kat["deterministic_signature_sha256"])
+            self.assertTrue(archive_seals.verify_seal_signature(alg, b64(pk), b64(sig), msg))
+
+        # Device origin + same-root witness seals
+        archive = self.archive([self.block0])
+        manifest_bytes = archive._manifest_raw.encode("utf-8")
+        manifest_hash = hashlib.sha256(manifest_bytes).hexdigest()
+        payload = archive_seals._payload(manifest_hash, T)
+
+        origin_sig = b64(self.device65.private_key.sign(payload))
+        witness_sig = b64(self.device87.private_key.sign(payload))
+
+        origin_seal = {
+            "alg": "ML-DSA-65",
+            "device_id": self.device65.device_id,
+            "public_key": self.device65.public_key_base64,
+            "signature": origin_sig,
+            "created_at_utc": T,
+        }
+        witness_seal = {
+            "alg": "ML-DSA-87",
+            "device_id": self.device87.device_id,
+            "public_key": self.device87.public_key_base64,
+            "signature": witness_sig,
+            "created_at_utc": T,
+            "attestation_dac_der": b64(self.dac87.public_bytes(serialization.Encoding.DER)),
+            "attestation_manufacturer_der": b64(self.pki.manufacturer.public_bytes(serialization.Encoding.DER)),
+            "attestation_intermediate_der": b64(self.pki.intermediate.public_bytes(serialization.Encoding.DER)),
+        }
+        archive.seals_raw = archive_seals.create(manifest_bytes, T, device_seals=[origin_seal, witness_seal])
+        with _trusted_root(self.pki.root_pem()):
+            issues, report = archive.verify_with_seal_report(OPTIONS)
+        self.assertEqual(_critical(issues), [])
+        self.assertEqual(report.strength, "hardware_origin_attested")
+        self.assertTrue(report.origin_device_matched_all)
+        self.assertEqual(report.witness_device_count, 1)
+        self.assertEqual(len(report.self_seal_algs), 5)
 
 
 class MixedAlgSampleTests(unittest.TestCase):

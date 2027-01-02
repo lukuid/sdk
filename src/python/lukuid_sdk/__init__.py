@@ -6,6 +6,14 @@ from .algorithms import (
     signature_algorithm,
     signature_algorithm_by_oid,
 )
+from .archive_seals import (
+    DEFAULT_SELF_SEAL_ALGORITHMS,
+    SEAL_ONLY_SPECS,
+    SEAL_SELF_TEST_KNOWN_ANSWERS,
+    ArchiveSealReport,
+    VerifiedBlockIdentity,
+    VerifiedSeal,
+)
 from .luku import (
     LUKU_MIMETYPE,
     Criticality,
