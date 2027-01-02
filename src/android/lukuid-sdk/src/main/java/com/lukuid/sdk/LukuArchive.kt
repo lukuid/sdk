@@ -208,7 +208,9 @@ data class LukuPolicy(
 )
 
 data class LukuExportOptions(
-    val policy: LukuPolicy? = null
+    val policy: LukuPolicy? = null,
+    val deviceSeals: List<DeviceArchiveSeal> = emptyList(),
+    val selfSealAlgs: List<String>? = null
 )
 
 /**
@@ -327,9 +329,14 @@ class LukuArchive private constructor(
         return verify(options)
     }
 
-    fun verify(options: LukuVerifyOptions = LukuVerifyOptions()): List<VerificationIssue> {
+    fun verify(options: LukuVerifyOptions = LukuVerifyOptions()): List<VerificationIssue> =
+        verifyWithSealReport(options).first
+
+    fun verifyWithSealReport(options: LukuVerifyOptions = LukuVerifyOptions()): Pair<List<VerificationIssue>, ArchiveSealReport> {
         val issues = mutableListOf<VerificationIssue>()
-        issues += ArchiveSeals.verify(sealsRaw, manifestRaw.toByteArray(StandardCharsets.UTF_8))
+        val blockDacOk = BooleanArray(blocks.size)
+        val blockDacFailed = BooleanArray(blocks.size)
+        val blockAlgs = arrayOfNulls<String>(blocks.size)
         val exporterPublicKey = manifest.extra["exporter_public_key"] as? String
         val exporterAlg = manifest.extra["exporter_alg"] as? String
         val exporterAlgorithm = SignatureAlgorithms.byName(exporterAlg)
@@ -497,16 +504,23 @@ class LukuArchive private constructor(
                     val dacSerial = identity?.optString("dac_serial").orEmpty()
                     val requiresDeviceAttestation = !isAux && !isVerification
                     if (attestationChain.isBlank()) {
+                        blockDacFailed[index] = true
                         issues += VerificationIssue("ATTESTATION_CHAIN_MISSING", "Missing DAC attestation chain for device $deviceId.", Criticality.WARNING)
                         if (requiresDeviceAttestation && dacSerial.isBlank()) {
                             issues += VerificationIssue("ATTESTATION_FAILED", "Device $deviceId failed DAC attestation: record does not bind a DAC serial (identity.dac_serial)", Criticality.CRITICAL)
                         }
                     } else if (requiresDeviceAttestation || dacSerial.isNotBlank()) {
+                        if (blockAlgs[index] == null && recordAlgorithm != null) {
+                            blockAlgs[index] = recordAlgorithm.name
+                        }
                         // An alg outside the registry is already RECORD_ALG_UNSUPPORTED; the chain is then
                         // checked with its own leaf algorithm.
                         val result = verifyDacBinding(publicKey, dacSerial, attestationChain, vendor, options.trustProfile, options.revocationManager,
                             trustedRoots = trustedRoots, alg = recordAlgorithm?.name)
-                        if (!result.ok) {
+                        if (result.ok) {
+                            blockDacOk[index] = true
+                        } else {
+                            blockDacFailed[index] = true
                             if (result.algUnsupported) {
                                 issues += VerificationIssue("RECORD_ALG_UNSUPPORTED", "Device $deviceId DAC chain does not match the registry or the record alg: ${result.reason ?: "unknown"}", Criticality.CRITICAL)
                             }
@@ -671,7 +685,21 @@ class LukuArchive private constructor(
                 }
             }
         }
-        return issues
+        val verifiedBlocks = blocks.mapIndexed { idx, block ->
+            VerifiedBlockIdentity(
+                deviceId = block.device.deviceId,
+                publicKey = block.device.publicKey,
+                alg = blockAlgs[idx],
+                dacVerified = !options.allowUntrustedRoots && blockDacOk[idx] && !blockDacFailed[idx]
+            )
+        }
+        val (sealIssues, sealReport) = ArchiveSeals.verifyWithContext(
+            sealsRaw,
+            manifestRaw.toByteArray(StandardCharsets.UTF_8),
+            verifiedBlocks,
+            options
+        )
+        return (sealIssues + issues) to sealReport
     }
 
     companion object {
@@ -877,7 +905,12 @@ class LukuArchive private constructor(
             val manifestRaw = manifest.toJson().toString(2)
             val manifestSig = signDetached(exporterAlgorithm, signer.privateKey, manifestRaw.toByteArray(StandardCharsets.UTF_8))
             val archive = LukuArchive(manifest, manifestSig, normalizedBlocks, attachments.toMutableMap(), manifestRaw, blocksRaw)
-            archive.sealsRaw = ArchiveSeals.create(manifestRaw.toByteArray(StandardCharsets.UTF_8), now)
+            archive.sealsRaw = ArchiveSeals.create(
+                manifestRaw.toByteArray(StandardCharsets.UTF_8),
+                now,
+                algs = options.selfSealAlgs,
+                deviceSeals = options.deviceSeals
+            )
             return archive
         }
 

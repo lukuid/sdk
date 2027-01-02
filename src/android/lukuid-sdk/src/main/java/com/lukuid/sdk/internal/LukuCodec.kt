@@ -306,6 +306,18 @@ internal class LukuCodec(
                 val der = response.chainResponse.der
                 if (!der.isEmpty) map["der"] = der.toByteArray()
             }
+            LukuIDProto.CommandResponse.PayloadCase.SEAL_ARCHIVE -> {
+                val seal = response.sealArchive
+                if (seal.alg.isNotEmpty()) map["alg"] = seal.alg
+                map["created_at_utc"] = seal.createdAtUtc
+                if (seal.deviceId.isNotEmpty()) map["device_id"] = seal.deviceId
+                if (!seal.publicKey.isEmpty) {
+                    map["public_key"] = Base64.getEncoder().encodeToString(seal.publicKey.toByteArray())
+                }
+                if (!seal.signature.isEmpty) {
+                    map["signature"] = Base64.getEncoder().encodeToString(seal.signature.toByteArray())
+                }
+            }
             LukuIDProto.CommandResponse.PayloadCase.TELEMETRY -> {
                 val telemetry = response.telemetry
                 map["data"] = telemetry.rowsList.map { row ->
@@ -799,6 +811,12 @@ internal class LukuCodec(
                     builder.setGetChain(
                         LukuIDProto.GetChainRequest.newBuilder().setRef(asString("ref") ?: "").build()
                     )
+                }
+                "seal_archive" -> {
+                    val req = LukuIDProto.SealArchiveRequest.newBuilder()
+                    asString("manifest_hash")?.let { req.manifestHash = it }
+                    asLong("created_at_utc")?.let { req.createdAtUtc = it }
+                    builder.sealArchive = req.build()
                 }
             }
 

@@ -193,10 +193,125 @@ interface Device {
 
     fun onMessage(listener: (Map<String, Any?>) -> Unit): Closeable
 
+    /**
+     * Requests a hardware-signed archive seal (`LUKUID-ARCHIVE-SEAL-V1`) over the 64-char
+     * lowercase hex SHA-256 [manifestHash]. Firmware requires trusted time and never mutates
+     * `ctr` or `last_link`.
+     */
+    suspend fun sealArchive(
+        manifestHash: String,
+        createdAtUtc: Long = 0L,
+        timeoutMillis: Long = DEFAULT_CALL_TIMEOUT
+    ): DeviceArchiveSeal {
+        require(manifestHash.matches(Regex("^[0-9a-f]{64}$"))) {
+            "manifestHash must be 64-char lowercase SHA-256 hex"
+        }
+        require(createdAtUtc >= 0L) { "createdAtUtc must be non-negative" }
+        @Suppress("UNCHECKED_CAST")
+        val response = call(
+            "seal_archive",
+            mapOf("manifest_hash" to manifestHash, "created_at_utc" to createdAtUtc),
+            timeoutMillis
+        ) as? Map<String, Any?> ?: error("seal_archive returned empty response")
+        if (response["success"] == false) {
+            val code = response["error_code"] as? String ?: "SEAL_FAILED"
+            val msg = response["message"] as? String ?: "device rejected seal_archive"
+            error("seal_archive rejected ($code): $msg")
+        }
+        val algName = response["alg"] as? String ?: error("seal_archive missing alg")
+        val alg = requireNotNull(SignatureAlgorithms.byName(algName)) {
+            "seal_archive returned unsupported alg $algName"
+        }
+        val ts = (response["created_at_utc"] as? Number)?.toLong()
+            ?: error("seal_archive missing created_at_utc")
+        val devId = response["device_id"] as? String ?: error("seal_archive missing device_id")
+        val pk = response["public_key"] as? String ?: error("seal_archive missing public_key")
+        val sig = response["signature"] as? String ?: error("seal_archive missing signature")
+        val rawPk = requireNotNull(alg.decodePublicKey(pk)) { "seal_archive public_key invalid" }
+        val derivedId = ArchiveSeals.deviceIdForPublicKey(rawPk)
+        require(derivedId == devId) { "seal_archive device_id mismatch ($devId vs $derivedId)" }
+        val payload = ArchiveSeals.payload(manifestHash, ts)
+        require(alg.verifyBase64(pk, payload, sig)) { "seal_archive signature failed local verification" }
+        return DeviceArchiveSeal(
+            alg = alg.name,
+            createdAtUtc = ts,
+            deviceId = devId,
+            publicKey = pk,
+            signature = sig
+        )
+    }
+
     suspend fun close()
 
     companion object {
         const val DEFAULT_CALL_TIMEOUT = 30_000L
         const val DEFAULT_RPC_TIMEOUT = 5_000L
     }
+}
+
+/**
+ * Collects hardware `device` archive seals from connected devices sharing the archive's trust root.
+ * Originating devices (matching archive blocks) sign first (without redundant certs), followed by
+ * same-root connected witness devices (attaching their DAC chain). Failures on any individual
+ * device (e.g. TIME_UNTRUSTED) are logged and skipped rather than aborting export.
+ */
+suspend fun sealArchiveWithConnectedDevices(
+    manifestBytes: ByteArray,
+    blocks: List<LukuBlock>,
+    devices: List<Device>,
+    sharedTimestampUtc: Long? = null
+): List<DeviceArchiveSeal> {
+    if (devices.isEmpty()) return emptyList()
+    val manifestHash = ArchiveSeals.hash(manifestBytes)
+    val originKeys = blocks.map { it.device.deviceId to it.device.publicKey }.toSet()
+    val archiveRoots = blocks.mapNotNull { it.attestationRootFingerprint?.takeIf { s -> s.isNotBlank() } }.toSet()
+
+    val originating = mutableListOf<Device>()
+    val witnesses = mutableListOf<Device>()
+    val seenIds = linkedSetOf<String>()
+    for (dev in devices) {
+        val info = dev.info
+        if (info.id.isBlank() || !seenIds.add(info.id)) continue
+        if ((info.id to info.key) in originKeys) {
+            originating += dev
+        } else {
+            val hasDac = !info.attestationDacDer.isNullOrBlank()
+            val rootOk = archiveRoots.isEmpty() ||
+                (!info.attestationRootFingerprint.isNullOrBlank() && info.attestationRootFingerprint in archiveRoots)
+            if (hasDac && rootOk) {
+                witnesses += dev
+            }
+        }
+    }
+
+    var canonicalTs = sharedTimestampUtc ?: 0L
+    val results = mutableListOf<DeviceArchiveSeal>()
+
+    for (dev in originating) {
+        try {
+            val seal = dev.sealArchive(manifestHash, canonicalTs)
+            if (canonicalTs == 0L) canonicalTs = seal.createdAtUtc
+            if (seal.createdAtUtc == canonicalTs) results += seal
+        } catch (_: Exception) {
+            // Skip devices without trusted time or unsupported firmware.
+        }
+    }
+    for (dev in witnesses) {
+        try {
+            val seal = dev.sealArchive(manifestHash, canonicalTs)
+            if (canonicalTs == 0L) canonicalTs = seal.createdAtUtc
+            if (seal.createdAtUtc == canonicalTs) {
+                val info = dev.info
+                results += seal.copy(
+                    attestationDacDer = info.attestationDacDer,
+                    attestationManufacturerDer = info.attestationManufacturerDer,
+                    attestationIntermediateDer = info.attestationIntermediateDer,
+                    attestationRootFingerprint = info.attestationRootFingerprint
+                )
+            }
+        } catch (_: Exception) {
+            // Skip witness devices without trusted time or unsupported firmware.
+        }
+    }
+    return results
 }

@@ -18,8 +18,9 @@ data class LukuParseResult(
     val verified: Boolean,
     val items: List<LukuItemResult>,
     val archiveSeals: List<String> = emptyList(),
-    /** Registry algorithms the archive declares (records, exporter key, self seals), in first-seen order. */
-    val signatureAlgorithms: List<String> = emptyList()
+    /** Registry/seal algorithms the archive declares (records, exporter key, self seals), in first-seen order. */
+    val signatureAlgorithms: List<String> = emptyList(),
+    val sealReport: ArchiveSealReport? = null
 )
 
 data class LukuItemResult(
@@ -52,7 +53,7 @@ object LukuFile {
 
     fun parse(inputStream: InputStream, options: LukuVerifyOptions = LukuVerifyOptions()): LukuParseResult {
         val archive = LukuArchive.open(inputStream.readBytes())
-        val issues = archive.verify(options)
+        val (issues, sealReport) = archive.verifyWithSealReport(options)
         val verified = issues.none { it.criticality == Criticality.CRITICAL }
         val items = archive.blocks.flatMap { block ->
             block.batch.map { record ->
@@ -67,30 +68,26 @@ object LukuFile {
                 )
             }
         }
-        val sealFailure = issues.any { it.criticality == Criticality.CRITICAL && it.code.startsWith("ARCHIVE_") && it.code.contains("SEAL") }
         val sealLabels = mutableListOf<String>()
         val algorithms = linkedSetOf<String>()
         archive.blocks.forEach { block -> block.batch.forEach { record -> record.optString("alg").takeIf { SignatureAlgorithms.byName(it) != null }?.let(algorithms::add) } }
         (archive.manifest.extra["exporter_alg"] as? String)?.takeIf { SignatureAlgorithms.byName(it) != null }?.let(algorithms::add)
-        if (archive.sealsRaw != null && !sealFailure) {
-            val seals = JSONObject(archive.sealsRaw!!).getJSONArray("seals")
-            // Without a seal failure every self seal verified; label each algorithm actually used.
-            val selfSealAlgs = linkedSetOf<String>()
-            for (index in 0 until seals.length()) {
-                val seal = seals.optJSONObject(index) ?: continue
-                if (seal.optString("type") == "self") seal.optString("alg").takeIf { SignatureAlgorithms.byName(it) != null }?.let(selfSealAlgs::add)
+        if (sealReport.selfSealVerified) {
+            sealReport.originatingDeviceIds.forEach { devId ->
+                sealLabels += "★ Originating hardware device seal · $devId"
             }
-            selfSealAlgs.forEach { sealLabels += "Post-quantum self seal · $it" }
-            algorithms += selfSealAlgs
-            for (index in 0 until seals.length()) {
-                val seal = seals.optJSONObject(index) ?: continue
-                if (seal.optString("type") == "platform" && seal.optString("platform") == "android" && seal.optString("alg") == "ES256") {
-                    val level = seal.optJSONObject("metadata")?.optString("security_level")
-                    sealLabels += "Android hardware seal · ${if (level == "strongbox") "StrongBox-backed" else "TEE-backed"}"
-                }
+            sealReport.witnessDeviceIds.forEach { devId ->
+                sealLabels += "Hardware co-witness seal · $devId"
+            }
+            sealReport.selfSealAlgs.forEach { alg ->
+                sealLabels += "Archive self seal · $alg"
+                algorithms += alg
+            }
+            sealReport.androidHardwareLevel?.let { level ->
+                sealLabels += "Android hardware seal · $level"
             }
         }
-        return LukuParseResult(verified, items, sealLabels, algorithms.toList())
+        return LukuParseResult(verified, items, sealLabels, algorithms.toList(), sealReport)
     }
 
     fun verifyFile(file: File, options: LukuVerifyOptions = LukuVerifyOptions()): List<VerificationIssue> {
