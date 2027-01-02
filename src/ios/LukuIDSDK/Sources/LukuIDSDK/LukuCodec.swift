@@ -324,6 +324,11 @@ final class LukuCodec {
             var chain = LukuIDGetChainRequest()
             chain.ref = asString("ref") ?? ""
             request.getChain = chain
+        case "seal_archive":
+            var req = LukuIDSealArchiveRequest()
+            req.manifestHash = asString("manifest_hash") ?? ""
+            if let ts = asInt64("created_at_utc") { req.createdAtUtc = ts }
+            request.sealArchive = req
         default:
             break
         }
@@ -469,6 +474,12 @@ final class LukuCodec {
             if !chain.der.isEmpty { dict["der"] = chain.der }
         case .historicalExport(let export):
             dict["historical_export"] = mapHistoricalExportResponse(export)
+        case .sealArchive(let seal):
+            if !seal.alg.isEmpty { dict["alg"] = seal.alg }
+            dict["created_at_utc"] = seal.createdAtUtc
+            if !seal.deviceID.isEmpty { dict["device_id"] = seal.deviceID }
+            if !seal.publicKey.isEmpty { dict["public_key"] = seal.publicKey.base64EncodedString() }
+            if !seal.signature.isEmpty { dict["signature"] = seal.signature.base64EncodedString() }
         case .none:
             break
         }

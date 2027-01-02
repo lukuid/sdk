@@ -1119,6 +1119,14 @@ nonisolated struct LukuIDCommandRequest: @unchecked Sendable {
     set {_uniqueStorage()._payload = .capture(newValue)}
   }
 
+  var sealArchive: LukuIDSealArchiveRequest {
+    get {
+      if case .sealArchive(let v)? = _storage._payload {return v}
+      return LukuIDSealArchiveRequest()
+    }
+    set {_uniqueStorage()._payload = .sealArchive(newValue)}
+  }
+
   var unknownFields = SwiftProtobuf.UnknownStorage()
 
   nonisolated enum OneOf_Payload: Equatable, Sendable {
@@ -1140,6 +1148,7 @@ nonisolated struct LukuIDCommandRequest: @unchecked Sendable {
     case getChain(LukuIDGetChainRequest)
     case challenge(LukuIDChallengeRequest)
     case capture(LukuIDCaptureRequest)
+    case sealArchive(LukuIDSealArchiveRequest)
 
   }
 
@@ -2777,6 +2786,14 @@ nonisolated struct LukuIDCommandResponse: @unchecked Sendable {
     set {_uniqueStorage()._payload = .historicalExport(newValue)}
   }
 
+  var sealArchive: LukuIDSealArchiveResponse {
+    get {
+      if case .sealArchive(let v)? = _storage._payload {return v}
+      return LukuIDSealArchiveResponse()
+    }
+    set {_uniqueStorage()._payload = .sealArchive(newValue)}
+  }
+
   var signature: Data {
     get {_storage._signature ?? Data()}
     set {_uniqueStorage()._signature = newValue}
@@ -2831,6 +2848,7 @@ nonisolated struct LukuIDCommandResponse: @unchecked Sendable {
     case certificateResponse(LukuIDGetCertificateResponse)
     case chainResponse(LukuIDGetChainResponse)
     case historicalExport(LukuIDHistoricalExportResponse)
+    case sealArchive(LukuIDSealArchiveResponse)
 
   }
 
@@ -4406,6 +4424,19 @@ nonisolated extension LukuIDCommandRequest: SwiftProtobuf.Message, SwiftProtobuf
             _storage._payload = .capture(v)
           }
         }()
+        case 21: try {
+          var v: LukuIDSealArchiveRequest?
+          var hadOneofValue = false
+          if let current = _storage._payload {
+            hadOneofValue = true
+            if case .sealArchive(let m) = current {v = m}
+          }
+          try decoder.decodeSingularMessageField(value: &v)
+          if let v = v {
+            if hadOneofValue {try decoder.handleConflictingOneOf()}
+            _storage._payload = .sealArchive(v)
+          }
+        }()
         default: break
         }
       }
@@ -4482,18 +4513,20 @@ nonisolated extension LukuIDCommandRequest: SwiftProtobuf.Message, SwiftProtobuf
         guard case .configure(let v)? = _storage._payload else { preconditionFailure() }
         try visitor.visitSingularMessageField(value: v, fieldNumber: 17)
       }()
-      case .challenge?, .capture?: break
+      case .challenge?, .capture?, .sealArchive?: break
       case nil: break
       }
       if !_storage._requestID.isEmpty {
         try visitor.visitSingularStringField(value: _storage._requestID, fieldNumber: 18)
       }
-      // Fields 19/20 come after request_id (18), so they are written in field order here.
+      // Fields 19/20/21 come after request_id (18), so they are written in field order here.
       switch _storage._payload {
       case .challenge(let v)?:
         try visitor.visitSingularMessageField(value: v, fieldNumber: 19)
       case .capture(let v)?:
         try visitor.visitSingularMessageField(value: v, fieldNumber: 20)
+      case .sealArchive(let v)?:
+        try visitor.visitSingularMessageField(value: v, fieldNumber: 21)
       default: break
       }
     }
@@ -7308,6 +7341,20 @@ nonisolated extension LukuIDCommandResponse: SwiftProtobuf.Message, SwiftProtobu
           }
         }()
         case 22: try { try decoder.decodeSingularStringField(value: &_storage._requestID) }()
+        case 23: try { try decoder.decodeSingularUInt32Field(value: &_storage._frameSeq) }()
+        case 24: try {
+          var v: LukuIDSealArchiveResponse?
+          var hadOneofValue = false
+          if let current = _storage._payload {
+            hadOneofValue = true
+            if case .sealArchive(let m) = current {v = m}
+          }
+          try decoder.decodeSingularMessageField(value: &v)
+          if let v = v {
+            if hadOneofValue {try decoder.handleConflictingOneOf()}
+            _storage._payload = .sealArchive(v)
+          }
+        }()
         default: break
         }
       }
@@ -7411,6 +7458,9 @@ nonisolated extension LukuIDCommandResponse: SwiftProtobuf.Message, SwiftProtobu
       try { if let v = _storage._frameSeq {
         try visitor.visitSingularUInt32Field(value: v, fieldNumber: 23)
       } }()
+      if case .sealArchive(let v)? = _storage._payload {
+        try visitor.visitSingularMessageField(value: v, fieldNumber: 24)
+      }
     }
     try unknownFields.traverse(visitor: &visitor)
   }
@@ -7435,6 +7485,102 @@ nonisolated extension LukuIDCommandResponse: SwiftProtobuf.Message, SwiftProtobu
       }
       if !storagesAreEqual {return false}
     }
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+struct LukuIDSealArchiveRequest: Sendable {
+  var manifestHash: String = String()
+  var createdAtUtc: Int64 = 0
+  var unknownFields = SwiftProtobuf.UnknownStorage()
+  init() {}
+}
+
+nonisolated extension LukuIDSealArchiveRequest: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  static let protoMessageName: String = _protobuf_package + ".SealArchiveRequest"
+  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}manifest_hash\0\u{3}created_at_utc\0")
+
+  mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularStringField(value: &self.manifestHash) }()
+      case 2: try { try decoder.decodeSingularInt64Field(value: &self.createdAtUtc) }()
+      default: break
+      }
+    }
+  }
+
+  func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if !self.manifestHash.isEmpty {
+      try visitor.visitSingularStringField(value: self.manifestHash, fieldNumber: 1)
+    }
+    if self.createdAtUtc != 0 {
+      try visitor.visitSingularInt64Field(value: self.createdAtUtc, fieldNumber: 2)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  static func ==(lhs: LukuIDSealArchiveRequest, rhs: LukuIDSealArchiveRequest) -> Bool {
+    if lhs.manifestHash != rhs.manifestHash {return false}
+    if lhs.createdAtUtc != rhs.createdAtUtc {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+struct LukuIDSealArchiveResponse: Sendable {
+  var alg: String = String()
+  var createdAtUtc: Int64 = 0
+  var deviceID: String = String()
+  var publicKey: Data = Data()
+  var signature: Data = Data()
+  var unknownFields = SwiftProtobuf.UnknownStorage()
+  init() {}
+}
+
+nonisolated extension LukuIDSealArchiveResponse: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  static let protoMessageName: String = _protobuf_package + ".SealArchiveResponse"
+  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}alg\0\u{3}created_at_utc\0\u{3}device_id\0\u{3}public_key\0\u{1}signature\0")
+
+  mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularStringField(value: &self.alg) }()
+      case 2: try { try decoder.decodeSingularInt64Field(value: &self.createdAtUtc) }()
+      case 3: try { try decoder.decodeSingularStringField(value: &self.deviceID) }()
+      case 4: try { try decoder.decodeSingularBytesField(value: &self.publicKey) }()
+      case 5: try { try decoder.decodeSingularBytesField(value: &self.signature) }()
+      default: break
+      }
+    }
+  }
+
+  func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if !self.alg.isEmpty {
+      try visitor.visitSingularStringField(value: self.alg, fieldNumber: 1)
+    }
+    if self.createdAtUtc != 0 {
+      try visitor.visitSingularInt64Field(value: self.createdAtUtc, fieldNumber: 2)
+    }
+    if !self.deviceID.isEmpty {
+      try visitor.visitSingularStringField(value: self.deviceID, fieldNumber: 3)
+    }
+    if !self.publicKey.isEmpty {
+      try visitor.visitSingularBytesField(value: self.publicKey, fieldNumber: 4)
+    }
+    if !self.signature.isEmpty {
+      try visitor.visitSingularBytesField(value: self.signature, fieldNumber: 5)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  static func ==(lhs: LukuIDSealArchiveResponse, rhs: LukuIDSealArchiveResponse) -> Bool {
+    if lhs.alg != rhs.alg {return false}
+    if lhs.createdAtUtc != rhs.createdAtUtc {return false}
+    if lhs.deviceID != rhs.deviceID {return false}
+    if lhs.publicKey != rhs.publicKey {return false}
+    if lhs.signature != rhs.signature {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }

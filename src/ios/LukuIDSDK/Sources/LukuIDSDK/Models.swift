@@ -317,6 +317,98 @@ public extension LukuDevice {
     func call(key: String, opts: [String: Any] = [:], timeout: TimeInterval = 30) async throws -> Any {
         try await call(key: key, opts: opts, timeout: timeout)
     }
+
+    /// Requests a hardware-signed archive seal (`LUKUID-ARCHIVE-SEAL-V1`) over a 64-char
+    /// lowercase hex SHA-256 `manifestHash`. Firmware requires trusted time and never mutates
+    /// `ctr` or `last_link`.
+    func sealArchive(manifestHash: String, createdAtUTC: Int64 = 0, timeout: TimeInterval = 30) async throws -> DeviceArchiveSeal {
+        guard manifestHash.range(of: "^[0-9a-f]{64}$", options: .regularExpression) != nil else {
+            throw NSError(domain: "lukuid.seal_archive", code: -1, userInfo: [NSLocalizedDescriptionKey: "manifestHash must be 64-char lowercase SHA-256 hex"])
+        }
+        guard createdAtUTC >= 0 else {
+            throw NSError(domain: "lukuid.seal_archive", code: -1, userInfo: [NSLocalizedDescriptionKey: "createdAtUTC must be non-negative"])
+        }
+        let raw = try await call(key: "seal_archive", opts: ["manifest_hash": manifestHash, "created_at_utc": createdAtUTC], timeout: timeout)
+        guard let dict = raw as? [String: Any] else {
+            throw NSError(domain: "lukuid.seal_archive", code: -1, userInfo: [NSLocalizedDescriptionKey: "seal_archive returned invalid response"])
+        }
+        if let success = dict["success"] as? Bool, !success {
+            let code = (dict["error_code"] as? String) ?? "SEAL_FAILED"
+            let msg = (dict["message"] as? String) ?? "device rejected seal_archive"
+            throw NSError(domain: "lukuid.seal_archive", code: -1, userInfo: [NSLocalizedDescriptionKey: "seal_archive rejected (\(code)): \(msg)"])
+        }
+        guard let algName = dict["alg"] as? String,
+              let alg = SignatureAlgorithms.named(algName),
+              let ts = (dict["created_at_utc"] as? NSNumber)?.int64Value,
+              let devID = dict["device_id"] as? String,
+              let pk = dict["public_key"] as? String,
+              let sig = dict["signature"] as? String,
+              let rawPk = alg.decodePublicKey(pk),
+              ArchiveSeals.deviceIDForPublicKey(rawPk) == devID,
+              alg.verifyBase64(publicKeyBase64: pk, signatureBase64: sig, message: ArchiveSeals.payload(manifestHash, ts)) else {
+            throw NSError(domain: "lukuid.seal_archive", code: -1, userInfo: [NSLocalizedDescriptionKey: "seal_archive response failed local cryptographic verification"])
+        }
+        return DeviceArchiveSeal(alg: alg.name, createdAtUTC: ts, deviceID: devID, publicKey: pk, signature: sig)
+    }
+}
+
+public func sealArchiveWithConnectedDevices(
+    manifestBytes: Data,
+    blocks: [LukuBlock],
+    devices: [LukuDevice],
+    sharedTimestampUTC: Int64? = nil
+) async -> [DeviceArchiveSeal] {
+    guard !devices.isEmpty else { return [] }
+    let manifestHash = ArchiveSeals.hash(manifestBytes)
+    let originPairs = Set(blocks.map { "\($0.device.deviceID)|\($0.device.publicKey)" })
+    let archiveRoots = Set(blocks.compactMap { $0.attestationRootFingerprint }.filter { !$0.isEmpty })
+
+    var originating: [LukuDevice] = []
+    var witnesses: [LukuDevice] = []
+    var seenIDs: Set<String> = []
+    for dev in devices {
+        let info = dev.info
+        guard !info.id.isEmpty, seenIDs.insert(info.id).inserted else { continue }
+        if originPairs.contains("\(info.id)|\(info.key)") {
+            originating.append(dev)
+        } else {
+            let hasDAC = !(info.attestationDacDer?.isEmpty ?? true)
+            let rootOK = archiveRoots.isEmpty || (info.attestationRootFingerprint.map { archiveRoots.contains($0) } ?? false)
+            if hasDAC && rootOK {
+                witnesses.append(dev)
+            }
+        }
+    }
+
+    var canonicalTS = sharedTimestampUTC ?? 0
+    var results: [DeviceArchiveSeal] = []
+
+    for dev in originating {
+        if let seal = try? await dev.sealArchive(manifestHash: manifestHash, createdAtUTC: canonicalTS) {
+            if canonicalTS == 0 { canonicalTS = seal.createdAtUTC }
+            if seal.createdAtUTC == canonicalTS { results.append(seal) }
+        }
+    }
+    for dev in witnesses {
+        if let seal = try? await dev.sealArchive(manifestHash: manifestHash, createdAtUTC: canonicalTS) {
+            if canonicalTS == 0 { canonicalTS = seal.createdAtUTC }
+            if seal.createdAtUTC == canonicalTS {
+                let info = dev.info
+                results.append(DeviceArchiveSeal(
+                    alg: seal.alg,
+                    createdAtUTC: seal.createdAtUTC,
+                    deviceID: seal.deviceID,
+                    publicKey: seal.publicKey,
+                    signature: seal.signature,
+                    attestationDacDer: info.attestationDacDer,
+                    attestationManufacturerDer: info.attestationManufacturerDer,
+                    attestationIntermediateDer: info.attestationIntermediateDer,
+                    attestationRootFingerprint: info.attestationRootFingerprint
+                ))
+            }
+        }
+    }
+    return results
 }
 
 public typealias LukuCancellable = CallbackToken

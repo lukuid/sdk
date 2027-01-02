@@ -14,9 +14,19 @@ public struct LukuParseResult: Sendable {
     public let verified: Bool
     public let items: [LukuItemResult]
     public let issues: [VerificationIssue]
-    /// Registry algorithms named by the archive's self seals, in order, without duplicates (for
-    /// display; whether they verified is in [issues]).
+    /// Registry/seal algorithms named by the archive's self seals, in order, without duplicates.
     public let sealAlgorithms: [String]
+    /// Structured verification report across all archive seals (originating device, co-witnesses,
+    /// multi-algorithm NIST self seals, platform seals).
+    public let sealReport: ArchiveSealReport?
+
+    public init(verified: Bool, items: [LukuItemResult], issues: [VerificationIssue], sealAlgorithms: [String], sealReport: ArchiveSealReport? = nil) {
+        self.verified = verified
+        self.items = items
+        self.issues = issues
+        self.sealAlgorithms = sealAlgorithms
+        self.sealReport = sealReport
+    }
 }
 
 public struct LukuItemResult: Sendable {
@@ -299,9 +309,13 @@ public struct LukuPolicy: Sendable {
 
 public struct LukuExportOptions: Sendable {
     public let policy: LukuPolicy?
+    public let deviceSeals: [DeviceArchiveSeal]
+    public let selfSealAlgs: [String]?
 
-    public init(policy: LukuPolicy? = nil) {
+    public init(policy: LukuPolicy? = nil, deviceSeals: [DeviceArchiveSeal] = [], selfSealAlgs: [String]? = nil) {
         self.policy = policy
+        self.deviceSeals = deviceSeals
+        self.selfSealAlgs = selfSealAlgs
     }
 }
 
@@ -465,8 +479,14 @@ public final class LukuArchive {
     }
 
     public func verify(options: LukuVerifyOptions = LukuVerifyOptions()) -> [VerificationIssue] {
+        verifyWithSealReport(options: options).issues
+    }
+
+    public func verifyWithSealReport(options: LukuVerifyOptions = LukuVerifyOptions()) -> (issues: [VerificationIssue], report: ArchiveSealReport) {
         var issues: [VerificationIssue] = []
-        issues.append(contentsOf: ArchiveSeals.verify(raw: sealsRaw, manifest: Data(manifestRaw.utf8)))
+        var blockDacOK = Array(repeating: false, count: blocks.count)
+        var blockDacFailed = Array(repeating: false, count: blocks.count)
+        var blockAlgs: [String?] = Array(repeating: nil, count: blocks.count)
 
         let exporterPublicKey = manifest.extra["exporter_public_key"] as? String
         let exporterAlg = manifest.extra["exporter_alg"] as? String
@@ -535,7 +555,7 @@ public final class LukuArchive {
         let continuityTypes = Set(["environment"])
         let roots = options.rootCertificates
 
-        for block in blocks {
+        for (blockIndex, block) in blocks.enumerated() {
             // Device -> Signature Digest Link of its last native record.
             var lastSignatures: [String: String?] = [:]
             if block.attestationDacSignature != nil || block.heartbeatSignature != nil {
@@ -655,16 +675,23 @@ public final class LukuArchive {
                     let dacSerial = identity?["dac_serial"] as? String ?? ""
                     let requiresDeviceAttestation = !isAuxRecord && !isVerificationRecord
                     if attestationChain.isEmpty {
+                        blockDacFailed[blockIndex] = true
                         issues.append(issue("ATTESTATION_CHAIN_MISSING", "Missing DAC attestation chain for device \(deviceID).", .warning))
                         if requiresDeviceAttestation && dacSerial.isEmpty {
                             issues.append(issue("ATTESTATION_FAILED", "Device \(deviceID) failed DAC attestation: record does not bind a DAC serial (identity.dac_serial)", .critical))
                         }
                     } else if requiresDeviceAttestation || !dacSerial.isEmpty {
+                        if blockAlgs[blockIndex] == nil, let algName = recordAlg, SignatureAlgorithms.named(algName) != nil {
+                            blockAlgs[blockIndex] = algName
+                        }
                         if case .failure(let error) = verifyDACBinding(publicKeyBase64: publicKey, alg: recordAlg, dacSerial: dacSerial, certificateChain: attestationChain, vendor: vendor, trustProfile: options.trustProfile, revocationManager: options.revocationManager, trustedRoots: roots) {
+                            blockDacFailed[blockIndex] = true
                             if error.reason.hasPrefix("RECORD_ALG_UNSUPPORTED") {
                                 issues.append(issue("RECORD_ALG_UNSUPPORTED", "Device \(deviceID) DAC chain does not match the registry or the record alg: \(error.reason)", .critical))
                             }
                             issues.append(issue("ATTESTATION_FAILED", "Device \(deviceID) failed DAC attestation: \(error.reason)", .critical))
+                        } else {
+                            blockDacOK[blockIndex] = true
                         }
                     }
 
@@ -811,7 +838,21 @@ public final class LukuArchive {
             }
         }
 
-        return issues
+        let verifiedBlocks = blocks.enumerated().map { idx, block in
+            VerifiedBlockIdentity(
+                deviceID: block.device.deviceID,
+                publicKey: block.device.publicKey,
+                alg: blockAlgs[idx],
+                dacVerified: !options.allowUntrustedRoots && blockDacOK[idx] && !blockDacFailed[idx]
+            )
+        }
+        let sealOutcome = ArchiveSeals.verifyWithContext(
+            raw: sealsRaw,
+            manifest: Data(manifestRaw.utf8),
+            blocks: verifiedBlocks,
+            options: options
+        )
+        return (sealOutcome.issues + issues, sealOutcome.report)
     }
 
     private func refreshManifestSignature(signer: LukuSigner) throws {
@@ -1152,7 +1193,7 @@ public enum LukuFile {
 
     public static func parse(data: Data, options: LukuVerifyOptions = LukuVerifyOptions()) throws -> LukuParseResult {
         let archive = try open(data: data)
-        let issues = archive.verify(options: options)
+        let (issues, sealReport) = archive.verifyWithSealReport(options: options)
         let verified = !issues.contains { $0.criticality == .critical }
         let items = archive.blocks.flatMap { block in
             block.batch.map { record in
@@ -1167,8 +1208,9 @@ public enum LukuFile {
                 )
             }
         }
+        let algs = sealReport.selfSealAlgs.isEmpty ? ArchiveSeals.selfSealAlgorithms(raw: archive.sealsRaw) : sealReport.selfSealAlgs
         return LukuParseResult(verified: verified, items: items, issues: issues,
-                               sealAlgorithms: ArchiveSeals.selfSealAlgorithms(raw: archive.sealsRaw))
+                               sealAlgorithms: algs, sealReport: sealReport)
     }
 
     public static func export(records: [[String: Any]],
@@ -1303,7 +1345,12 @@ public enum LukuFile {
         )
         let manifestRaw = try serializeJSONObject(manifest.jsonObject(), pretty: true)
         let manifestSig = try signer.signBase64(Data(manifestRaw.utf8))
-        let sealsRaw = try ArchiveSeals.create(manifest: Data(manifestRaw.utf8), timestamp: Int64(timestamp))
+        let sealsRaw = try ArchiveSeals.create(
+            manifest: Data(manifestRaw.utf8),
+            timestamp: Int64(timestamp),
+            algs: options.selfSealAlgs,
+            deviceSeals: options.deviceSeals
+        )
 
         return LukuArchive(
             manifest: manifest,
